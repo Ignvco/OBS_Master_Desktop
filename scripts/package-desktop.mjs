@@ -63,10 +63,13 @@ export async function stageRuntimePayload(stageDir) {
 
   // Verify required build outputs exist before staging.
   await stat(join(compiledDir, 'desktop-app', 'server.js'));
+  await stat(join(compiledDir, 'desktop-app', 'graphicsEngine.js'));
   await stat(join(distDir, 'index.html'));
   await stat(join(DESKTOP, 'main.cjs'));
+  await stat(join(DESKTOP, 'engineClient.cjs'));
 
   await cp(join(DESKTOP, 'main.cjs'), join(stageDir, 'main.cjs'));
+  await cp(join(DESKTOP, 'engineClient.cjs'), join(stageDir, 'engineClient.cjs'));
   await cp(assetsDir, join(stageDir, 'assets'), { recursive: true });
   await cp(compiledDir, join(stageDir, 'compiled'), { recursive: true });
   await cp(distDir, join(stageDir, 'dist'), { recursive: true });
