@@ -5,9 +5,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DESKTOP = join(ROOT, 'desktop-app');
@@ -111,12 +112,11 @@ export async function runPackaging(options = parseArgs(process.argv.slice(2))) {
       return { stagedFiles, dryRun: true };
     }
 
-    const packagerMod = await import(
-      pathToFileURL(join(DESKTOP, 'node_modules/@electron/packager/dist/index.js')).href
-    );
-    const asarMod = await import(
-      pathToFileURL(join(DESKTOP, 'node_modules/@electron/asar/lib/asar.js')).href
-    );
+    const desktopRequire = createRequire(join(DESKTOP, 'package.json'));
+    const packagerEntry = desktopRequire.resolve('@electron/packager');
+    const packagerRequire = createRequire(packagerEntry);
+    const packagerMod = desktopRequire('@electron/packager');
+    const asarMod = packagerRequire('@electron/asar');
 
     const executableName = options.platform === 'linux' ? 'obs-master' : 'STDQ OBS MASTER';
     const extra = {};
@@ -162,9 +162,19 @@ export async function runPackaging(options = parseArgs(process.argv.slice(2))) {
       for (const pattern of FORBIDDEN_PATTERNS) {
         assert.ok(!pattern.test(rel), `Forbidden entry detected inside app.asar: ${rel}`);
       }
-      const expectedBytes = await readFile(join(stageDir, rel));
       const actualBytes = asarMod.extractFile(asarPath, rel);
-      assert.deepEqual(actualBytes, expectedBytes, `Byte mismatch in app.asar for ${rel}`);
+      if (rel === 'package.json') {
+        const parsed = JSON.parse(actualBytes.toString('utf8'));
+        assert.equal(parsed.name, manifest.name);
+        assert.equal(parsed.version, manifest.version);
+        assert.equal(parsed.main, manifest.main);
+        assert.equal(parsed.type, manifest.type);
+        assert.equal(parsed.devDependencies, undefined);
+        assert.equal(parsed.scripts, undefined);
+      } else {
+        const expectedBytes = await readFile(join(stageDir, rel));
+        assert.deepEqual(actualBytes, expectedBytes, `Byte mismatch in app.asar for ${rel}`);
+      }
     }
 
     const summary = {
