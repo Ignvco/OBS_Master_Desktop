@@ -18,7 +18,7 @@ interface GraphicRendererProps {
   selectedLayerId?: string | null;
 }
 
-export const GraphicComponentRenderer: React.FC<GraphicRendererProps> = ({ config, countdown, isCanvasPreview = false, selectedLayerId }) => {
+export const GraphicComponentRenderer: React.FC<GraphicRendererProps> = React.memo(({ config, countdown, isCanvasPreview = false, selectedLayerId }) => {
   const { type, content, font, geometry } = config;
   const [socialNow, setSocialNow] = React.useState(() => Date.now());
   React.useEffect(() => {
@@ -448,4 +448,4 @@ export const GraphicComponentRenderer: React.FC<GraphicRendererProps> = ({ confi
       ? React.cloneElement(template, undefined, <>{template.props.children}{renderAddedLayers()}<BrandLogoLayer config={config}/></>)
       : <>{template}{renderAddedLayers()}</>}
   </div>;
-};
+});

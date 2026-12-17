@@ -961,7 +961,25 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
   if (req.method === 'GET') {
     try {
       const state = load();
-      json(res, 200, { state, revision: currentRevision(state), epoch: currentEpoch(state) });
+      const rev = currentRevision(state);
+      const epoch = currentEpoch(state);
+      const etag = `W/"${epoch ?? 'init'}:${rev}"`;
+      if (typeof req.headers['if-none-match'] === 'string' && req.headers['if-none-match'].trim() === etag) {
+        res.writeHead(304, {
+          ETag: etag,
+          'Cache-Control': 'no-cache',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        ETag: etag,
+      });
+      res.end(JSON.stringify({ state, revision: rev, epoch }));
     } catch (err) {
       sendPersistenceError(res, err);
     }

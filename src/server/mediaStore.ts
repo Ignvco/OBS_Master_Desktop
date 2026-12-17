@@ -9,6 +9,26 @@ import type { MediaAsset } from '../types/index.ts';
 
 const DIRECTORY = resolve(DATA_DIRECTORY, 'media');
 export const MAX_MEDIA_BYTES = 150 * 1024 * 1024;
+export const MAX_MEDIA_STAT_CACHE = 256;
+
+interface CachedMediaMeta {
+  path: string;
+  size: number;
+  mtimeMs: number;
+  etag: string;
+  mime: string;
+}
+
+/** Bounded LRU-like stat metadata cache for media assets (Checkpoint 07.10 & 07.18). */
+const mediaStatCache = new Map<string, CachedMediaMeta>();
+
+export function getMediaStatCacheSize(): number {
+  return mediaStatCache.size;
+}
+
+export function clearMediaStatCache(): void {
+  mediaStatCache.clear();
+}
 const FORMATS: Record<string, { ext: string, kind: MediaAsset['type'] }> = {
   'image/png': { ext: 'png', kind: 'image' },
   'image/jpeg': { ext: 'jpg', kind: 'image' },
@@ -70,6 +90,7 @@ export async function uploadMedia(req: IncomingMessage): Promise<MediaAsset> {
     const filename = `${id}.${expected.ext}`;
     await rename(temp, resolve(DIRECTORY, filename));
     await syncDirectory(DIRECTORY);
+    mediaStatCache.delete(filename);
     return { id, name, type: expected.kind, url: `/api/station/media/${filename}`, sizeBytes: size, uploadedAt: new Date().toISOString(), tags: [] };
   } catch (err) {
     await file.close().catch(() => undefined);
@@ -78,20 +99,46 @@ export async function uploadMedia(req: IncomingMessage): Promise<MediaAsset> {
   }
 }
 
-export function mediaFile(filename: string): { path: string, size: number, mime: string } | null {
+export function mediaFile(filename: string): { path: string, size: number, mtimeMs: number, etag: string, mime: string } | null {
   if (!/^[0-9a-f-]{36}\.(png|jpg|webp|mp4|webm|mp3|wav)$/.test(filename)) return null;
+  const cached = mediaStatCache.get(filename);
   const path = resolve(DIRECTORY, filename);
-  if (!existsSync(path)) return null;
-  const size = statSync(path).size;
+  if (!existsSync(path)) {
+    mediaStatCache.delete(filename);
+    return null;
+  }
+  const st = statSync(path);
+  const size = st.size;
+  const mtimeMs = Math.trunc(st.mtimeMs);
+  if (cached && cached.size === size && cached.mtimeMs === mtimeMs) {
+    return cached;
+  }
   const ext = filename.split('.').pop();
   const mime = Object.entries(FORMATS).find(([_,v]) => v.ext === ext)?.[0] || 'application/octet-stream';
-  return { path, size, mime };
+  const entry: CachedMediaMeta = { path, size, mtimeMs, etag: `W/"${size}-${mtimeMs}"`, mime };
+  mediaStatCache.set(filename, entry);
+  if (mediaStatCache.size > MAX_MEDIA_STAT_CACHE) {
+    const oldest = mediaStatCache.keys().next().value;
+    if (oldest) mediaStatCache.delete(oldest);
+  }
+  return entry;
 }
 
 export function serveMedia(req: IncomingMessage, res: ServerResponse, filename: string): void {
   const item = mediaFile(filename);
   if (!item) { res.writeHead(404); res.end('Recurso no encontrado'); return; }
   const range = req.headers.range;
+  // Conditional ETag validation (304 Not Modified) for non-Range requests (Checkpoint 07.15)
+  const ifNoneMatch = req.headers['if-none-match'];
+  if (!range && typeof ifNoneMatch === 'string' && ifNoneMatch.trim() === item.etag) {
+    res.writeHead(304, {
+      ETag: item.etag,
+      'Cache-Control': 'private, max-age=120',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end();
+    return;
+  }
   let start = 0;
   let end = item.size - 1;
   if (typeof range === 'string') {
@@ -112,6 +159,7 @@ export function serveMedia(req: IncomingMessage, res: ServerResponse, filename: 
     'Content-Type': item.mime, 'Content-Length': end - start + 1,
     'Accept-Ranges': 'bytes', 'X-Content-Type-Options': 'nosniff',
     'Cache-Control': 'private, max-age=120',
+    ETag: item.etag,
   };
   if (range) headers['Content-Range'] = `bytes ${start}-${end}/${item.size}`;
   res.writeHead(range ? 206 : 200, headers);
@@ -124,5 +172,6 @@ export function serveMedia(req: IncomingMessage, res: ServerResponse, filename: 
 export async function deleteMediaFile(url: string): Promise<void> {
   const file = url.split('/').pop() || '';
   const item = mediaFile(file);
+  mediaStatCache.delete(file);
   if (url.startsWith('/api/station/media/') && item) await unlink(item.path);
 }
