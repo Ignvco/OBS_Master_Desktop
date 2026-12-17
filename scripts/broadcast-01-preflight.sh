@@ -86,11 +86,11 @@ fi
 # 3. Storage Capacity / Filesystem / Available Disk Space
 section "STORAGE"
 if command -v df >/dev/null 2>&1; then
-  DF_ROOT="$(df -hT / | tail -n1)"
-  DF_HOME="$(df -hT "${HOME}" | tail -n1)"
+  DF_ROOT="$( (df -hT / 2>/dev/null || df -h /) | tail -n1 )"
+  DF_HOME="$( (df -hT "${HOME}" 2>/dev/null || df -h "${HOME}") | tail -n1 )"
   record "storage_root" "AVAILABLE" "${DF_ROOT}"
   record "storage_home" "AVAILABLE" "${DF_HOME}"
-  df -hT / "${HOME}" >> "${DETAILS}"
+  (df -hT / "${HOME}" 2>/dev/null || df -h / "${HOME}") >> "${DETAILS}"
 else
   record "storage_root" "UNAVAILABLE" "df missing"
 fi
