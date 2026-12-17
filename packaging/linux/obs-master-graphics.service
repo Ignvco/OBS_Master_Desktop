@@ -1,0 +1,31 @@
+# OBS MASTER V5.0 — Unprivileged Linux User Service for Independent Graphics Engine (Fase 03).
+# Target: Xubuntu 24.04 LTS (amd64 / XFCE / X11).
+# Runs strictly as the logged-in user (never root), persists across Electron UI crashes/restarts,
+# binds loopback-only (127.0.0.1 / ::1), and enforces bounded restart backoff.
+# Prototype unit — DO NOT enable linger or install on BROADCAST-01 without explicit Fase 04+ approval.
+
+[Unit]
+Description=OBS MASTER V5.0 Independent Graphics Engine (Loopback HTTP/SSE)
+Documentation=https://github.com/Ignvco/OBS_Master_Desktop
+After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/obs-master
+Environment=ELECTRON_RUN_AS_NODE=1
+Environment=OBS_MASTER_ENGINE_PORT=3000
+Environment="STDQ_DATA_DIR=%h/.config/STDQ OBS Master/.stdq-runtime"
+Environment=STDQ_STATIC_DIR=/opt/obs-master/resources/app.asar/dist
+ExecStart=/opt/obs-master/obs-master /opt/obs-master/resources/app.asar/compiled/desktop-app/graphicsEngine.js
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+NoNewPrivileges=yes
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

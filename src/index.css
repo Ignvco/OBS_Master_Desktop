@@ -7,11 +7,11 @@
 
 @layer base {
   :root {
-    --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
-    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    --font-display: 'Plus Jakarta Sans', sans-serif;
-    --font-editorial: 'Playfair Display', Georgia, serif;
-    --font-condensed: 'Barlow Condensed', sans-serif;
+    --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "Liberation Sans", "DejaVu Sans", Roboto, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, "Liberation Mono", "DejaVu Sans Mono", Menlo, Monaco, Consolas, monospace;
+    --font-display: 'Plus Jakarta Sans', 'Space Grotesk', "Liberation Sans", "DejaVu Sans", sans-serif;
+    --font-editorial: 'Playfair Display', Georgia, "Liberation Serif", "DejaVu Serif", serif;
+    --font-condensed: 'Barlow Condensed', "Liberation Sans Narrow", "DejaVu Sans Condensed", "Arial Narrow", sans-serif;
   }
 
   body {
