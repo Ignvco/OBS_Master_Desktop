@@ -1,8 +1,9 @@
 // OBS MASTER — production desktop entrypoint (Fase 03: Decoupled Control UI + Independent Graphics Engine).
-const { app, BrowserWindow, Menu, Tray, dialog, shell, nativeImage, session, screen } = require('electron');
+const { app, BrowserWindow, Menu, Tray, dialog, shell, nativeImage, session, screen, ipcMain, safeStorage } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const { ensureGraphicsEngine, requestEngineShutdown } = require('./engineClient.cjs');
+const { createCredentialVault } = require('./credentialStore.cjs');
 
 const DATA_DIR_NAME = 'STDQ OBS Master';
 const APP_ID = 'cl.sitedijeraque.obsmaster';
@@ -10,6 +11,7 @@ const PORT = Number(process.env.OBS_MASTER_ENGINE_PORT || 3000);
 let mainWindow;
 let tray;
 let runtimeDir = '';
+let credentialVault = null;
 let explicitQuit = false;
 let resizeTimer;
 let rendererRecoveries = 0;
@@ -98,7 +100,8 @@ function createWindow() {
       sandbox: true,
       webSecurity: true,
       devTools: false,
-      // No preload and no Node APIs exposed to broadcast content.
+      preload: path.join(__dirname, 'preload.cjs'),
+      // Minimal sandboxed preload exposes ONLY purpose-bound OBS credential IPC (no Node APIs, no plaintext decrypt).
     },
   });
   mainWindow.once('ready-to-show', () => mainWindow.show());
@@ -165,6 +168,39 @@ else {
       fs.mkdirSync(runtimeDir, { recursive: true });
       process.env.STDQ_DATA_DIR = runtimeDir;
       process.env.STDQ_STATIC_DIR = path.join(__dirname, 'dist');
+
+      // Initialize secure OS-backed OBS credential vault with strict origin-checked IPC (Fase 04).
+      credentialVault = createCredentialVault({
+        userDataDir: app.getPath('userData'),
+        safeStorage,
+        platform: process.platform,
+      });
+      const assertTrustedSender = (event) => {
+        const senderUrl = event?.senderFrame?.url || '';
+        const allowedPrefix = `http://127.0.0.1:${PORT}/`;
+        if (!senderUrl.startsWith(allowedPrefix)) {
+          throw new Error('Origen IPC no autorizado.');
+        }
+      };
+      ipcMain.handle('obs-credentials:status', async (event) => {
+        assertTrustedSender(event);
+        return await credentialVault.getStatus();
+      });
+      ipcMain.handle('obs-credentials:set', async (event, password) => {
+        assertTrustedSender(event);
+        return await credentialVault.setPassword(password);
+      });
+      ipcMain.handle('obs-credentials:clear', async (event) => {
+        assertTrustedSender(event);
+        return await credentialVault.clearPassword();
+      });
+      ipcMain.handle('obs-credentials:compute-auth', async (event, payload) => {
+        assertTrustedSender(event);
+        if (!payload || typeof payload !== 'object') {
+          return { ok: false, code: 'INVALID_CHALLENGE' };
+        }
+        return await credentialVault.computeAuthResponse(payload.challenge, payload.salt);
+      });
       session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
         // Preserve Copy URL and media export interactions in the studio.
         callback(permission === 'clipboard-sanitized-write');

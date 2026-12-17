@@ -21,9 +21,33 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-async function probeEngine({ port, expectedDataDirHash, timeoutMs = 800 }) {
+function readControlTokenIfPresent(dataDir) {
+  if (!dataDir) return null;
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/api/station/health`, {
+    const tokenPath = path.join(path.resolve(dataDir), ENGINE_CONTROL_TOKEN_FILE);
+    if (!fs.existsSync(tokenPath)) return null;
+    const raw = fs.readFileSync(tokenPath, 'utf8').trim();
+    return raw.length >= 16 ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function verifyIdentityProof(token, nonce, providedHex) {
+  if (typeof providedHex !== 'string' || !/^[0-9a-f]{64}$/i.test(providedHex)) return false;
+  const expected = crypto.createHmac('sha256', token).update(nonce).digest();
+  const actual = Buffer.from(providedHex, 'hex');
+  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+}
+
+async function probeEngine({ port, expectedDataDirHash, dataDir, timeoutMs = 800 }) {
+  try {
+    const controlToken = readControlTokenIfPresent(dataDir);
+    const nonce = controlToken ? crypto.randomBytes(16).toString('hex') : null;
+    const url = nonce
+      ? `http://127.0.0.1:${port}/api/station/health?nonce=${nonce}`
+      : `http://127.0.0.1:${port}/api/station/health`;
+    const res = await fetch(url, {
       signal: AbortSignal.timeout(timeoutMs),
       cache: 'no-store',
     });
@@ -39,6 +63,15 @@ async function probeEngine({ port, expectedDataDirHash, timeoutMs = 800 }) {
       payload.protocolVersion === ENGINE_PROTOCOL_VERSION &&
       payload.dataDirHash === expectedDataDirHash
     ) {
+      // Cryptographic identity proof (04.8): if local 0600 control token exists,
+      // reject any spoofed local service that cannot prove possession of the token.
+      if (controlToken && nonce && !verifyIdentityProof(controlToken, nonce, payload.identityProof)) {
+        return {
+          state: 'FOREIGN_PORT_CONFLICT',
+          reason: `El servicio en el puerto ${port} no superó la verificación criptográfica de identidad del motor gráfico.`,
+          payload,
+        };
+      }
       return { state: 'VERIFIED', health: payload };
     }
     return {
@@ -72,7 +105,7 @@ async function ensureGraphicsEngine({
   const absStaticDir = path.resolve(staticDir);
   const expectedDataDirHash = computeDataDirHash(absDataDir);
 
-  const initial = await probeEngine({ port, expectedDataDirHash });
+  const initial = await probeEngine({ port, expectedDataDirHash, dataDir: absDataDir });
   if (initial.state === 'VERIFIED') {
     return { reused: true, pid: null, health: initial.health };
   }
@@ -111,7 +144,7 @@ async function ensureGraphicsEngine({
     const deadline = Date.now() + readyTimeoutMs;
     let backoff = 100;
     while (Date.now() < deadline) {
-      const check = await probeEngine({ port, expectedDataDirHash, timeoutMs: 600 });
+      const check = await probeEngine({ port, expectedDataDirHash, dataDir: absDataDir, timeoutMs: 600 });
       if (check.state === 'VERIFIED') {
         return { reused: false, pid: spawnedPid, health: check.health };
       }

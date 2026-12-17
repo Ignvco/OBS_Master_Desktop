@@ -3,7 +3,7 @@
  * Owns exclusive persistent storage lock, startup recovery, HTTP/SSE serving,
  * explicit lifecycle state machine, health/readiness contracts, and authenticated local shutdown.
  */
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createReadStream, existsSync, statSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -129,7 +129,16 @@ export function createGraphicsEngineHandler(options: {
     const route = address.split('?')[0];
 
     if (route === '/api/station/health') {
-      sendJson(res, 200, options.getHealth());
+      const payload = options.getHealth();
+      const queryIdx = address.indexOf('?');
+      if (queryIdx !== -1 && options.controlToken) {
+        const params = new URLSearchParams(address.slice(queryIdx + 1));
+        const nonce = params.get('nonce');
+        if (nonce && /^[0-9a-f]{16,64}$/i.test(nonce)) {
+          payload.identityProof = createHmac('sha256', options.controlToken).update(nonce).digest('hex');
+        }
+      }
+      sendJson(res, 200, payload);
       return;
     }
 
@@ -174,6 +183,12 @@ export function createGraphicsEngineHandler(options: {
         service: ENGINE_SERVICE_NAME,
       });
       setImmediate(() => options.onAuthenticatedShutdown?.());
+      return;
+    }
+
+    // Local security (04.8): enforce Origin / Sec-Fetch-Site protection on ALL state-mutating HTTP requests.
+    if (req.method && !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase()) && !safeOrigin(req)) {
+      sendJson(res, 403, { error: 'Origen no autorizado para mutación local.' });
       return;
     }
 

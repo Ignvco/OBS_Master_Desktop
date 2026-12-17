@@ -115,7 +115,7 @@ export async function generateAllSboms(outDir) {
   ];
 
   const payloadSources = [
-    { base: join(ROOT, 'desktop-app'), prefix: '', files: ['main.cjs', 'engineClient.cjs'] },
+    { base: join(ROOT, 'desktop-app'), prefix: '', files: ['main.cjs', 'engineClient.cjs', 'preload.cjs', 'credentialStore.cjs'] },
     { base: join(ROOT, 'desktop-app/assets'), prefix: 'assets/', files: await listFiles(join(ROOT, 'desktop-app/assets')) },
     { base: join(ROOT, 'desktop-app/compiled'), prefix: 'compiled/', files: await listFiles(join(ROOT, 'desktop-app/compiled')) },
     { base: join(ROOT, 'dist'), prefix: 'dist/', files: await listFiles(join(ROOT, 'dist')) },
