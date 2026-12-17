@@ -41,6 +41,10 @@ import {
   type OperationalVisibilityState,
   type ReconciledSceneGraph,
 } from './obsStateReconciler.ts';
+import { RealBitrateEngine, type BitrateSnapshot } from './telemetry/bitrateEngine.ts';
+import { FrameHealthEngine, type FrameHealthSnapshot } from './telemetry/frameHealthEngine.ts';
+import { AudioHealthEngine, MONITORED_AUDIO_SOURCES, type AudioHealthSnapshot } from './telemetry/audioHealthEngine.ts';
+import { nowMonotonicMs } from './telemetry/telemetryContract.ts';
 
 export interface OBSLogEntry {
   time: string;
@@ -170,6 +174,11 @@ export class OBSWebSocketService {
 
   // Reconciled operational graph & diagnostics timestamps
   private graph: ReconciledSceneGraph = createEmptyReconciledGraph(0);
+  private readonly bitrateEngine = new RealBitrateEngine();
+  private readonly frameHealthEngine = new FrameHealthEngine(30);
+  private readonly audioHealthEngine = new AudioHealthEngine(MONITORED_AUDIO_SOURCES);
+  private obsAvailableDiskSpaceMb: number | null = null;
+  private streamReconnecting = false;
   private connectedAtMs: number | null = null;
   private lastSuccessfulRequestAtMs: number | null = null;
   private lastEventAtMs: number | null = null;
@@ -295,6 +304,28 @@ export class OBSWebSocketService {
 
   public getReconciledGraph(): ReconciledSceneGraph {
     return { ...this.graph };
+  }
+
+  public getTelemetrySnapshot(): {
+    bitrate: BitrateSnapshot;
+    frames: FrameHealthSnapshot;
+    audio: AudioHealthSnapshot;
+    availableDiskSpaceMb: number | null;
+    streamReconnecting: boolean;
+    streamCongestion: number | null;
+    streamBytes: number | null;
+    streamDurationMs: number | null;
+  } {
+    return {
+      bitrate: this.bitrateEngine.getSnapshot(nowMonotonicMs()),
+      frames: this.frameHealthEngine.getSnapshot(),
+      audio: this.audioHealthEngine.getSnapshot(),
+      availableDiskSpaceMb: this.obsAvailableDiskSpaceMb,
+      streamReconnecting: this.streamReconnecting,
+      streamCongestion: this.status.streamCongestion ?? null,
+      streamBytes: this.status.streamBytes ?? null,
+      streamDurationMs: this.status.streamDurationMs ?? null,
+    };
   }
 
   public getSourceVisibilityInProgram(sourceName: string, maxFreshnessMs?: number): OperationalVisibilityState {
@@ -584,6 +615,10 @@ export class OBSWebSocketService {
 
     this.rejectAllPendingRequests('Conexión OBS reemplazada por nueva sesión.', true);
     this.graph = createEmptyReconciledGraph(generation);
+    this.bitrateEngine.reset('Nueva generación WebSocket');
+    this.frameHealthEngine.reset();
+    this.audioHealthEngine.reset();
+    this.streamReconnecting = false;
     this.transitionState('CONNECTING', null, null);
 
     const targetUrl = this.getTargetUrl();
@@ -979,6 +1014,10 @@ export class OBSWebSocketService {
       case 'StreamStateChanged':
         this.status.streamActive = Boolean(eventData.outputActive);
         this.graph.streamActive = this.status.streamActive;
+        if (!this.status.streamActive) {
+          this.streamReconnecting = false;
+          this.bitrateEngine.reset('Transmisión detenida');
+        }
         this.uncertainCommands.delete('StartStream');
         this.uncertainCommands.delete('StopStream');
         this.uncertainCommands.delete('ToggleStream');
@@ -1009,6 +1048,36 @@ export class OBSWebSocketService {
         }
         break;
 
+      case 'InputMuteStateChanged':
+        if (typeof eventData.inputName === 'string' && typeof eventData.inputMuted === 'boolean') {
+          this.audioHealthEngine.updateMute(eventData.inputName, eventData.inputMuted, nowMonotonicMs());
+          this.notify();
+        }
+        break;
+
+      case 'InputVolumeChanged':
+        if (typeof eventData.inputName === 'string') {
+          this.audioHealthEngine.updateVolume(
+            eventData.inputName,
+            typeof eventData.inputVolumeMul === 'number' ? eventData.inputVolumeMul : null,
+            typeof eventData.inputVolumeDb === 'number' ? eventData.inputVolumeDb : null,
+            nowMonotonicMs(),
+          );
+          this.notify();
+        }
+        break;
+
+      case 'InputVolumeMeters':
+        if (Array.isArray(eventData.inputs)) {
+          const changed = this.audioHealthEngine.ingestVolumeMeters(
+            eventData.inputs,
+            nowMonotonicMs(),
+            Boolean(this.status.streamActive),
+          );
+          if (changed) this.notify();
+        }
+        break;
+
       // Structural invalidations: immediately mark state UNKNOWN/stale and resync (read-only)
       case 'CurrentSceneCollectionChanged':
       case 'CurrentProfileChanged':
@@ -1020,6 +1089,9 @@ export class OBSWebSocketService {
       case 'InputNameChanged':
       case 'InputRemoved':
       case 'InputSettingsChanged':
+        if (eventType === 'InputRemoved' && typeof eventData.inputName === 'string') {
+          this.audioHealthEngine.handleInputRemoved(eventData.inputName, nowMonotonicMs());
+        }
         this.invalidateAndScheduleResync(generation, eventType);
         break;
 
@@ -1334,7 +1406,8 @@ export class OBSWebSocketService {
       const start = performance.now();
       const stats = await this.sendRequest<Record<string, any>>('GetStats');
       if (generation !== this.activeGeneration) return;
-      const latency = Math.round(performance.now() - start);
+      const monoNow = nowMonotonicMs();
+      const latency = Math.round(monoNow - start);
 
       if (stats && typeof stats.cpuUsage === 'number') {
         this.status.latencyMs = latency;
@@ -1342,27 +1415,86 @@ export class OBSWebSocketService {
         this.status.memoryUsageMb = Math.round(stats.memoryUsage || 0);
         this.status.fps = Number((stats.activeFps || 0).toFixed(1));
         this.status.renderTimeAverageMs = Number((stats.averageFrameRenderTime || 0).toFixed(1));
+        if (typeof stats.availableDiskSpace === 'number' && Number.isFinite(stats.availableDiskSpace)) {
+          this.obsAvailableDiskSpaceMb = Number(stats.availableDiskSpace.toFixed(1));
+        }
       }
 
+      let streamParsed: ReturnType<typeof parseStreamStatusV5> = null;
       try {
         const streamRaw = await this.sendRequest<Record<string, any>>('GetStreamStatus');
         if (generation !== this.activeGeneration) return;
-        const parsed = parseStreamStatusV5(streamRaw);
-        if (parsed) {
-          this.status.streamActive = parsed.outputActive;
-          this.graph.streamActive = parsed.outputActive;
-          // Official v5 GetStreamStatus does NOT provide outputKbitsPerSec;
-          // mark bitrateKnown = false (derived bitrate belongs to Phase 05) instead of reading a nonexistent field.
-          this.status.bitrateKnown = false;
-          this.status.kbitsPerSec = 0;
-          this.status.streamBytes = parsed.outputBytes;
-          this.status.streamDurationMs = parsed.outputDurationMs;
-          this.status.streamCongestion = parsed.outputCongestion;
-          this.status.droppedFrames = parsed.outputSkippedFrames ?? 0;
-          this.status.totalFrames = parsed.outputTotalFrames ?? 0;
+        streamParsed = parseStreamStatusV5(streamRaw);
+        if (streamParsed) {
+          this.status.streamActive = streamParsed.outputActive;
+          this.graph.streamActive = streamParsed.outputActive;
+          this.streamReconnecting = streamParsed.outputReconnecting;
+          this.status.streamBytes = streamParsed.outputBytes;
+          this.status.streamDurationMs = streamParsed.outputDurationMs;
+          this.status.streamCongestion = streamParsed.outputCongestion;
+          this.status.droppedFrames = streamParsed.outputSkippedFrames ?? 0;
+          this.status.totalFrames = streamParsed.outputTotalFrames ?? 0;
+
+          // Phase 05: Real bitrate derivation from delta outputBytes / delta outputDurationMs
+          const derived = this.bitrateEngine.ingest({
+            sessionId: this.activeConnectionId || `gen-${generation}`,
+            connectionGeneration: generation,
+            outputActive: streamParsed.outputActive,
+            outputReconnecting: streamParsed.outputReconnecting,
+            outputBytes: streamParsed.outputBytes,
+            outputDurationMs: streamParsed.outputDurationMs,
+            sampledAtMonotonicMs: nowMonotonicMs(),
+          });
+          this.status.bitrateKnown = derived.quality === 'VALID' && derived.instantKbps !== null;
+          this.status.kbitsPerSec = derived.quality === 'VALID' && derived.instantKbps !== null ? Math.round(derived.instantKbps) : 0;
         }
       } catch {
         // Stream status unavailable; keep existing known/unknown markers without inventing data
+      }
+
+      // Phase 05: Separate Rendering Lag, Encoding Lag, and Stream Output Drops
+      this.frameHealthEngine.ingest({
+        sessionId: this.activeConnectionId || `gen-${generation}`,
+        targetFps: 30,
+        activeFps: typeof stats?.activeFps === 'number' ? stats.activeFps : null,
+        averageFrameRenderTimeMs: typeof stats?.averageFrameRenderTime === 'number' ? stats.averageFrameRenderTime : null,
+        renderSkippedFrames: typeof stats?.renderSkippedFrames === 'number' ? stats.renderSkippedFrames : null,
+        renderTotalFrames: typeof stats?.renderTotalFrames === 'number' ? stats.renderTotalFrames : null,
+        outputSkippedFrames: typeof stats?.outputSkippedFrames === 'number' ? stats.outputSkippedFrames : null,
+        outputTotalFrames: typeof stats?.outputTotalFrames === 'number' ? stats.outputTotalFrames : null,
+        streamActive: Boolean(streamParsed?.outputActive),
+        streamSkippedFrames: streamParsed?.outputSkippedFrames ?? null,
+        streamTotalFrames: streamParsed?.outputTotalFrames ?? null,
+        sampledAtMonotonicMs: monoNow,
+      });
+
+      // Read-only poll of monitored OBS audio inputs (only when present in reconciled scenes)
+      const presentInputs = new Set<string>();
+      for (const sc of this.status.scenes) {
+        for (const src of sc.sources) presentInputs.add(src.name);
+      }
+      if (this.status.scenes.length > 0) {
+        this.audioHealthEngine.markSourcePresence(presentInputs, monoNow);
+        for (const audioName of MONITORED_AUDIO_SOURCES) {
+          if (!presentInputs.has(audioName)) continue;
+          try {
+            const muteRes = await this.sendRequest<{ inputMuted?: boolean }>('GetInputMute', { inputName: audioName });
+            if (generation !== this.activeGeneration) return;
+            if (typeof muteRes?.inputMuted === 'boolean') {
+              this.audioHealthEngine.updateMute(audioName, muteRes.inputMuted, nowMonotonicMs());
+            }
+            const volRes = await this.sendRequest<{ inputVolumeMul?: number; inputVolumeDb?: number }>('GetInputVolume', { inputName: audioName });
+            if (generation !== this.activeGeneration) return;
+            this.audioHealthEngine.updateVolume(
+              audioName,
+              typeof volRes?.inputVolumeMul === 'number' ? volRes.inputVolumeMul : null,
+              typeof volRes?.inputVolumeDb === 'number' ? volRes.inputVolumeDb : null,
+              nowMonotonicMs(),
+            );
+          } catch {
+            // Optional audio input query error ignored safely
+          }
+        }
       }
 
       const timeStr = new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -1434,6 +1566,10 @@ export class OBSWebSocketService {
 
     this.rejectAllPendingRequests('Desconectado manualmente', false);
     this.graph = createEmptyReconciledGraph(this.activeGeneration);
+    this.bitrateEngine.reset('Desconectado manualmente');
+    this.frameHealthEngine.reset();
+    this.audioHealthEngine.reset();
+    this.streamReconnecting = false;
     this.transitionState('DISCONNECTED', null, null);
     this.addLog('info', 'Desconectado de OBS Studio.');
   }
