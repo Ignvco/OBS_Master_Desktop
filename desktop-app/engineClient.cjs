@@ -159,13 +159,15 @@ async function requestEngineShutdown({ port = 3000, dataDir, timeoutMs = 5_000 }
     throw err;
   }
   const expectedDataDirHash = computeDataDirHash(absDataDir);
+  const lockPath = path.join(absDataDir, '.writer.lock');
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const check = await probeEngine({ port, expectedDataDirHash, timeoutMs: 300 });
-    if (check.state === 'STOPPED') return { stopped: true };
-    await sleep(100);
+    if (check.state === 'STOPPED' && !fs.existsSync(lockPath)) return { stopped: true };
+    await sleep(60);
   }
-  return { stopped: false };
+  const finalCheck = await probeEngine({ port, expectedDataDirHash, timeoutMs: 300 });
+  return { stopped: finalCheck.state === 'STOPPED' };
 }
 
 module.exports = {
