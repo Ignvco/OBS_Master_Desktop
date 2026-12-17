@@ -1,5 +1,5 @@
-// OBS MASTER — production desktop entrypoint (Fase 03: Decoupled Control UI + Independent Graphics Engine).
-const { app, BrowserWindow, Menu, Tray, dialog, shell, nativeImage, session, screen, ipcMain, safeStorage } = require('electron');
+// OBS MASTER — production desktop entrypoint (Fase 03 + Fase 08: XFCE tray fallback & powerMonitor safety).
+const { app, BrowserWindow, Menu, Tray, dialog, shell, nativeImage, session, screen, ipcMain, safeStorage, powerMonitor } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const { ensureGraphicsEngine, requestEngineShutdown } = require('./engineClient.cjs');
@@ -11,6 +11,7 @@ const APP_ID = 'cl.sitedijeraque.obsmaster';
 const PORT = Number(process.env.OBS_MASTER_ENGINE_PORT || 3000);
 let mainWindow;
 let tray;
+let trayAvailable = false;
 let runtimeDir = '';
 let credentialVault = null;
 let explicitQuit = false;
@@ -23,7 +24,7 @@ function storedWindowBounds() {
   try {
     const bounds = JSON.parse(fs.readFileSync(WINDOW_STATE(), 'utf8'));
     if (![bounds.x, bounds.y, bounds.width, bounds.height].every(Number.isFinite)) return {};
-    if (bounds.width < 1120 || bounds.height < 720 || bounds.width > 8000 || bounds.height > 5000) return {};
+    if (bounds.width < 1024 || bounds.height < 680 || bounds.width > 8000 || bounds.height > 5000) return {};
     const visible = screen.getAllDisplays().some(d => {
       const r = d.workArea;
       return bounds.x < r.x + r.width - 160 && bounds.x + bounds.width > r.x + 160
@@ -91,7 +92,7 @@ function showWindow() {
 function createWindow() {
   mainWindow = new BrowserWindow({
     title: 'SI TE DIJERA QUE? | OBS MASTER',
-    width: 1540, height: 940, minWidth: 1120, minHeight: 720,
+    width: 1540, height: 940, minWidth: 1024, minHeight: 680,
     ...storedWindowBounds(),
     backgroundColor: '#090A0D', show: false, autoHideMenuBar: true,
     icon: path.join(__dirname, 'assets', 'icon.png'),
@@ -118,7 +119,15 @@ function createWindow() {
     }
   });
   mainWindow.on('close', e => {
-    if (!explicitQuit) { e.preventDefault(); mainWindow.hide(); }
+    if (!explicitQuit) {
+      e.preventDefault();
+      // 08.6 XFCE fallback: if no system tray is available, never trap the operator with an unreachable hidden window.
+      if (trayAvailable) {
+        mainWindow.hide();
+      } else {
+        requestUiExit();
+      }
+    }
   });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https:\/\//i.test(url)) {
@@ -137,18 +146,55 @@ function createWindow() {
   mainWindow.loadURL(`http://127.0.0.1:${PORT}/`);
 }
 
+function installApplicationMenuFallback() {
+  // 08.6 XFCE accessibility: Alt menu bar provides window restore & safe exit even without a system tray.
+  const menu = Menu.buildFromTemplate([
+    {
+      label: 'OBS MASTER',
+      submenu: [
+        { label: 'Mostrar ventana principal', click: showWindow },
+        { label: 'Abrir carpeta de datos', click: () => shell.openPath(path.join(app.getPath('userData'), '.stdq-runtime')) },
+        { type: 'separator' },
+        { label: 'Cerrar solo interfaz (mantiene gráficas activas)', accelerator: 'CmdOrCtrl+Q', click: requestUiExit },
+        { label: 'Detener motor gráfico (detiene overlays OBS)', click: () => { void requestEngineStopAndExit(); } },
+      ],
+    },
+  ]);
+  Menu.setApplicationMenu(menu);
+}
+
+function registerPassivePowerSessionHooks() {
+  // 08.19 Power & Session Safety: strictly observational; NEVER auto-start streams or replay critical commands on resume.
+  if (!powerMonitor || typeof powerMonitor.on !== 'function') return;
+  powerMonitor.on('resume', () => {
+    // No automatic OBS mutations; Broadcast Guardian requires explicit fresh reconciliation.
+  });
+  powerMonitor.on('unlock-screen', () => {
+    // Independent Graphics Engine continues uninterrupted across screen locks.
+  });
+}
+
 function createTray() {
-  const iconPath = path.join(__dirname, 'assets', 'icon.png');
-  tray = new Tray(nativeImage.createFromPath(iconPath));
-  tray.setToolTip('OBS MASTER · Motor gráfico independiente activo');
-  tray.setContextMenu(Menu.buildFromTemplate([
-    { label: 'Abrir OBS MASTER', click: showWindow },
-    { label: 'Abrir carpeta de datos', click: () => shell.openPath(path.join(app.getPath('userData'), '.stdq-runtime')) },
-    { type: 'separator' },
-    { label: 'Cerrar interfaz (mantiene gráficas activas)', click: requestUiExit },
-    { label: 'Detener motor gráfico (detiene overlays OBS)', click: () => { void requestEngineStopAndExit(); } },
-  ]));
-  tray.on('double-click', showWindow);
+  if (process.env.OBS_MASTER_NO_TRAY === '1') {
+    trayAvailable = false;
+    return;
+  }
+  try {
+    const iconPath = path.join(__dirname, 'assets', 'icon.png');
+    tray = new Tray(nativeImage.createFromPath(iconPath));
+    tray.setToolTip('OBS MASTER · Motor gráfico independiente activo');
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: 'Abrir OBS MASTER', click: showWindow },
+      { label: 'Abrir carpeta de datos', click: () => shell.openPath(path.join(app.getPath('userData'), '.stdq-runtime')) },
+      { type: 'separator' },
+      { label: 'Cerrar interfaz (mantiene gráficas activas)', click: requestUiExit },
+      { label: 'Detener motor gráfico (detiene overlays OBS)', click: () => { void requestEngineStopAndExit(); } },
+    ]));
+    tray.on('double-click', showWindow);
+    trayAvailable = true;
+  } catch {
+    trayAvailable = false;
+  }
 }
 
 // Use a stable data location before the Chromium profile/session initializes.
@@ -228,6 +274,8 @@ else {
         useElectronAsNode: true,
       });
 
+      installApplicationMenuFallback();
+      registerPassivePowerSessionHooks();
       createWindow();
       createTray();
     } catch (error) {

@@ -58,6 +58,19 @@ function parseLinuxProcStatCpu(text) {
   return { idle, total };
 }
 
+function classifyLinuxInterface(name) {
+  if (/^(docker|veth|br-|virbr|tun|tap|wg|tailscale|zt|podman|cni)/.test(name)) {
+    return { interfaceKind: 'virtual', isVirtual: true };
+  }
+  if (/^(wl|wlan|wlp)/.test(name)) {
+    return { interfaceKind: 'wifi', isVirtual: false };
+  }
+  if (/^(eth|enp|eno|ens|enx)/.test(name)) {
+    return { interfaceKind: 'ethernet', isVirtual: false };
+  }
+  return { interfaceKind: 'other', isVirtual: false };
+}
+
 function parseLinuxNetDev(text, sysNetRoot) {
   const interfaces = [];
   for (const line of text.split('\n').slice(2)) {
@@ -83,11 +96,15 @@ function parseLinuxNetDev(text, sysNetRoot) {
       if (!isReadError(dupRaw) && (dupRaw === 'full' || dupRaw === 'half')) duplex = dupRaw;
     }
 
+    const kind = classifyLinuxInterface(name);
     interfaces.push({
       name,
+      interfaceKind: kind.interfaceKind,
+      isVirtual: kind.isVirtual,
       operState,
       linkSpeedMbps,
       duplex,
+      linkSpeedScope: 'LAN_NEGOTIATED_NOT_INTERNET_BANDWIDTH',
       rxBytes: cols[0],
       rxErrors: cols[2],
       rxDrops: cols[3],
@@ -284,6 +301,7 @@ function createHostTelemetryCollector(options = {}) {
 
   let prevCpuTotals = null;
   let prevProcStat = null;
+  const prevNetCounters = new Map();
   let cachedSnapshot = null;
   let cachedAtMono = -Infinity;
 
@@ -393,7 +411,33 @@ function createHostTelemetryCollector(options = {}) {
       }
       const netRaw = safeReadText(path.join(procRoot, 'net', 'dev'));
       if (!isReadError(netRaw)) {
-        networkInterfaces = parseLinuxNetDev(netRaw, path.join(sysRoot, 'class', 'net'));
+        const parsedNet = parseLinuxNetDev(netRaw, path.join(sysRoot, 'class', 'net'));
+        // 08.16 — Derive per-interface RX/TX rates safely with counter-reset detection (F08-33, F08-34)
+        const seenNames = new Set();
+        networkInterfaces = parsedNet.map((iface) => {
+          seenNames.add(iface.name);
+          const prev = prevNetCounters.get(iface.name);
+          prevNetCounters.set(iface.name, { rxBytes: iface.rxBytes, txBytes: iface.txBytes, atMonoMs: nowMono });
+          if (!prev) {
+            return { ...iface, rxBytesPerSec: null, txBytesPerSec: null, rateQuality: 'WARMING_UP' };
+          }
+          const dtSec = (nowMono - prev.atMonoMs) / 1000;
+          const dRx = iface.rxBytes - prev.rxBytes;
+          const dTx = iface.txBytes - prev.txBytes;
+          if (dtSec <= 0 || dRx < 0 || dTx < 0) {
+            return { ...iface, rxBytesPerSec: null, txBytesPerSec: null, rateQuality: 'COUNTER_RESET' };
+          }
+          return {
+            ...iface,
+            rxBytesPerSec: Math.round(dRx / dtSec),
+            txBytesPerSec: Math.round(dTx / dtSec),
+            rateQuality: 'VALID',
+          };
+        });
+        // Prune vanished interfaces so map remains bounded across USB NIC hotplug events
+        for (const existing of prevNetCounters.keys()) {
+          if (!seenNames.has(existing)) prevNetCounters.delete(existing);
+        }
       }
       sensors = readLinuxSensors(sysRoot);
       power = readLinuxPower(sysRoot);
