@@ -6,7 +6,7 @@ echo   OBS MASTER V4.0 RC1 - DRAFT / PREVIEW / PUBLISH
  echo ===============================================================
 echo.
 where npm >nul 2>&1 || (echo ERROR: npm no disponible.& goto :fail)
-if not exist node_modules (echo ERROR: dependencias ausentes. Ejecuta npm install primero.& goto :fail)
+if not exist node_modules (echo ERROR: dependencias ausentes. Ejecuta npm ci primero.& goto :fail)
 echo [1/4] TypeScript semantico...
 call npm run lint || goto :fail
 echo [2/4] Pruebas automatizadas y seguridad de publicacion...

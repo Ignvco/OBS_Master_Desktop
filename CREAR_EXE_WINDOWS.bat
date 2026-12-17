@@ -1,6 +1,7 @@
 @echo off
 setlocal EnableExtensions
 cd /d "%~dp0"
+call npm run check:runtime || exit /b 1
 echo.
 echo  ==============================================
 echo    SI TE DIJERA QUE?  OBS MASTER  DESKTOP
@@ -9,7 +10,7 @@ echo    SI TE DIJERA QUE?  OBS MASTER  DESKTOP
  echo.
 where node >nul 2>&1 || (echo ERROR: Instala Node.js LTS.& goto :fail)
 where npm >nul 2>&1 || (echo ERROR: npm no encontrado.& goto :fail)
-if not exist node_modules (echo Dependencias de React ausentes. Ejecutando npm install...& call npm install || goto :fail)
+call npm ci --include=optional || goto :fail
 echo [1/6] TypeScript...
 call npm run lint || goto :fail
 echo [2/6] Pruebas...
@@ -23,15 +24,7 @@ if exist desktop-app\dist rmdir /s /q desktop-app\dist
 xcopy /e /i /q dist desktop-app\dist >nul || goto :fail
 echo [6/6] Empaquetando Electron...
 cd /d "%~dp0desktop-app"
-rem Version desktop 3.7: sincronizar su lock antes de npm ci para evitar EUSAGE.
-rem El lock del frontend permanece intacto.
-if exist package-lock.json (
-  call npm install --package-lock-only --include=optional --no-audit --no-fund || goto :fail
-  call npm ci --no-audit --no-fund || goto :fail
-) else (
-  call npm install --include=optional --no-audit --no-fund || goto :fail
-)
-if errorlevel 1 goto :fail
+call npm ci --include=optional || goto :fail
 call npm run dist:win || goto :fail
  echo.
  echo OK: revisa desktop-app\release\

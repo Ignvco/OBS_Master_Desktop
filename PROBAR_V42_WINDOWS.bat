@@ -1,6 +1,7 @@
 @echo off
 setlocal EnableExtensions
 cd /d "%~dp0"
+call npm run check:runtime || exit /b 1
 chcp 65001 >nul
 
 echo ============================================================

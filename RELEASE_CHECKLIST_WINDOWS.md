@@ -3,9 +3,9 @@
 ## Build e integridad
 
 - [ ] Windows x64, Node.js LTS y red disponibles.
-- [ ] `npm ci` o `npm install` (dependencias sincronizadas).
+- [ ] `npm ci --include=optional` (dependencias sincronizadas).
 - [ ] `npm run lint` sin errores.
-- [ ] `npm run test:core` con todas las pruebas aprobadas (base: 59).
+- [ ] `npm run test:core` con todas las pruebas aprobadas (base: 158).
 - [ ] `npm run build` sin errores.
 - [ ] `npm run desktop:server` compila el servidor sin Vite.
 - [ ] `CREAR_EXE_WINDOWS.bat` genera instalador NSIS y portable reales.

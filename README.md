@@ -10,7 +10,46 @@ Estación visual React 19 + TypeScript + Vite para controlar OBS Studio mediante
 
 **Equipo:** Windows (OBS / EMEET / cámara virtual / StreamYard). La Mac opera el audio por separado.
 
-## Windows (Node.js 22 LTS)
+## Desarrollo reproducible
+
+Usa Node.js 24.22.3 x64 con npm 11.19.1 incluido en la distribución oficial.
+Con nvm en Linux puedes ejecutar `nvm install` y `nvm use` en la raíz.
+En Windows usa el paquete oficial x64 de esa versión. El runtime incluido en Electron
+es independiente. Los campos devEngines de ambos proyectos exigen la pareja fijada.
+Para cambiarla hay que revisar .nvmrc, los dos manifiestos y sus locks juntos.
+
+Desde la raíz, con acceso al registro oficial de npm y a las descargas de Electron, ejecuta los siguientes comandos.
+
+```sh
+npm run check:runtime
+npm ci --include=optional
+cd desktop-app
+npm ci --include=optional
+cd ..
+npm ls --all
+npm --prefix desktop-app ls --all
+npm run lint
+npm run test:core
+npm run build
+npm run desktop:server
+node scripts/smoke-server.mjs
+git diff --exit-code HEAD -- package.json package-lock.json desktop-app/package.json desktop-app/package-lock.json
+```
+
+Ejecuta por separado `npm audit --json` en cada directorio. Un código distinto de
+cero requiere revisar el JSON. Se mantienen alertas conocidas en esta versión.
+La raíz conserva legacy-peer-deps en .npmrc. No borres ni regeneres los locks para
+sortear un fallo. Si la red usa un proxy HTTPS configurado, Electron puede necesitar
+`ELECTRON_GET_USE_PROXY=1`. No almacenes credenciales en el repositorio.
+Usa Vite solo en localhost.
+
+El workflow Reproducibility verifica Ubuntu 24.04 y Windows 2025 x64 en PR o por
+ejecución manual. Los avisos de seguridad hacen fallar la comprobación y se conservan
+los informes durante siete días. La prueba HTTP usa datos temporales y el servidor
+compilado en un puerto efímero. No prueba la UI de Electron ni OBS. macOS tiene
+binarios de Node disponibles, pero queda fuera de la matriz y sin certificar.
+
+## Windows (Node.js 24.22.3 y npm 11.19.1)
 
 1. `INSTALAR_WINDOWS.bat` — instala las dependencias.
 2. `INICIAR_WINDOWS.bat` — inicia el panel en `http://localhost:3000`.

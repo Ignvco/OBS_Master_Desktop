@@ -1,0 +1,70 @@
+name: Reproducibility
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          architecture: x64
+          package-manager-cache: false
+      - name: Runtime and locks
+        run: |
+          mkdir evidence
+          node -e "require('node:assert/strict').equal(process.arch, 'x64')"
+          npm run check:runtime | tee evidence/runtime.txt
+      - name: Frozen installation
+        run: |
+          npm ci --include=optional 2>&1 | tee evidence/root-ci.txt
+          (cd desktop-app && npm ci --include=optional) 2>&1 | tee evidence/desktop-ci.txt
+          npm ls --all > evidence/root-tree.txt
+          (cd desktop-app && npm ls --all) > evidence/desktop-tree.txt
+      - name: TypeScript and historical tests
+        run: |
+          npm run lint 2>&1 | tee evidence/lint.txt
+          npm run test:core 2>&1 | tee evidence/tests.txt
+          node -e "const log = require('fs').readFileSync('evidence/tests.txt','utf8'); require('assert').ok(Number(log.match(/^[^\w]*pass (\d+)/m)?.[1]) >= 158)"
+      - name: Production build and HTTP checks
+        run: |
+          npm run build 2>&1 | tee evidence/build.txt
+          npm run desktop:server 2>&1 | tee evidence/server.txt
+          node scripts/smoke-server.mjs 2>&1 | tee evidence/smoke.txt
+      - name: Audit both dependency graphs
+        if: always()
+        run: |
+          mkdir -p evidence
+          root=0
+          desktop=0
+          npm audit --json > evidence/root-audit.json || root=$?
+          (cd desktop-app && npm audit --json) > evidence/desktop-audit.json || desktop=$?
+          echo "root=$root desktop=$desktop" | tee evidence/audit-status.txt
+          test "$root" = 0 && test "$desktop" = 0
+      - name: Check frozen files
+        if: always()
+        run: |
+          git diff --exit-code HEAD -- package.json package-lock.json desktop-app/package.json desktop-app/package-lock.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: checks-${{ matrix.os }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
