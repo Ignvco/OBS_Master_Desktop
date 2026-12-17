@@ -29,6 +29,7 @@ import {
   ChevronRight
 } from 'lucide-react';
 import { formatTime } from '../../utils/animationEngine';
+import { BroadcastGuardianBar } from '../guardian/BroadcastGuardianBar';
 
 interface BroadcastControlSpaceProps {
   episode: EpisodeData;
@@ -216,6 +217,15 @@ export const BroadcastControlSpace: React.FC<BroadcastControlSpaceProps> = ({
         <div><span>MODO ESTUDIO</span><strong>{obsStatus.studioMode?'Preview protegido':'Cambio directo de escenas'}</strong></div>
         <div><span>OPERACIONES</span><strong>{pendingComponents.length?`${pendingComponents.length} en curso`:'Sin operaciones pendientes'}</strong></div>
       </div>
+
+      {/* Broadcast Guardian Operator Safety Console (Fase 06) */}
+      <BroadcastGuardianBar
+        obsStatus={obsStatus}
+        linkedBrowserSourcesCount={report.verified}
+        pendingComponentsCount={pendingComponents.length}
+        onEmergencyGraphicsClear={onHideAllComponents}
+      />
+
       {/* DUAL MONITORS: PREVIEW & PROGRAM */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* PREVIEW MONITOR (GREEN TALLY) */}

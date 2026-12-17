@@ -21,6 +21,7 @@ import { NotificationToast, ToastMessage } from './components/common/Notificatio
 import { MissionControlSpace } from './components/spaces/MissionControlSpace';
 import { PreflightRundownSpace } from './components/spaces/PreflightRundownSpace';
 import { BroadcastControlSpace } from './components/spaces/BroadcastControlSpace';
+import { broadcastGuardian } from './services/guardian/broadcastGuardian';
 import { ContentStudioSpace } from './components/spaces/ContentStudioSpace';
 import { AssetLibrarySpace } from './components/spaces/AssetLibrarySpace';
 import { BroadcastOverlayRenderer } from './components/overlays/BroadcastOverlayRenderer';
@@ -43,7 +44,8 @@ export default function App() {
   }
 
   // Station Application State
-  const [activeSpace, setActiveSpace] = useState<NavigationSpace>('inicio');
+  const initialSpace: NavigationSpace = urlParams.get('guardianScenario') ? 'en-vivo' : 'inicio';
+  const [activeSpace, setActiveSpace] = useState<NavigationSpace>(initialSpace);
   const [studioFocusGraphic,setStudioFocusGraphic]=useState<string|null>(null);
   const [episode, setEpisode] = useState<EpisodeData>(() => StorageService.loadEpisode());
   const [components, setComponents] = useState<Record<ComponentType, EditorialComponentConfig>>(() =>
@@ -95,12 +97,19 @@ export default function App() {
     saveTimer.current = setTimeout(() => { saveTimer.current = null; void flushComponentChanges(); }, delayMs);
   };
 
-  // Subscribe to OBS WebSocket status updates
+  // Subscribe to OBS WebSocket status updates and keep Broadcast Guardian confirmation grants synchronized
   useEffect(() => {
     const unsubscribe = obsService.subscribe((newStatus) => {
       setObsStatus(newStatus);
     });
-    return () => unsubscribe();
+    const unhookGuardian = obsService.registerGuardianHooks({
+      onInvalidate: () => broadcastGuardian.invalidateAllConfirmations(),
+      onReconciled: () => broadcastGuardian.markStateReconciled(),
+    });
+    return () => {
+      unsubscribe();
+      unhookGuardian();
+    };
   }, []);
 
   // Sync station and OBS Browser Sources through the local bridge. On first run,
