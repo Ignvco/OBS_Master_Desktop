@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from 'node:http';
 import { createReadStream, existsSync, statSync } from 'node:fs';
 import { resolve, sep, extname } from 'node:path';
-import { stationMiddleware } from '../src/server/stationBridge.ts';
+import { ensureStationReady, stationMiddleware } from '../src/server/stationBridge.ts';
 
 const MIME: Record<string, string> = {
   '.html':'text/html; charset=utf-8', '.js':'text/javascript; charset=utf-8',
@@ -60,6 +60,7 @@ export function createStationHandler(staticDir: string) {
 }
 
 export async function startStationServer(options: {port:number, staticDir:string}): Promise<Server[]> {
+  await ensureStationReady();
   const handler = createStationHandler(options.staticDir);
   const listen = (host: string) => new Promise<Server>((resolveServer, rejectServer) => {
     const server = createServer(handler);

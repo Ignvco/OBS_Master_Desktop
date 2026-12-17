@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DATA_DIRECTORY } from './runtimePaths.ts';
+import { atomicWriteFileSync } from './atomicStorage.ts';
 
 const DIRECTORY = resolve(DATA_DIRECTORY, 'assets');
 export const MAX_LOGO_BYTES = 4 * 1024 * 1024;
@@ -20,10 +21,9 @@ export function storeLogo(bytes: Buffer, expectedMime: string): string {
   if (bytes.length === 0 || bytes.length > MAX_LOGO_BYTES) throw new Error('Tamaño de imagen no permitido (máx. 4 MB).');
   const mime = sniffLogoMime(bytes);
   if (!mime || mime !== expectedMime) throw new Error('Formato real de imagen no coincide con el declarado.');
-  mkdirSync(DIRECTORY, { recursive: true });
   const ext = mime === 'image/png' ? 'png' : mime === 'image/jpeg' ? 'jpg' : 'webp';
   const id = `${randomUUID()}.${ext}`;
-  writeFileSync(resolve(DIRECTORY, id), bytes, { flag: 'wx', mode: 0o600 });
+  atomicWriteFileSync(resolve(DIRECTORY, id), bytes, { mode: 0o600, tag: 'logo-tmp' });
   return `/api/station/assets/${id}`;
 }
 

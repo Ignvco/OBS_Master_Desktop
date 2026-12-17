@@ -1,7 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { DATA_DIRECTORY, STATIC_DIRECTORY } from './runtimePaths.ts';
 import { emptyLibrary, isEpisode, isLibrary, isMediaAsset, upsertAsset, upsertEpisode, validSettings } from '../utils/libraryCatalog.ts';
+import { atomicWriteFileSync } from './atomicStorage.ts';
 import type { LibraryCatalog, MediaAsset } from '../types/index.ts';
 
 const FILE = resolve(DATA_DIRECTORY, 'library.json');
@@ -34,10 +35,7 @@ export function readLibrary(): LibraryCatalog {
 
 function persist(library: LibraryCatalog) {
   if (!isLibrary(library)) throw new Error('Catálogo de biblioteca inválido.');
-  mkdirSync(dirname(FILE), { recursive: true });
-  const tmp = `${FILE}.tmp`;
-  writeFileSync(tmp, JSON.stringify(library), { encoding: 'utf8', mode: 0o600 });
-  renameSync(tmp, FILE);
+  atomicWriteFileSync(FILE, JSON.stringify(library), { mode: 0o600, tag: 'tmp' });
   cached = structuredClone(library);
 }
 

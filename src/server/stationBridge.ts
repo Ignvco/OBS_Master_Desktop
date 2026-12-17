@@ -1,64 +1,267 @@
 /**
- * Local-only shared state bridge for OBS Browser Sources.
+ * Local-only shared state bridge for OBS Browser Sources (Fase 02 — Hardened Persistence Engine).
  * Vite dev and preview load the same persisted snapshot. Does not contain OBS credentials.
  */
 import type { Plugin } from 'vite';
 import { isCustomRegistry } from '../utils/componentRegistry.ts';
 import { MAX_LOGO_BYTES, readLogo, storeLogo } from './logoAsset.ts';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { DATA_DIRECTORY } from './runtimePaths.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { libraryWithStatus, mutateLibrary } from './libraryStore.ts';
-import { deleteMediaFile, mediaFile, serveMedia, uploadMedia, MAX_MEDIA_BYTES } from './mediaStore.ts';
-import { createBackup, listBackups, restoreBackup, inspectRuntime } from './recovery.ts';
-import { resetLibraryCache } from './libraryStore.ts';
-import {readStudioPresets,mutateStudioPresets} from './studioPresetsStore.ts';
-import {applyPublication,saveRevision,restoreRevisionToDraft,manageRevision, operationalOnlyPatch} from '../utils/publicationEngine.ts';
-import type {EditorialComponentConfig} from '../types/index.ts';
-import type {PublicationDocument} from '../utils/publicationEngine.ts';
+import { libraryWithStatus, mutateLibrary, resetLibraryCache } from './libraryStore.ts';
+import { deleteMediaFile, serveMedia, uploadMedia, MAX_MEDIA_BYTES } from './mediaStore.ts';
+import {
+  createBackup,
+  inspectBackups,
+  inspectRuntime,
+  listBackups,
+  recoverPendingTransactions,
+  restoreBackup,
+} from './recovery.ts';
+import { readStudioPresets, mutateStudioPresets } from './studioPresetsStore.ts';
+import {
+  applyPublication,
+  saveRevision,
+  restoreRevisionToDraft,
+  manageRevision,
+  operationalOnlyPatch,
+} from '../utils/publicationEngine.ts';
+import type { EditorialComponentConfig } from '../types/index.ts';
+import type { PublicationDocument } from '../utils/publicationEngine.ts';
+import {
+  PersistenceError,
+  SerializedQueue,
+  atomicWriteFileSync,
+  classifyFsError,
+  cleanupOrphanTempsSync,
+} from './atomicStorage.ts';
+import {
+  isValidGraphicRecord,
+  neutralizeLiveBroadcastFlags,
+  stampStationDocument,
+  validateAndMigrateStation,
+  type LiveStateStatus,
+  type StationDocument,
+} from './persistenceSchema.ts';
 
-const FIELDS = new Set(['episode', 'components', 'customComponents', 'draftComponents', 'draftCustomComponents', 'countdown']);
+const FIELDS = new Set([
+  'episode',
+  'components',
+  'customComponents',
+  'draftComponents',
+  'draftCustomComponents',
+  'countdown',
+]);
 const FILE = resolve(DATA_DIRECTORY, 'station.json');
-let cached: Record<string, unknown> | null = null;
+const MAX_SSE_BACKLOG_BYTES = 512 * 1024;
+
+let cached: StationDocument | null = null;
+let legacyMigrationPending = false;
+let startupRecoveryPromise: Promise<unknown> | null = null;
 const subscribers = new Set<ServerResponse>();
-/** Never send drafts or publication history into the OBS Browser Source stream. */
-function broadcastSnapshot(state: Record<string, unknown> | null): Record<string, unknown> | null {
-  if (!state) return null;
-  return Object.fromEntries(['components','customComponents','countdown'].filter(key=>key in state).map(key=>[key,state[key]]));
+const writeQueue = new SerializedQueue();
+let recoveryBusy = false;
+
+/** Clean up orphan temp files synchronously on first load; run async journal recovery via ensureStationReady(). */
+cleanupOrphanTempsSync(DATA_DIRECTORY);
+
+export function ensureStationReady(): Promise<unknown> {
+  if (!startupRecoveryPromise) {
+    startupRecoveryPromise = recoverPendingTransactions(DATA_DIRECTORY)
+      .then(result => {
+        if (result.recovered) {
+          cached = null;
+          resetLibraryCache();
+        }
+        return result;
+      })
+      .catch(err => {
+        console.error('Startup transaction recovery failed:', err);
+        return { recovered: false, error: err instanceof Error ? err.message : String(err) };
+      });
+  }
+  return startupRecoveryPromise;
 }
 
-function load(): Record<string, unknown> | null {
+export function resetStationCache(): void {
+  cached = null;
+  legacyMigrationPending = false;
+}
+
+/** Never send drafts or publication history into the OBS Browser Source stream. */
+function broadcastSnapshot(state: StationDocument | null): Record<string, unknown> | null {
+  if (!state) return null;
+  const snapshot: Record<string, unknown> = Object.fromEntries(
+    ['components', 'customComponents', 'countdown']
+      .filter(key => key in state)
+      .map(key => [key, state[key]]),
+  );
+  if (typeof state._persistence?.revision === 'number') {
+    snapshot._revision = state._persistence.revision;
+  }
+  return snapshot;
+}
+
+function currentRevision(state: StationDocument | null): number {
+  return typeof state?._persistence?.revision === 'number' ? state._persistence.revision : 0;
+}
+
+/**
+ * Loads station.json safely:
+ * - ENOENT -> returns null (legitimate first launch).
+ * - Truncated / invalid JSON / invalid checksum / unsupported schema -> throws PersistenceError (NEVER silently overwritten).
+ * - Cold load from disk neutralizes stale visibleInOBS flags to false (liveStateStatus = 'UNKNOWN').
+ */
+function load(): StationDocument | null {
   if (cached) return cached;
+  let rawText: string;
   try {
-    const raw = JSON.parse(readFileSync(FILE, 'utf8'));
-    if (raw && typeof raw === 'object' && !Array.isArray(raw)) cached = raw;
-  } catch { /* First launch, no state yet */ }
+    rawText = readFileSync(FILE, 'utf8');
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') return null;
+    throw classifyFsError(err, 'station.json');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new PersistenceError(
+      'CORRUPT_DATA',
+      'station.json está dañado o truncado. No se sobrescribirá automáticamente; restaura desde un respaldo.',
+      500,
+    );
+  }
+  const { document, migratedFrom } = validateAndMigrateStation(parsed);
+  if (migratedFrom !== null) {
+    legacyMigrationPending = true;
+  }
+  // Cold load never replays historical on-air flags as OBS-confirmed in a new process session.
+  cached = neutralizeLiveBroadcastFlags(document);
   return cached;
 }
-function save(next: Record<string, unknown>, notifyBroadcast = true) {
-  mkdirSync(dirname(FILE), { recursive: true });
-  const temp = FILE + '.tmp';
-  writeFileSync(temp, JSON.stringify(next), { encoding: 'utf8', mode: 0o600 });
-  renameSync(temp, FILE);
-  cached = next;
+
+function save(
+  next: Record<string, unknown>,
+  notifyBroadcast = true,
+  liveStateStatus?: LiveStateStatus,
+): StationDocument {
+  // Preserve a one-time non-destructive copy before upgrading a legacy V4.2 RC1 file to schema v2.
+  if (legacyMigrationPending && existsSync(FILE)) {
+    const preMigrationBackup = resolve(DATA_DIRECTORY, 'station.json.v1-pre-migration.bak');
+    if (!existsSync(preMigrationBackup)) {
+      try {
+        atomicWriteFileSync(preMigrationBackup, readFileSync(FILE), { mode: 0o600, tag: 'migbak' });
+      } catch {
+        /* non-fatal if backup already exists or read-only handled below */
+      }
+    }
+    legacyMigrationPending = false;
+  }
+
+  const stamped = stampStationDocument(next, cached?._persistence ?? null, { liveStateStatus });
+  atomicWriteFileSync(FILE, JSON.stringify(stamped), { mode: 0o600, tag: 'tmp' });
+  cached = stamped;
+
   if (notifyBroadcast) {
-    const message = `event: update\ndata: ${JSON.stringify(broadcastSnapshot(next))}\n\n`;
+    const rev = stamped._persistence!.revision;
+    const message = `id: ${rev}\nevent: update\ndata: ${JSON.stringify(broadcastSnapshot(stamped))}\n\n`;
     for (const client of subscribers) {
-      try { client.write(message); } catch { subscribers.delete(client); }
+      try {
+        if (client.destroyed || client.writableEnded) {
+          subscribers.delete(client);
+          continue;
+        }
+        const ok = client.write(message);
+        if (!ok && client.writableLength > MAX_SSE_BACKLOG_BYTES) {
+          subscribers.delete(client);
+          client.destroy();
+        }
+      } catch {
+        subscribers.delete(client);
+      }
+    }
+  }
+  return stamped;
+}
+
+export function reloadStateAfterRestore() {
+  cached = null;
+  legacyMigrationPending = false;
+  let state: StationDocument | null = null;
+  try {
+    state = load();
+  } catch {
+    state = null;
+  }
+  const rev = currentRevision(state);
+  const message = `id: ${rev}\nevent: update\ndata: ${JSON.stringify(broadcastSnapshot(state))}\n\n`;
+  for (const client of subscribers) {
+    try {
+      client.write(message);
+    } catch {
+      subscribers.delete(client);
     }
   }
 }
-export function reloadStateAfterRestore() {
-  cached = null;
-  const message = `event: update\ndata: ${JSON.stringify(broadcastSnapshot(load()))}\n\n`;
-  for (const client of subscribers) { try { client.write(message); } catch { subscribers.delete(client); } }
-}
-let recoveryBusy = false;
+
 function json(res: ServerResponse, status: number, value: unknown) {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+  if (res.headersSent || res.destroyed) return;
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
   res.end(JSON.stringify(value));
 }
+
+function sendPersistenceError(res: ServerResponse, err: unknown, fallbackStatus = 500, fallbackMsg = 'Error interno') {
+  if (err instanceof PersistenceError) {
+    json(res, err.httpStatus, { error: err.message, code: err.code, ...(err.details ?? {}) });
+    return;
+  }
+  const msg = err instanceof Error ? err.message : fallbackMsg;
+  json(res, fallbackStatus, { error: msg });
+}
+
+/**
+ * Bounded UTF-8 body reader (fixes A00-10 late limits and A00-15 multi-byte UTF-8 split corruption).
+ * Rejects immediately upon exceeding maxBytes without buffering unbounded memory,
+ * and decodes UTF-8 once after assembling full byte chunks.
+ */
+function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<string> {
+  return new Promise((resolveBody, rejectBody) => {
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      req.resume();
+      rejectBody(new PersistenceError('IO_ERROR', 'Solicitud demasiado grande', 413));
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let oversized = false;
+    req.on('data', (raw: Buffer | string) => {
+      if (oversized) return;
+      const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw, 'utf8');
+      total += buf.length;
+      if (total > maxBytes) {
+        oversized = true;
+        chunks.length = 0;
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('error', err => rejectBody(err));
+    req.on('end', () => {
+      if (oversized) {
+        rejectBody(new PersistenceError('IO_ERROR', 'Solicitud demasiado grande', 413));
+        return;
+      }
+      resolveBody(Buffer.concat(chunks, total).toString('utf8'));
+    });
+  });
+}
+
 function safeOrigin(req: IncomingMessage): boolean {
   const host = req.headers.host;
   if (!host || !/^(localhost|127\.0\.0\.1|\[::1\]):\d+$/.test(host)) return false;
@@ -67,271 +270,632 @@ function safeOrigin(req: IncomingMessage): boolean {
   try {
     const url = new URL(origin);
     return url.host === host && ['http:', 'https:'].includes(url.protocol);
-  } catch { return false; }
+  } catch {
+    return false;
+  }
 }
+
+function parseExpectedRevision(req: IncomingMessage, bodyObj: Record<string, unknown>): number | undefined {
+  if ('expectedRevision' in bodyObj && bodyObj.expectedRevision !== undefined) {
+    if (!Number.isInteger(bodyObj.expectedRevision) || (bodyObj.expectedRevision as number) < 0) {
+      throw new PersistenceError('IO_ERROR', 'expectedRevision inválido', 400);
+    }
+    return bodyObj.expectedRevision as number;
+  }
+  const hdr = req.headers['x-expected-revision'];
+  if (typeof hdr === 'string' && hdr.trim() !== '') {
+    const parsed = Number(hdr.trim());
+    if (!Number.isInteger(parsed) || parsed < 0) {
+      throw new PersistenceError('IO_ERROR', 'Cabecera X-Expected-Revision inválida', 400);
+    }
+    return parsed;
+  }
+  return undefined;
+}
+
 function validPatch(payload: unknown): payload is Record<string, unknown> {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
-  const entries = Object.entries(payload);
-  if (!entries.length || entries.some(([k, v]) => !FIELDS.has(k) || !v || typeof v !== 'object' || Array.isArray(v))) return false;
+  const entries = Object.entries(payload).filter(([k]) => k !== 'expectedRevision');
+  if (!entries.length || entries.some(([k, v]) => !FIELDS.has(k) || !v || typeof v !== 'object' || Array.isArray(v))) {
+    return false;
+  }
   const obj = payload as Record<string, unknown>;
-  if (obj.episode && (typeof (obj.episode as any).title !== 'string' || !Array.isArray((obj.episode as any).rundown))) return false;
-  if (obj.components && !Object.values(obj.components).every(v => v && typeof v === 'object')) return false;
+  if (obj.episode && (typeof (obj.episode as any).title !== 'string' || !Array.isArray((obj.episode as any).rundown))) {
+    return false;
+  }
+  if (obj.components && !Object.values(obj.components).every(isValidGraphicRecord)) return false;
   if (obj.customComponents && !isCustomRegistry(obj.customComponents)) return false;
-  if (obj.draftComponents && !Object.values(obj.draftComponents).every(v => v && typeof v === 'object' && !Array.isArray(v))) return false;
+  if (obj.draftComponents && !Object.values(obj.draftComponents).every(isValidGraphicRecord)) return false;
   if (obj.draftCustomComponents && !isCustomRegistry(obj.draftCustomComponents)) return false;
-  if (obj.countdown && (typeof (obj.countdown as any).remainingSeconds !== 'number' || typeof (obj.countdown as any).isRunning !== 'boolean')) return false;
+  if (
+    obj.countdown &&
+    (typeof (obj.countdown as any).remainingSeconds !== 'number' ||
+      !Number.isFinite((obj.countdown as any).remainingSeconds) ||
+      typeof (obj.countdown as any).isRunning !== 'boolean')
+  ) {
+    return false;
+  }
   return true;
 }
+
+function hasAnyOnAirFlag(patch: Record<string, unknown>): boolean {
+  for (const key of ['components', 'customComponents']) {
+    const reg = patch[key];
+    if (reg && typeof reg === 'object') {
+      for (const g of Object.values(reg as Record<string, { visibleInOBS?: boolean }>)) {
+        if (g?.visibleInOBS) return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function stationMiddleware(req: IncomingMessage, res: ServerResponse, next: () => void) {
   const route = req.url?.split('?')[0];
   // Maintenance is an exclusive transaction: an autosave, publication, or media
   // mutation must not interleave with a restore and silently overwrite its files.
   // Read-only health/stream requests remain usable during maintenance.
   if (recoveryBusy && route?.startsWith('/api/station/') && req.method !== 'GET' && req.method !== 'HEAD') {
-    json(res, 423, { error: 'Estación en mantenimiento: espera a que finalice el respaldo o la restauración antes de guardar o publicar.' });
-    return;
-  }
-  if (route === '/api/station/publications') {
-    if (!safeOrigin(req)) { json(res, 403, { error: 'Origen no autorizado' }); return; }
-    if (req.method === 'GET') {
-      const state = load() ?? {};
-      json(res, 200, { history: state.publicationHistory ?? {} });
-      return;
-    }
-    if (req.method !== 'POST') { json(res, 405, { error: 'Método no permitido' }); return; }
-    let body = ''; let oversized = false;
-    req.on('data', chunk => { body += chunk.toString('utf8'); if (body.length > 2500) oversized = true; });
-    req.on('end', () => {
-      if (oversized) { json(res, 413, { error: 'Operación demasiado grande' }); return; }
-      try {
-        const action = JSON.parse(body);
-        if (!action || !['publish','save','restore-draft','rename','remove','pin'].includes(action.action) || typeof action.id !== 'string'
-            || !/^(banner|lower-third|chapter|section|question|quote|scripture|social|social-pill|logo-bug|ticker|editorial|waiting|break|outro|gfx-[a-f0-9]{24,32})$/.test(action.id))
-          throw new Error('Gráfica o acción inválida');
-        if (action.action === 'publish' && action.confirm !== 'PUBLICAR') throw new Error('Confirma la publicación');
-        if (action.action === 'remove' && action.confirm !== 'ELIMINAR') throw new Error('Confirma la eliminación');
-        if (['restore-draft','rename','remove','pin'].includes(action.action) && (!Number.isInteger(action.version) || action.version < 0))
-          throw new Error('Selecciona una versión válida');
-        const old = load() ?? {};
-        let state: PublicationDocument;
-        if(action.action==='publish') state=applyPublication(old as PublicationDocument,action.id);
-        else if(action.action==='save') state=saveRevision(old as PublicationDocument,action.id,action.label??'');
-        else if(action.action==='restore-draft') state=restoreRevisionToDraft(old as PublicationDocument,action.id,action.version);
-        else state=manageRevision(old as PublicationDocument,action.id,action.version,action.action,action.label);
-        save(state as Record<string,unknown>);
-        const timeline=state.publicationHistory?.[action.id];
-        json(res,200,{ok:true,history:timeline??null,published:action.action==='publish'?(
-          action.id.startsWith('gfx-')?state.customComponents?.[action.id]:state.components?.[action.id as keyof typeof state.components]):undefined,
-          draft:action.action==='restore-draft'?(
-          action.id.startsWith('gfx-')?state.draftCustomComponents?.[action.id]:state.draftComponents?.[action.id as keyof typeof state.draftComponents]):undefined});
-      } catch (err: any) { json(res, 409, { error: err.message || 'Publicación rechazada' }); }
+    json(res, 423, {
+      error: 'Estación en mantenimiento: espera a que finalice el respaldo o la restauración antes de guardar o publicar.',
     });
     return;
   }
-  if (route === '/api/station/recovery') {
-    if (!safeOrigin(req)) { json(res, 403, { error: 'Origen no autorizado' }); return; }
+
+  if (route === '/api/station/publications') {
+    if (!safeOrigin(req)) {
+      json(res, 403, { error: 'Origen no autorizado' });
+      return;
+    }
     if (req.method === 'GET') {
-      void Promise.all([listBackups(DATA_DIRECTORY), inspectRuntime(DATA_DIRECTORY)])
-        .then(([backups, diagnostics]) => json(res, 200, { backups, diagnostics }))
+      try {
+        const state = load() ?? {};
+        json(res, 200, { history: state.publicationHistory ?? {}, revision: currentRevision(state) });
+      } catch (err) {
+        sendPersistenceError(res, err);
+      }
+      return;
+    }
+    if (req.method !== 'POST') {
+      json(res, 405, { error: 'Método no permitido' });
+      return;
+    }
+    void readRequestBody(req, 2500)
+      .then(body =>
+        writeQueue.enqueue(() => {
+          let action: any;
+          try {
+            action = JSON.parse(body);
+          } catch {
+            json(res, 400, { error: 'JSON inválido' });
+            return;
+          }
+          try {
+            if (
+              !action ||
+              !['publish', 'save', 'restore-draft', 'rename', 'remove', 'pin'].includes(action.action) ||
+              typeof action.id !== 'string' ||
+              !/^(banner|lower-third|chapter|section|question|quote|scripture|social|social-pill|logo-bug|ticker|editorial|waiting|break|outro|gfx-[a-f0-9]{24,32})$/.test(
+                action.id,
+              )
+            ) {
+              throw new Error('Gráfica o acción inválida');
+            }
+            if (action.action === 'publish' && action.confirm !== 'PUBLICAR') throw new Error('Confirma la publicación');
+            if (action.action === 'remove' && action.confirm !== 'ELIMINAR') throw new Error('Confirma la eliminación');
+            if (
+              ['restore-draft', 'rename', 'remove', 'pin'].includes(action.action) &&
+              (!Number.isInteger(action.version) || action.version < 0)
+            ) {
+              throw new Error('Selecciona una versión válida');
+            }
+            const expectedRev = parseExpectedRevision(req, action);
+            const old = load() ?? {};
+            const curRev = currentRevision(old);
+            if (expectedRev !== undefined && expectedRev !== curRev) {
+              throw new PersistenceError(
+                'REVISION_CONFLICT',
+                'Conflicto de revisión al actualizar publicaciones. Recarga el estado antes de reintentar.',
+                409,
+                { currentRevision: curRev, expectedRevision: expectedRev },
+              );
+            }
+            let state: PublicationDocument;
+            if (action.action === 'publish') state = applyPublication(old as PublicationDocument, action.id);
+            else if (action.action === 'save') state = saveRevision(old as PublicationDocument, action.id, action.label ?? '');
+            else if (action.action === 'restore-draft')
+              state = restoreRevisionToDraft(old as PublicationDocument, action.id, action.version);
+            else state = manageRevision(old as PublicationDocument, action.id, action.version, action.action, action.label);
+            const saved = save(state as Record<string, unknown>);
+            const timeline = state.publicationHistory?.[action.id];
+            json(res, 200, {
+              ok: true,
+              revision: saved._persistence!.revision,
+              history: timeline ?? null,
+              published:
+                action.action === 'publish'
+                  ? action.id.startsWith('gfx-')
+                    ? state.customComponents?.[action.id]
+                    : state.components?.[action.id as keyof typeof state.components]
+                  : undefined,
+              draft:
+                action.action === 'restore-draft'
+                  ? action.id.startsWith('gfx-')
+                    ? state.draftCustomComponents?.[action.id]
+                    : state.draftComponents?.[action.id as keyof typeof state.draftComponents]
+                  : undefined,
+            });
+          } catch (err: any) {
+            if (err instanceof PersistenceError) {
+              sendPersistenceError(res, err);
+              return;
+            }
+            json(res, 409, { error: err.message || 'Publicación rechazada' });
+          }
+        }),
+      )
+      .catch(err => sendPersistenceError(res, err, 413, 'Operación demasiado grande'));
+    return;
+  }
+
+  if (route === '/api/station/recovery') {
+    if (!safeOrigin(req)) {
+      json(res, 403, { error: 'Origen no autorizado' });
+      return;
+    }
+    if (req.method === 'GET') {
+      void Promise.all([listBackups(DATA_DIRECTORY), inspectBackups(DATA_DIRECTORY), inspectRuntime(DATA_DIRECTORY)])
+        .then(([backups, backupInventory, diagnostics]) => json(res, 200, { backups, backupInventory, diagnostics }))
         .catch((err: Error) => json(res, 500, { error: err.message }));
       return;
     }
-    if (req.method !== 'POST') { json(res, 405, { error: 'Método no permitido' }); return; }
-    let body = ''; let oversized = false;
-    req.on('data', (chunk: Buffer) => { body += chunk.toString('utf8'); if (body.length > 4096) oversized = true; });
-    req.on('end', () => {
-      if (oversized) { json(res, 413, { error: 'Solicitud demasiado grande' }); return; }
-      if (recoveryBusy) { json(res, 409, { error: 'Ya hay una operación de recuperación en curso' }); return; }
-      let action: any;
-      try { action = JSON.parse(body); }
-      catch { json(res, 400, { error: 'JSON inválido' }); return; }
-      if (!action || !['create', 'restore'].includes(action.action)) { json(res, 400, { error: 'Acción inválida' }); return; }
-      if (action.action === 'restore' && (action.confirm !== 'RESTAURAR' || typeof action.id !== 'string')) {
-        json(res, 400, { error: 'Restauración sin confirmación explícita' }); return;
-      }
-      if (action.action === 'restore') {
-        const current = load() ?? {};
-        const onAir = [...Object.values((current.components ?? {}) as Record<string, { visibleInOBS?: boolean }>),
-          ...Object.values((current.customComponents ?? {}) as Record<string, { visibleInOBS?: boolean }>)]
-          .some(graphic => graphic?.visibleInOBS);
-        if (onAir) { json(res, 409, {error:'Retira todas las gráficas del aire antes de restaurar un respaldo de la estación.'}); return; }
-      }
-      recoveryBusy = true;
-      void (async () => {
-        try {
-          const result = action.action === 'create'
-            ? { backup: await createBackup(DATA_DIRECTORY) }
-            : { restoration: await restoreBackup(DATA_DIRECTORY, action.id) };
-          if (action.action === 'restore') { resetLibraryCache(); reloadStateAfterRestore(); }
-          json(res, 200, { ok: true, ...result });
-        } catch (err: any) { json(res, 422, { error: err.message || 'No se pudo ejecutar la operación' }); }
-        finally { recoveryBusy = false; }
-      })();
-    });
-    return;
-  }
-  if (route === '/api/station/studio-presets') {
-    if (!safeOrigin(req)) { json(res, 403, {error:'Origen no autorizado'}); return; }
-    if (req.method === 'GET') {
-      try {json(res,200,{presets:readStudioPresets()});}
-      catch(e:any){json(res,500,{error:e.message||'No se pudieron leer los estilos'});}
+    if (req.method !== 'POST') {
+      json(res, 405, { error: 'Método no permitido' });
       return;
     }
-    if (req.method !== 'POST') {json(res,405,{error:'Método no permitido'});return;}
-    let body='';let oversized=false;
-    req.on('data',(chunk:Buffer)=>{body+=chunk.toString('utf8');if(body.length>250_000){oversized=true;body='';}});
-    req.on('end',()=>{
-      if(oversized){json(res,413,{error:'El estilo supera el límite permitido'});return;}
-      try{json(res,200,{presets:mutateStudioPresets(JSON.parse(body))});}
-      catch(e:any){json(res,400,{error:e.message||'No se pudo guardar el estilo'});}
-    });
+    void readRequestBody(req, 4096)
+      .then(body => {
+        if (recoveryBusy) {
+          json(res, 409, { error: 'Ya hay una operación de recuperación en curso' });
+          return;
+        }
+        let action: any;
+        try {
+          action = JSON.parse(body);
+        } catch {
+          json(res, 400, { error: 'JSON inválido' });
+          return;
+        }
+        if (!action || !['create', 'restore'].includes(action.action)) {
+          json(res, 400, { error: 'Acción inválida' });
+          return;
+        }
+        if (action.action === 'restore' && (action.confirm !== 'RESTAURAR' || typeof action.id !== 'string')) {
+          json(res, 400, { error: 'Restauración sin confirmación explícita' });
+          return;
+        }
+        if (action.action === 'restore') {
+          let current: StationDocument | null = null;
+          try {
+            current = load();
+          } catch {
+            // Allow restoring FROM a valid backup specifically to recover a corrupted station.json!
+            current = null;
+          }
+          const onAir = [
+            ...Object.values((current?.components ?? {}) as Record<string, { visibleInOBS?: boolean }>),
+            ...Object.values((current?.customComponents ?? {}) as Record<string, { visibleInOBS?: boolean }>),
+          ].some(graphic => graphic?.visibleInOBS);
+          if (onAir) {
+            json(res, 409, { error: 'Retira todas las gráficas del aire antes de restaurar un respaldo de la estación.' });
+            return;
+          }
+        }
+        recoveryBusy = true;
+        void writeQueue
+          .enqueue(async () => {
+            try {
+              const result =
+                action.action === 'create'
+                  ? { backup: await createBackup(DATA_DIRECTORY) }
+                  : { restoration: await restoreBackup(DATA_DIRECTORY, action.id) };
+              if (action.action === 'restore') {
+                resetLibraryCache();
+                reloadStateAfterRestore();
+              }
+              json(res, 200, { ok: true, ...result });
+            } catch (err: any) {
+              if (err instanceof PersistenceError) {
+                sendPersistenceError(res, err);
+                return;
+              }
+              json(res, 422, { error: err.message || 'No se pudo ejecutar la operación' });
+            } finally {
+              recoveryBusy = false;
+            }
+          })
+          .catch(() => {
+            recoveryBusy = false;
+          });
+      })
+      .catch(err => sendPersistenceError(res, err, 413, 'Solicitud demasiado grande'));
     return;
   }
-  if (route === '/api/station/library') {
-    if (!safeOrigin(req)) { json(res, 403, { error: 'Origen no autorizado' }); return; }
-    if (req.method === 'GET') { json(res, 200, { library: libraryWithStatus() }); return; }
-    if (req.method !== 'POST') { json(res, 405, { error: 'Método no permitido' }); return; }
-    let body = ''; let oversized = false;
-    req.on('data', (chunk: Buffer) => {
-      body += chunk.toString('utf8');
-      if (body.length > 3_000_000) { body = ''; oversized = true; }
-    });
-    req.on('end', () => {
-      if (oversized) { json(res, 413, { error: 'Catálogo demasiado grande' }); return; }
+
+  if (route === '/api/station/studio-presets') {
+    if (!safeOrigin(req)) {
+      json(res, 403, { error: 'Origen no autorizado' });
+      return;
+    }
+    if (req.method === 'GET') {
       try {
-        const action = JSON.parse(body);
-        json(res, 200, { library: mutateLibrary(action) });
-      } catch (err: any) { json(res, 400, { error: err.message || 'Solicitud inválida' }); }
-    });
+        json(res, 200, { presets: readStudioPresets() });
+      } catch (e: any) {
+        sendPersistenceError(res, e, 500, 'No se pudieron leer los estilos');
+      }
+      return;
+    }
+    if (req.method !== 'POST') {
+      json(res, 405, { error: 'Método no permitido' });
+      return;
+    }
+    void readRequestBody(req, 250_000)
+      .then(body =>
+        writeQueue.enqueue(() => {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(body);
+          } catch {
+            json(res, 400, { error: 'JSON inválido' });
+            return;
+          }
+          try {
+            json(res, 200, { presets: mutateStudioPresets(parsed) });
+          } catch (e: any) {
+            if (e instanceof PersistenceError) {
+              sendPersistenceError(res, e);
+              return;
+            }
+            json(res, 400, { error: e.message || 'No se pudo guardar el estilo' });
+          }
+        }),
+      )
+      .catch(err => sendPersistenceError(res, err, 413, 'El estilo supera el límite permitido'));
     return;
   }
+
+  if (route === '/api/station/library') {
+    if (!safeOrigin(req)) {
+      json(res, 403, { error: 'Origen no autorizado' });
+      return;
+    }
+    if (req.method === 'GET') {
+      try {
+        json(res, 200, { library: libraryWithStatus() });
+      } catch (err) {
+        sendPersistenceError(res, err);
+      }
+      return;
+    }
+    if (req.method !== 'POST') {
+      json(res, 405, { error: 'Método no permitido' });
+      return;
+    }
+    void readRequestBody(req, 3_000_000)
+      .then(body =>
+        writeQueue.enqueue(() => {
+          let action: any;
+          try {
+            action = JSON.parse(body);
+          } catch {
+            json(res, 400, { error: 'JSON inválido' });
+            return;
+          }
+          try {
+            json(res, 200, { library: mutateLibrary(action) });
+          } catch (err: any) {
+            if (err instanceof PersistenceError) {
+              sendPersistenceError(res, err);
+              return;
+            }
+            json(res, 400, { error: err.message || 'Solicitud inválida' });
+          }
+        }),
+      )
+      .catch(err => sendPersistenceError(res, err, 413, 'Catálogo demasiado grande'));
+    return;
+  }
+
   if (route === '/api/station/media' && req.method === 'POST') {
-    if (!safeOrigin(req)) { json(res, 403, { error: 'Origen no autorizado' }); return; }
+    if (!safeOrigin(req)) {
+      json(res, 403, { error: 'Origen no autorizado' });
+      return;
+    }
     const contentLength = Number(req.headers['content-length']);
-    if (contentLength > MAX_MEDIA_BYTES) { json(res, 413, { error: 'Máximo 150 MB por recurso' }); return; }
+    if (contentLength > MAX_MEDIA_BYTES) {
+      json(res, 413, { error: 'Máximo 150 MB por recurso' });
+      return;
+    }
     void (async () => {
       try {
         const asset = await uploadMedia(req);
         try {
-          const library = mutateLibrary({ action: 'asset.save', asset });
+          const library = await writeQueue.enqueue(() => mutateLibrary({ action: 'asset.save', asset }));
           json(res, 201, { asset, library });
         } catch (err) {
           await deleteMediaFile(asset.url).catch(() => undefined);
           throw err;
         }
-      } catch (err: any) { if (!res.headersSent && !res.destroyed) json(res, 422, { error: err.message || 'No se pudo subir el recurso' }); }
+      } catch (err: any) {
+        if (!res.headersSent && !res.destroyed) {
+          if (err instanceof PersistenceError) sendPersistenceError(res, err);
+          else json(res, 422, { error: err.message || 'No se pudo subir el recurso' });
+        }
+      }
     })();
     return;
   }
+
   if (route?.startsWith('/api/station/media/')) {
-    if (!safeOrigin(req)) { json(res, 403, { error: 'Origen no autorizado' }); return; }
-    if (req.method !== 'GET' && req.method !== 'HEAD') { json(res, 405, { error: 'Método no permitido' }); return; }
+    if (!safeOrigin(req)) {
+      json(res, 403, { error: 'Origen no autorizado' });
+      return;
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      json(res, 405, { error: 'Método no permitido' });
+      return;
+    }
     serveMedia(req, res, route.slice('/api/station/media/'.length));
     return;
   }
+
   if (route === '/api/station/media-delete' && req.method === 'POST') {
-    if (!safeOrigin(req)) { json(res, 403, { error: 'Origen no autorizado' }); return; }
-    let body = '';
-    req.on('data', (chunk: Buffer) => { body += chunk.toString('utf8'); if (body.length > 1024) body = 'INVALID'; });
-    req.on('end', () => {
-      void (async () => {
-        try {
-          const { id } = JSON.parse(body);
-          if (typeof id !== 'string') throw new Error('Recurso inválido');
-          const asset = libraryWithStatus().assets.find(a => a.id === id);
-          if (!asset) throw new Error('Recurso no encontrado');
-          await deleteMediaFile(asset.url);
-          const library = mutateLibrary({ action: 'asset.delete', id });
-          json(res, 200, { library });
-        } catch (err: any) { if (!res.headersSent) json(res, 400, { error: err.message || 'Error al eliminar' }); }
-      })();
-    });
+    if (!safeOrigin(req)) {
+      json(res, 403, { error: 'Origen no autorizado' });
+      return;
+    }
+    void readRequestBody(req, 1024)
+      .then(body =>
+        writeQueue.enqueue(async () => {
+          try {
+            const { id } = JSON.parse(body);
+            if (typeof id !== 'string') throw new Error('Recurso inválido');
+            const asset = libraryWithStatus().assets.find(a => a.id === id);
+            if (!asset) throw new Error('Recurso no encontrado');
+            await deleteMediaFile(asset.url);
+            const library = mutateLibrary({ action: 'asset.delete', id });
+            json(res, 200, { library });
+          } catch (err: any) {
+            if (!res.headersSent) {
+              if (err instanceof PersistenceError) sendPersistenceError(res, err);
+              else json(res, 400, { error: err.message || 'Error al eliminar' });
+            }
+          }
+        }),
+      )
+      .catch(err => sendPersistenceError(res, err, 413, 'Solicitud demasiado grande'));
     return;
   }
+
   if (route === '/api/station/assets/logo') {
-    if (!safeOrigin(req)) { json(res, 403, { error: 'Origen no autorizado' }); return; }
-    if (req.method !== 'POST') { json(res, 405, { error: 'Método no permitido' }); return; }
+    if (!safeOrigin(req)) {
+      json(res, 403, { error: 'Origen no autorizado' });
+      return;
+    }
+    if (req.method !== 'POST') {
+      json(res, 405, { error: 'Método no permitido' });
+      return;
+    }
     const declaredType = String(req.headers['content-type'] || '').split(';')[0].toLowerCase();
     if (!['image/png', 'image/jpeg', 'image/webp'].includes(declaredType)) {
-      json(res, 415, { error: 'Sube una imagen PNG, JPG o WebP.' }); return;
+      json(res, 415, { error: 'Sube una imagen PNG, JPG o WebP.' });
+      return;
     }
     const expectedSize = Number(req.headers['content-length']);
     if (Number.isFinite(expectedSize) && expectedSize > MAX_LOGO_BYTES) {
-      json(res, 413, { error: 'Logo demasiado grande (máx. 4 MB).' }); return;
+      json(res, 413, { error: 'Logo demasiado grande (máx. 4 MB).' });
+      return;
     }
     const parts: Buffer[] = [];
     let size = 0;
     let oversized = false;
     req.on('data', (chunk: Buffer) => {
+      if (oversized) return;
       size += chunk.length;
-      if (size > MAX_LOGO_BYTES) { oversized = true; return; }
+      if (size > MAX_LOGO_BYTES) {
+        oversized = true;
+        parts.length = 0;
+        return;
+      }
       parts.push(chunk);
     });
     req.on('end', () => {
-      if (oversized) { json(res, 413, { error: 'Logo demasiado grande (máx. 4 MB).' }); return; }
-      try { const url = storeLogo(Buffer.concat(parts), declaredType); json(res, 201, { url }); }
-      catch (err: any) { json(res, 422, { error: err.message || 'Logo inválido' }); }
+      if (oversized) {
+        json(res, 413, { error: 'Logo demasiado grande (máx. 4 MB).' });
+        return;
+      }
+      try {
+        const url = storeLogo(Buffer.concat(parts, size), declaredType);
+        json(res, 201, { url });
+      } catch (err: any) {
+        if (err instanceof PersistenceError) sendPersistenceError(res, err);
+        else json(res, 422, { error: err.message || 'Logo inválido' });
+      }
     });
     return;
   }
+
   if (route?.startsWith('/api/station/assets/')) {
-    if (!safeOrigin(req)) { json(res, 403, { error: 'Origen no autorizado' }); return; }
-    if (req.method !== 'GET') { json(res, 405, { error: 'Método no permitido' }); return; }
+    if (!safeOrigin(req)) {
+      json(res, 403, { error: 'Origen no autorizado' });
+      return;
+    }
+    if (req.method !== 'GET') {
+      json(res, 405, { error: 'Método no permitido' });
+      return;
+    }
     const file = readLogo(route.slice('/api/station/assets/'.length));
-    if (!file) { json(res, 404, { error: 'Imagen no encontrada' }); return; }
-    res.writeHead(200, { 'Content-Type': file.mime, 'Content-Length': file.bytes.length,
-      'Cache-Control': 'private, max-age=3600', 'X-Content-Type-Options': 'nosniff' });
+    if (!file) {
+      json(res, 404, { error: 'Imagen no encontrada' });
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': file.mime,
+      'Content-Length': file.bytes.length,
+      'Cache-Control': 'private, max-age=3600',
+      'X-Content-Type-Options': 'nosniff',
+    });
     res.end(file.bytes);
     return;
   }
-  if (route !== '/api/station/state' && route !== '/api/station/events') { next(); return; }
-  if (!safeOrigin(req)) { json(res, 403, { error: 'Solo se permite origen local.' }); return; }
-  if (route === '/api/station/events') {
-    if (req.method !== 'GET') { json(res, 405, { error: 'Método no permitido' }); return; }
-    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', 'Connection': 'keep-alive', 'X-Accel-Buffering': 'no' });
-    res.write(': conectado\n\n');
-    const state = load();
-    if (state) res.write(`event: update\ndata: ${JSON.stringify(broadcastSnapshot(state))}\n\n`);
-    subscribers.add(res);
-    const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch {} }, 20000);
-    req.on('close', () => { clearInterval(ping); subscribers.delete(res); });
+
+  if (route !== '/api/station/state' && route !== '/api/station/events') {
+    next();
     return;
   }
-  if (req.method === 'GET') { json(res, 200, { state: load() }); return; }
-  if (req.method !== 'PATCH') { json(res, 405, { error: 'Método no permitido' }); return; }
-  let body = '';
-  let tooLarge = false;
-  req.on('data', chunk => {
-    if (tooLarge) return;
-    body += chunk.toString('utf8');
-    if (body.length > 2_000_000) { tooLarge = true; body = ''; }
-  });
-  req.on('end', () => {
-    if (tooLarge) { json(res, 413, { error: 'Estado demasiado grande' }); return; }
+  if (!safeOrigin(req)) {
+    json(res, 403, { error: 'Solo se permite origen local.' });
+    return;
+  }
+
+  if (route === '/api/station/events') {
+    if (req.method !== 'GET') {
+      json(res, 405, { error: 'Método no permitido' });
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.write(': conectado\n\n');
     try {
-      const patch = JSON.parse(body);
-      if (!validPatch(patch)) { json(res, 400, { error: 'Estado inválido' }); return; }
-      const previous = load();
-      // Already-running stations accept ONLY operational changes to on-air records.
-      // Visual edits must use draft* fields and an explicit publication transaction.
-      if (previous && patch.components && !operationalOnlyPatch(previous.components as Record<string, EditorialComponentConfig> | undefined,
-        patch.components as Record<string, EditorialComponentConfig>)) {
-        json(res, 409, { error: 'No se permite cambiar diseños publicados mediante sincronización directa. Usa Publicar.' }); return;
+      const state = load();
+      if (state) {
+        const rev = currentRevision(state);
+        res.write(`id: ${rev}\nevent: update\ndata: ${JSON.stringify(broadcastSnapshot(state))}\n\n`);
       }
-      if (previous && patch.customComponents && !operationalOnlyPatch((previous.customComponents ?? {}) as Record<string, EditorialComponentConfig>,
-        patch.customComponents as Record<string, EditorialComponentConfig>)) {
-        json(res, 409, { error: 'No se permite cambiar gráficas publicadas mediante sincronización directa. Usa Publicar.' }); return;
+    } catch {
+      res.write('event: error\ndata: {"code":"CORRUPT_DATA"}\n\n');
+    }
+    subscribers.add(res);
+    const ping = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        subscribers.delete(res);
       }
-      const newState = { ...(previous || {}), ...patch };
-      save(newState, Boolean(patch.components || patch.customComponents || patch.countdown));
-      json(res, 200, { ok: true });
-    } catch { if (!res.headersSent) json(res, 400, { error: 'JSON inválido' }); }
-  });
+    }, 20000);
+    req.on('close', () => {
+      clearInterval(ping);
+      subscribers.delete(res);
+    });
+    return;
+  }
+
+  if (req.method === 'GET') {
+    try {
+      const state = load();
+      json(res, 200, { state, revision: currentRevision(state) });
+    } catch (err) {
+      sendPersistenceError(res, err);
+    }
+    return;
+  }
+
+  if (req.method !== 'PATCH') {
+    json(res, 405, { error: 'Método no permitido' });
+    return;
+  }
+
+  void readRequestBody(req, 2_000_000)
+    .then(body =>
+      writeQueue.enqueue(() => {
+        let patch: Record<string, unknown>;
+        try {
+          patch = JSON.parse(body);
+        } catch {
+          json(res, 400, { error: 'JSON inválido' });
+          return;
+        }
+        try {
+          const expectedRev = parseExpectedRevision(req, patch);
+          if (!validPatch(patch)) {
+            json(res, 400, { error: 'Estado inválido' });
+            return;
+          }
+          const previous = load();
+          const curRev = currentRevision(previous);
+          if (expectedRev !== undefined && expectedRev !== curRev) {
+            throw new PersistenceError(
+              'REVISION_CONFLICT',
+              'Conflicto de revisión: existe una versión más reciente en el servidor.',
+              409,
+              { currentRevision: curRev, expectedRevision: expectedRev },
+            );
+          }
+          // Already-running stations accept ONLY operational changes to on-air records.
+          // Visual edits must use draft* fields and an explicit publication transaction.
+          if (
+            previous &&
+            patch.components &&
+            !operationalOnlyPatch(
+              previous.components as Record<string, EditorialComponentConfig> | undefined,
+              patch.components as Record<string, EditorialComponentConfig>,
+            )
+          ) {
+            json(res, 409, {
+              error: 'No se permite cambiar diseños publicados mediante sincronización directa. Usa Publicar.',
+            });
+            return;
+          }
+          if (
+            previous &&
+            patch.customComponents &&
+            !operationalOnlyPatch(
+              (previous.customComponents ?? {}) as Record<string, EditorialComponentConfig>,
+              patch.customComponents as Record<string, EditorialComponentConfig>,
+            )
+          ) {
+            json(res, 409, {
+              error: 'No se permite cambiar gráficas publicadas mediante sincronización directa. Usa Publicar.',
+            });
+            return;
+          }
+
+          const cleanPatch = Object.fromEntries(Object.entries(patch).filter(([k]) => k !== 'expectedRevision'));
+          const newState = { ...(previous || {}), ...cleanPatch };
+          const liveStatus: LiveStateStatus | undefined =
+            cleanPatch.components || cleanPatch.customComponents
+              ? hasAnyOnAirFlag(cleanPatch)
+                ? 'OBS_CONFIRMED'
+                : 'UNKNOWN'
+              : undefined;
+          const saved = save(
+            newState,
+            Boolean(cleanPatch.components || cleanPatch.customComponents || cleanPatch.countdown),
+            liveStatus,
+          );
+          json(res, 200, { ok: true, revision: saved._persistence!.revision });
+        } catch (err) {
+          sendPersistenceError(res, err);
+        }
+      }),
+    )
+    .catch(err => sendPersistenceError(res, err, 413, 'Estado demasiado grande'));
 }
+
 export function stationBridge(): Plugin {
   return {
     name: 'stdq-station-bridge',
-    configureServer(server) { server.middlewares.use(stationMiddleware); },
-    configurePreviewServer(server) { server.middlewares.use(stationMiddleware); },
+    configureServer(server) {
+      void ensureStationReady();
+      server.middlewares.use(stationMiddleware);
+    },
+    configurePreviewServer(server) {
+      void ensureStationReady();
+      server.middlewares.use(stationMiddleware);
+    },
   };
 }

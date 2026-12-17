@@ -3,6 +3,7 @@ import { createReadStream, existsSync, mkdirSync, statSync } from 'node:fs';
 import { open, rename, unlink } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { DATA_DIRECTORY } from './runtimePaths.ts';
+import { syncDirectory } from './atomicStorage.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { MediaAsset } from '../types/index.ts';
 
@@ -64,9 +65,11 @@ export async function uploadMedia(req: IncomingMessage): Promise<MediaAsset> {
     if (size === 0) throw new Error('Archivo vacío.');
     const realMime = sniffMedia(beginning);
     if (!realMime || FORMATS[realMime]?.ext !== expected.ext) throw new Error('El contenido no coincide con el formato declarado.');
+    await file.sync();
     await file.close();
     const filename = `${id}.${expected.ext}`;
     await rename(temp, resolve(DIRECTORY, filename));
+    await syncDirectory(DIRECTORY);
     return { id, name, type: expected.kind, url: `/api/station/media/${filename}`, sizeBytes: size, uploadedAt: new Date().toISOString(), tags: [] };
   } catch (err) {
     await file.close().catch(() => undefined);
