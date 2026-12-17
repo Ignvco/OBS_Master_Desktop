@@ -74,6 +74,12 @@ export interface EvaluateActionParams {
   targetMediaUrl?: string;
   expectedStationRevision?: number;
   isDraftOnly?: boolean;
+  /** Explicit opt-in for protected live publication while a graphic is POTENTIALLY_VISIBLE (07.1.A). */
+  allowLivePublication?: boolean;
+  /** Content hash of the exact draft payload bound into the single-use confirmation grant. */
+  contentHash?: string;
+  /** Pre-validated media asset references for protected live publication. */
+  mediaAssetsValid?: boolean;
   sharedAcrossScenes?: boolean;
   nestedSceneReference?: boolean;
   confirmationTokenId?: string;
@@ -95,8 +101,46 @@ export interface EmergencyClearAdapter {
   getSceneList: () => Promise<{ scenes: Array<{ sceneName: string }> }>;
   getSceneItemList: (sceneName: string) => Promise<{ sceneItems: any[] }>;
   getGroupSceneItemList?: (groupName: string) => Promise<{ sceneItems: any[] }>;
+  /** Optional URL/identity verifier so Emergency Clear does not rely solely on source names (07.1.B). */
+  getInputSettings?: (sourceName: string) => Promise<{ inputSettings?: { url?: string } }>;
   setSceneItemEnabled: (sceneName: string, sceneItemId: number, enabled: boolean) => Promise<void>;
+  /** Optional post-clear state verifier: ACK alone is insufficient to declare ALL_CLEAR (07.1.B). */
+  getSceneItemEnabled?: (containerName: string, sceneItemId: number) => Promise<{ sceneItemEnabled: boolean }>;
   reconcileAfterClear?: () => Promise<void>;
+}
+
+/**
+ * Incompatible concurrent operations matrix (Checkpoint 07.1.C).
+ * Prevents racing pairs such as START_STREAM/STOP_STREAM, PUBLISH/DELETE, PUBLISH/RESTORE,
+ * SCENE_CHANGE/TRANSITION, and GRAPHICS_CLEAR/GRAPHICS_ACTIVATION.
+ */
+export const INCOMPATIBLE_OPERATION_PAIRS: Record<GuardianActionId, GuardianActionId[]> = {
+  OBSERVE_STATUS: [],
+  EXPORT_DIAGNOSTICS: [],
+  EDIT_DRAFT: ['RESTORE_BACKUP'],
+  ORGANIZE_LIBRARY: ['RESTORE_BACKUP'],
+  START_STREAM: ['STOP_STREAM', 'RESTORE_BACKUP'],
+  STOP_STREAM: ['START_STREAM', 'RESTORE_BACKUP'],
+  PUBLISH_GRAPHIC: ['DELETE_MEDIA_ASSET', 'RESTORE_BACKUP', 'EMERGENCY_GRAPHICS_CLEAR'],
+  DELETE_MEDIA_ASSET: ['PUBLISH_GRAPHIC', 'RESTORE_BACKUP'],
+  RESTORE_BACKUP: ['PUBLISH_GRAPHIC', 'DELETE_MEDIA_ASSET', 'START_STREAM', 'STOP_STREAM', 'EMERGENCY_GRAPHICS_CLEAR', 'EDIT_DRAFT'],
+  SET_PREVIEW_SCENE: ['TRIGGER_TRANSITION'],
+  SET_PROGRAM_SCENE: ['TRIGGER_TRANSITION'],
+  TRIGGER_TRANSITION: ['SET_PROGRAM_SCENE', 'SET_PREVIEW_SCENE'],
+  TOGGLE_SOURCE_VISIBILITY: ['EMERGENCY_GRAPHICS_CLEAR'],
+  EMERGENCY_GRAPHICS_CLEAR: ['TOGGLE_SOURCE_VISIBILITY', 'PUBLISH_GRAPHIC', 'RESTORE_BACKUP'],
+};
+
+export function isManagedOverlayUrl(url: string | undefined): boolean {
+  if (typeof url !== 'string' || !url.trim()) return false;
+  try {
+    const parsed = new URL(url);
+    const localHost = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]';
+    if (!localHost) return false;
+    return parsed.searchParams.has('overlay') || parsed.searchParams.has('overlayId');
+  } catch {
+    return false;
+  }
 }
 
 const DEFAULT_MAX_FRESHNESS_MS = 10_000;
@@ -181,6 +225,7 @@ export class BroadcastGuardian {
   private profile: ProductionProfileConfig = DIRECT_OBS_YOUTUBE_PROFILE;
   private readonly grants = new Map<string, ConfirmationGrant>();
   private readonly inFlightLocks = new Set<string>();
+  private readonly inFlightActions = new Map<GuardianActionId, number>();
   private readonly uncertainOutcomes = new Set<string>();
   private readonly auditTrail: OperatorAuditEntry[] = [];
   private readonly maxFreshnessMs: number;
@@ -463,14 +508,46 @@ export class BroadcastGuardian {
       if (params.targetGraphicId) {
         const prot = evaluateGraphicProtectionState(ctx, params.targetGraphicId, { maxFreshnessMs: this.maxFreshnessMs });
         if (prot === 'POTENTIALLY_VISIBLE') {
-          return {
-            decision: 'DENY',
-            actionId: params.actionId,
-            operationClass: opClass,
-            reasonCode: 'PUBLISHED_GRAPHIC_POTENTIALLY_VISIBLE',
-            message: `La gráfica «${params.targetGraphicId}» está potencialmente visible en Program. Retírala del aire antes de publicar.`,
-            operationalState: opState,
-          };
+          // 07.1.A — Distinguish DIRECT_PUBLISHED_MUTATION (always DENY) from EXPLICIT_PROTECTED_PUBLICATION
+          if (!params.allowLivePublication) {
+            return {
+              decision: 'DENY',
+              actionId: params.actionId,
+              operationClass: opClass,
+              reasonCode: 'PUBLISHED_GRAPHIC_POTENTIALLY_VISIBLE',
+              message: `La gráfica «${params.targetGraphicId}» está potencialmente visible en Program. Retírala del aire o utiliza Publicación Protegida explícita.`,
+              operationalState: opState,
+            };
+          }
+          // Protected live publication requires confirmed operational state, exact revision, contentHash, and valid assets
+          if (opState !== 'ON_AIR_CONFIRMED' && opState !== 'OFF_AIR_CONFIRMED') {
+            return {
+              decision: 'STATE_UNKNOWN',
+              actionId: params.actionId,
+              operationClass: opClass,
+              reasonCode: 'LIVE_PUBLICATION_STATE_UNCONFIRMED',
+              message: `Publicación protegida en vivo bloqueada: estado operativo no confirmado (${opState}).`,
+              operationalState: opState,
+            };
+          }
+          if (params.expectedStationRevision === undefined || !params.contentHash || params.mediaAssetsValid === false) {
+            return {
+              decision: 'DENY',
+              actionId: params.actionId,
+              operationClass: opClass,
+              reasonCode: 'LIVE_PUBLICATION_PRECONDITIONS_MISSING',
+              message: 'Publicación protegida en vivo requiere revisión editorial exacta, hash de contenido y recursos multimedia válidos.',
+              operationalState: opState,
+            };
+          }
+          return this.requireOrVerifyConfirmation(
+            ctx,
+            params,
+            opClass,
+            opState,
+            nowMono,
+            `Publicación protegida en vivo sobre gráfica visible «${params.targetGraphicId}» (rev ${ctx.stationRevision}, hash ${params.contentHash.slice(0, 8)}). La revisión previa se conservará en el historial.`,
+          );
         }
         if (prot === 'UNKNOWN') {
           return {
@@ -695,13 +772,15 @@ export class BroadcastGuardian {
       || grant.requiredStateRevision !== ctx.obsGraph.revision
       || grant.requiredProgramScene !== ctx.obsGraph.currentProgramScene
       || grant.requiredCollection !== ctx.sceneCollectionName
+      || (grant.requiredContentHash !== undefined && grant.requiredContentHash !== params.contentHash)
+      || (grant.requiredStationRevision !== undefined && grant.requiredStationRevision !== ctx.stationRevision)
     ) {
       return {
         decision: 'DENY',
         actionId: params.actionId,
         operationClass: opClass,
         reasonCode: 'CONFIRMATION_STALE_CONTEXT',
-        message: 'El estado operativo de OBS cambió después de confirmar (generación, revisión, Program o colección); re-confirma.',
+        message: 'El estado operativo o el contenido cambió después de confirmar (generación, revisión, Program, colección o hash); re-confirma.',
         operationalState: opState,
       };
     }
@@ -726,6 +805,7 @@ export class BroadcastGuardian {
     actionId: GuardianActionId,
     targetKey = 'global',
     nowMono = nowMonotonicMs(),
+    binding?: { contentHash?: string; stationRevision?: number },
   ): ConfirmationGrant {
     const grant: ConfirmationGrant = {
       tokenId: makeId('cfm'),
@@ -735,6 +815,8 @@ export class BroadcastGuardian {
       requiredStateRevision: ctx.obsGraph.revision,
       requiredProgramScene: ctx.obsGraph.currentProgramScene,
       requiredCollection: ctx.sceneCollectionName,
+      ...(binding?.contentHash !== undefined ? { requiredContentHash: binding.contentHash } : {}),
+      ...(binding?.stationRevision !== undefined ? { requiredStationRevision: binding.stationRevision } : {}),
       issuedAtMonoMs: nowMono,
       expiresAtMonoMs: nowMono + this.confirmationTtlMs,
       used: false,
@@ -804,11 +886,46 @@ export class BroadcastGuardian {
       };
     }
 
+    // Prevent conflicting incompatible operations running simultaneously (Checkpoint 07.1.C)
+    const conflicts = INCOMPATIBLE_OPERATION_PAIRS[params.actionId] || [];
+    const activeConflict = conflicts.find((other) => (this.inFlightActions.get(other) ?? 0) > 0);
+    if (activeConflict) {
+      this.recordAudit({
+        actionId: params.actionId,
+        operationClass: opClass,
+        requestedAt,
+        targetType: targetKey,
+        decision: 'DENY',
+        reasonCode: 'CONFLICTING_OPERATION_IN_FLIGHT',
+        connectionGeneration: ctxBefore.obsConnectionGeneration,
+        stateRevision: ctxBefore.obsGraph.revision,
+        confirmationStatus: 'DENIED',
+        dispatchStatus: 'REJECTED',
+        result: `Operación incompatible en curso (${activeConflict}); bloqueado ${params.actionId}.`,
+        completedAt: new Date().toISOString(),
+      });
+      return {
+        actionId: params.actionId,
+        lifecycleState: 'REJECTED',
+        decision: 'DENY',
+        reasonCode: 'CONFLICTING_OPERATION_IN_FLIGHT',
+        message: `Conflicto operacional: ${activeConflict} está en curso; espera a que finalice antes de ejecutar ${params.actionId}.`,
+      };
+    }
+
     // Re-evaluate policy immediately before dispatch (TOCTOU mitigation)
     const evalResult = this.evaluateAction(ctxBefore, params);
 
     if (evalResult.decision === 'REQUIRE_CONFIRMATION') {
-      const grant = this.issueConfirmation(ctxBefore, params.actionId, targetKey, params.nowMonoMs);
+      const grant = this.issueConfirmation(
+        ctxBefore,
+        params.actionId,
+        targetKey,
+        params.nowMonoMs,
+        params.contentHash !== undefined || params.expectedStationRevision !== undefined
+          ? { contentHash: params.contentHash, stationRevision: ctxBefore.stationRevision }
+          : undefined,
+      );
       this.recordAudit({
         actionId: params.actionId,
         operationClass: opClass,
@@ -873,6 +990,7 @@ export class BroadcastGuardian {
     }
 
     this.inFlightLocks.add(lockKey);
+    this.inFlightActions.set(params.actionId, (this.inFlightActions.get(params.actionId) ?? 0) + 1);
     try {
       const data = await executor();
       let finalState: DispatchLifecycleState = 'CONFIRMED';
@@ -939,6 +1057,9 @@ export class BroadcastGuardian {
       };
     } finally {
       this.inFlightLocks.delete(lockKey);
+      const prevCnt = this.inFlightActions.get(params.actionId) ?? 0;
+      if (prevCnt <= 1) this.inFlightActions.delete(params.actionId);
+      else this.inFlightActions.set(params.actionId, prevCnt - 1);
     }
   }
 
@@ -989,6 +1110,8 @@ export class BroadcastGuardian {
     let attempted = 0;
     let hidden = 0;
     let untouchedNonManaged = 0;
+    let identityVerifiedCount = 0;
+    let postClearVerified = true;
     const failures: string[] = [];
     const seenGroups = new Set<string>();
 
@@ -1008,7 +1131,25 @@ export class BroadcastGuardian {
         }
 
         const isBrowserSource = item?.inputKind === 'browser_source';
-        const isManaged = typeof item?.sourceName === 'string' && normalizedAliases.has(item.sourceName.trim().toLocaleLowerCase());
+        let isManaged = typeof item?.sourceName === 'string' && normalizedAliases.has(item.sourceName.trim().toLocaleLowerCase());
+
+        // 07.1.B — Verify identity via OBS Browser Source URL when available (never rely solely on source name!)
+        if (isBrowserSource && adapter.getInputSettings && typeof item?.sourceName === 'string') {
+          try {
+            const settingsRes = await adapter.getInputSettings(item.sourceName);
+            const url = settingsRes?.inputSettings?.url;
+            if (isManagedOverlayUrl(url)) {
+              isManaged = true;
+              identityVerifiedCount += 1;
+            } else if (typeof url === 'string' && url.trim().length > 0) {
+              // Source has a confirmed non-OBS-MASTER URL (e.g. external chat/alert widget) -> DO NOT touch!
+              isManaged = false;
+            }
+          } catch {
+            // Fall back conservatively to alias match if GetInputSettings is unavailable for this item
+          }
+        }
+
         if (!isBrowserSource || !isManaged) {
           // Strictly preserve camera, audio, media, and any non-OBS-MASTER source!
           untouchedNonManaged += 1;
@@ -1018,8 +1159,18 @@ export class BroadcastGuardian {
           attempted += 1;
           try {
             await adapter.setSceneItemEnabled(containerName, Number(item.sceneItemId), false);
+            // 07.1.B — Verify post-clear visibility state when supported (ACK alone is insufficient!)
+            if (adapter.getSceneItemEnabled) {
+              const verify = await adapter.getSceneItemEnabled(containerName, Number(item.sceneItemId));
+              if (verify?.sceneItemEnabled !== false) {
+                postClearVerified = false;
+                failures.push(`${containerName}/${item.sourceName}: post-clear verification reported source still enabled`);
+                continue;
+              }
+            }
             hidden += 1;
           } catch (err: any) {
+            postClearVerified = false;
             failures.push(`${containerName}/${item.sourceName}: ${err?.message || 'rechazado'}`);
           }
         }
@@ -1072,6 +1223,8 @@ export class BroadcastGuardian {
       hiddenSources: hidden,
       failures,
       untouchedNonManagedSources: untouchedNonManaged,
+      identityVerifiedCount,
+      postClearVerified: failures.length === 0 && postClearVerified,
       cameraTouched: false,
       audioTouched: false,
       streamTouched: false,

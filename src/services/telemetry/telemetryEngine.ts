@@ -747,7 +747,10 @@ export class TelemetryEngine {
 
   constructor() {
     if (typeof window !== 'undefined') {
-      const scenario = new URLSearchParams(window.location.search).get('mcScenario');
+      const params = new URLSearchParams(window.location.search);
+      // 07.1.D — Require explicit obsLabMode=1 opt-in so synthetic scenarios are never activated accidentally in production.
+      const labOptIn = params.get('obsLabMode') === '1';
+      const scenario = labOptIn ? params.get('mcScenario') : null;
       if (scenario) {
         this.syntheticScenario = scenario;
       }

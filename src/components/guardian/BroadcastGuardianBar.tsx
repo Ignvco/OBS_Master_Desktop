@@ -46,7 +46,7 @@ import {
   deriveOperationalState,
   type GuardianContextSnapshot,
 } from '../../services/guardian/broadcastGuardian';
-import { buildGuardianLabScenario } from '../../services/guardian/guardianLabScenarios';
+import type { GuardianLabScenarioState } from '../../services/guardian/guardianLabScenarios';
 import { createEmptyReconciledGraph } from '../../services/obsStateReconciler';
 import { obsService } from '../../services/obsWebSocket';
 import { telemetryEngine } from '../../services/telemetry/telemetryEngine';
@@ -131,10 +131,28 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
   onEmergencyGraphicsClear,
   onShowFeedback,
 }) => {
-  const labScenario = useMemo(() => {
-    if (typeof window === 'undefined') return null;
-    const param = new URLSearchParams(window.location.search).get('guardianScenario');
-    return buildGuardianLabScenario(param);
+  const [labScenario, setLabScenario] = useState<GuardianLabScenarioState | null>(null);
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    // 07.1.D — Lab scenarios require explicit obsLabMode=1 opt-in and are dynamically imported (never eagerly bundled into production startup)
+    if (params.get('obsLabMode') !== '1') return;
+    const scenarioParam = params.get('guardianScenario');
+    if (!scenarioParam) return;
+    let active = true;
+    void import('../../services/guardian/guardianLabScenarios').then(({ buildGuardianLabScenario }) => {
+      if (!active) return;
+      const built = buildGuardianLabScenario(scenarioParam);
+      if (!built) return;
+      setLabScenario(built);
+      setProfileMode(built.profile.mode);
+      setShowPreflight(built.showPreflightPanel);
+      setShowAudit(built.showAuditPanel);
+      setPanicReport(built.panicReport);
+      setActiveModal(built.activeModal);
+      setAuditEntries(built.auditEntries);
+    });
+    return () => { active = false; };
   }, []);
 
   const [profileMode, setProfileMode] = useState<ProductionProfile>(

@@ -43,8 +43,9 @@ export default function App() {
     return <BroadcastOverlayRenderer overlayType={overlayParam} />;
   }
 
-  // Station Application State
-  const initialSpace: NavigationSpace = urlParams.get('guardianScenario') ? 'en-vivo' : 'inicio';
+  // Station Application State (07.1.D: lab scenarios require explicit obsLabMode=1 opt-in)
+  const initialSpace: NavigationSpace =
+    urlParams.get('obsLabMode') === '1' && urlParams.get('guardianScenario') ? 'en-vivo' : 'inicio';
   const [activeSpace, setActiveSpace] = useState<NavigationSpace>(initialSpace);
   const [studioFocusGraphic,setStudioFocusGraphic]=useState<string|null>(null);
   const [episode, setEpisode] = useState<EpisodeData>(() => StorageService.loadEpisode());

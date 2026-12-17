@@ -113,6 +113,8 @@ export interface ConfirmationGrant {
   requiredStateRevision: number;
   requiredProgramScene: string;
   requiredCollection: string;
+  requiredContentHash?: string;
+  requiredStationRevision?: number;
   issuedAtMonoMs: number;
   expiresAtMonoMs: number;
   used: boolean;
@@ -145,6 +147,8 @@ export interface EmergencyClearReport {
   hiddenSources: number;
   failures: string[];
   untouchedNonManagedSources: number;
+  identityVerifiedCount?: number;
+  postClearVerified?: boolean;
   cameraTouched: false;
   audioTouched: false;
   streamTouched: false;
