@@ -618,6 +618,7 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
             return;
           }
           const unknownVisibility = !recoveryLockState.blocked
+            && publishedGraphics.length > 0
             && (
               current?._persistence?.liveStateStatus === 'UNKNOWN'
               || publishedGraphics.some(graphic => graphic?.obsVisibilityState === 'OBS_VISIBILITY_UNKNOWN')
