@@ -566,6 +566,33 @@ export class OBSWebSocketService {
   // Connection Lifecycle & Generation Isolation (04.3, 04.4, 04.5)
   // ---------------------------------------------------------------------------
 
+  private guardianInvalidationHooks: Set<(reason: string) => void> = new Set();
+  private guardianReconciledHooks: Set<(generation: number) => void> = new Set();
+
+  public registerGuardianHooks(hooks: {
+    onInvalidate?: (reason: string) => void;
+    onReconciled?: (generation: number) => void;
+  }): () => void {
+    if (hooks.onInvalidate) this.guardianInvalidationHooks.add(hooks.onInvalidate);
+    if (hooks.onReconciled) this.guardianReconciledHooks.add(hooks.onReconciled);
+    return () => {
+      if (hooks.onInvalidate) this.guardianInvalidationHooks.delete(hooks.onInvalidate);
+      if (hooks.onReconciled) this.guardianReconciledHooks.delete(hooks.onReconciled);
+    };
+  }
+
+  private notifyGuardianInvalidate(reason: string): void {
+    for (const fn of this.guardianInvalidationHooks) {
+      try { fn(reason); } catch { /* isolate hook errors */ }
+    }
+  }
+
+  private notifyGuardianReconciled(generation: number): void {
+    for (const fn of this.guardianReconciledHooks) {
+      try { fn(generation); } catch { /* isolate hook errors */ }
+    }
+  }
+
   public async connect(overrideConfig?: Partial<OBSConnectionConfig>): Promise<boolean> {
     if (overrideConfig) {
       if (typeof overrideConfig.password === 'string' && overrideConfig.password.length > 0) {
@@ -619,6 +646,7 @@ export class OBSWebSocketService {
     this.frameHealthEngine.reset();
     this.audioHealthEngine.reset();
     this.streamReconnecting = false;
+    this.notifyGuardianInvalidate('obs_new_connection_generation');
     this.transitionState('CONNECTING', null, null);
 
     const targetUrl = this.getTargetUrl();
@@ -701,6 +729,7 @@ export class OBSWebSocketService {
         this.syncInFlight = null;
         this.graph.stale = true;
         this.graph.synchronized = false;
+        this.notifyGuardianInvalidate('obs_socket_closed');
 
         this.resolveHandshake(generation, false);
         this.rejectAllPendingRequests('Conexión con OBS cerrada.', true);
@@ -1129,6 +1158,7 @@ export class OBSWebSocketService {
     this.graph.synchronized = false;
     this.status.stateSynchronized = false;
     this.status.operationallyReady = false;
+    this.notifyGuardianInvalidate(`obs_${reason}`);
     this.notify();
 
     if (this.resyncDebounceTimer) {
@@ -1344,6 +1374,7 @@ export class OBSWebSocketService {
         if (generation !== this.activeGeneration) return;
         this.graph.stale = true;
         this.graph.synchronized = false;
+        this.notifyGuardianInvalidate('obs_socket_closed');
         this.addLog('warn', `Reconciliación OBS incompleta: ${err?.message || 'error'}`);
         if (this.status.authenticated) {
           this.transitionState('DEGRADED', `Sincronización OBS incompleta: ${err?.message || 'error'}`, 'OBS_SYNC_FAILED');
@@ -1359,6 +1390,9 @@ export class OBSWebSocketService {
         this.syncInFlight = null;
       }
       // Drain buffered events that arrived during initial snapshot sync
+      if (generation === this.activeGeneration) {
+        this.notifyGuardianReconciled(generation);
+      }
       if (generation === this.activeGeneration && this.bufferedEventsDuringSync.length > 0) {
         const queued = this.bufferedEventsDuringSync.splice(0, this.bufferedEventsDuringSync.length);
         for (const ev of queued) {
@@ -1570,6 +1604,7 @@ export class OBSWebSocketService {
     this.frameHealthEngine.reset();
     this.audioHealthEngine.reset();
     this.streamReconnecting = false;
+    this.notifyGuardianInvalidate('obs_manual_disconnect');
     this.transitionState('DISCONNECTED', null, null);
     this.addLog('info', 'Desconectado de OBS Studio.');
   }
@@ -1734,6 +1769,23 @@ export class OBSWebSocketService {
               hidden++;
             } catch (e: any) {
               failures.push(`${scene.sceneName}/${item.sourceName}: ${e.message}`);
+            }
+          } else if (item.isGroup === true && typeof item.sourceName === 'string') {
+            // Traverse OBS groups strictly for managed browser_source items only (never cameras/audio/capture)
+            try {
+              const groupItems = await this.sendRequest<{ sceneItems: any[] }>('GetGroupSceneItemList', { sceneName: item.sourceName });
+              for (const gItem of groupItems.sceneItems || []) {
+                if (gItem.inputKind === 'browser_source' && aliases.has(String(gItem.sourceName).trim().toLocaleLowerCase()) && gItem.sceneItemEnabled) {
+                  try {
+                    await this.sendRequest('SetSceneItemEnabled', { sceneName: item.sourceName, sceneItemId: gItem.sceneItemId, sceneItemEnabled: false });
+                    hidden++;
+                  } catch (ge: any) {
+                    failures.push(`${scene.sceneName}/${item.sourceName}/${gItem.sourceName}: ${ge.message}`);
+                  }
+                }
+              }
+            } catch (ge: any) {
+              failures.push(`${scene.sceneName}/${item.sourceName}: ${ge.message}`);
             }
           }
         }

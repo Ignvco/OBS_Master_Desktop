@@ -22,6 +22,7 @@ import {
   type SanitizedIncidentBundle,
   type TelemetryHistoryPoint,
 } from './telemetryHistory.ts';
+import { broadcastGuardian } from '../guardian/broadcastGuardian.ts';
 import { nowMonotonicMs } from './telemetryContract.ts';
 
 export interface GraphicsEngineHealthView {
@@ -841,6 +842,7 @@ export class TelemetryEngine {
         memoryAvailableGib: snap.host.memoryAvailableGib,
         gpus: snap.host.gpus,
       },
+      operatorAuditTrail: broadcastGuardian.getAuditTrail() as unknown as Array<Record<string, unknown>>,
     });
   }
 

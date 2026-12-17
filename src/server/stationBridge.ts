@@ -605,12 +605,25 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
             // Allow restoring FROM a verified COMPLETE backup to recover a corrupt or journal-locked station.
             current = null;
           }
-          const onAir = [
-            ...Object.values((current?.components ?? {}) as Record<string, { visibleInOBS?: boolean }>),
-            ...Object.values((current?.customComponents ?? {}) as Record<string, { visibleInOBS?: boolean }>),
-          ].some(graphic => graphic?.visibleInOBS);
+          const publishedGraphics = [
+            ...Object.values((current?.components ?? {}) as Record<string, { visibleInOBS?: boolean; obsVisibilityState?: string }>),
+            ...Object.values((current?.customComponents ?? {}) as Record<string, { visibleInOBS?: boolean; obsVisibilityState?: string }>),
+          ];
+          const onAir = publishedGraphics.some(graphic => graphic?.visibleInOBS);
           if (onAir) {
-            json(res, 409, { error: 'Retira todas las gráficas del aire antes de restaurar un respaldo de la estación.' });
+            json(res, 409, {
+              error: 'Retira todas las gráficas del aire antes de restaurar un respaldo de la estación.',
+              code: 'GRAPHICS_ON_AIR',
+            });
+            return;
+          }
+          const unknownVisibility = !recoveryLockState.blocked
+            && publishedGraphics.some(graphic => graphic?.obsVisibilityState === 'OBS_VISIBILITY_UNKNOWN');
+          if (unknownVisibility && action.acknowledgeUnknownVisibility !== true) {
+            json(res, 409, {
+              error: 'La visibilidad OBS de una o más gráficas publicadas es desconocida (OBS_VISIBILITY_UNKNOWN). Reconcilia con OBS o confirma explícitamente antes de restaurar.',
+              code: 'GRAPHICS_VISIBILITY_UNKNOWN',
+            });
             return;
           }
         }
@@ -785,6 +798,29 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
             if (typeof id !== 'string') throw new Error('Recurso inválido');
             const asset = libraryWithStatus().assets.find(a => a.id === id);
             if (!asset) throw new Error('Recurso no encontrado');
+            // Broadcast Guardian server-side bypass guard (06.1 / F06-27 / F06-37):
+            // Never delete a media asset still referenced by published graphics.
+            try {
+              const current = load();
+              const publishedSnapshot = JSON.stringify({
+                components: current?.components ?? {},
+                customComponents: current?.customComponents ?? {},
+              });
+              if (asset.url && publishedSnapshot.includes(asset.url)) {
+                json(res, 409, {
+                  error: 'No se puede eliminar un recurso multimedia referenciado por una gráfica publicada.',
+                  code: 'MEDIA_IN_USE_PUBLISHED',
+                });
+                return;
+              }
+            } catch {
+              // If station document is unreadable (corrupt/locked), block destructive media deletion safely
+              json(res, 409, {
+                error: 'No se puede verificar si el recurso está en uso porque el estado publicado no es legible.',
+                code: 'MEDIA_DELETE_STATE_UNKNOWN',
+              });
+              return;
+            }
             await deleteMediaFile(asset.url);
             const library = mutateLibrary({ action: 'asset.delete', id });
             json(res, 200, { library });

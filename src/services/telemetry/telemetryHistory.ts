@@ -203,6 +203,7 @@ export async function buildSanitizedIncidentBundle(input: {
   communicationDiagnostics: Record<string, unknown>;
   graphicsHealth: Record<string, unknown> | null;
   systemHealth: Record<string, unknown> | null;
+  operatorAuditTrail?: Array<Record<string, unknown>>;
 }): Promise<SanitizedIncidentBundle> {
   const generatedAt = new Date().toISOString();
 
@@ -316,6 +317,32 @@ export async function buildSanitizedIncidentBundle(input: {
     'graphics-health.json': JSON.stringify(safeGraphics, null, 2) + '\n',
     'system-health.json': JSON.stringify(safeSystem, null, 2) + '\n',
   };
+
+  if (Array.isArray(input.operatorAuditTrail)) {
+    // Explicit allowlist projection for Broadcast Guardian operator audit trail (Checkpoint 06.18 / F06-38).
+    // Strictly excludes any passwords, stream keys, tokens, auth hashes, or private filesystem paths.
+    const safeAuditEntries = input.operatorAuditTrail.map((entry) => ({
+      id: typeof entry.id === 'string' ? entry.id : null,
+      actionId: typeof entry.actionId === 'string' ? entry.actionId : 'UNKNOWN',
+      operationClass: typeof entry.operationClass === 'string' ? entry.operationClass : 'A',
+      requestedAt: typeof entry.requestedAt === 'string' ? entry.requestedAt : null,
+      targetType: typeof entry.targetType === 'string' ? entry.targetType : 'none',
+      targetId: typeof entry.targetId === 'string' ? entry.targetId.slice(0, 120) : null,
+      decision: typeof entry.decision === 'string' ? entry.decision : 'DENY',
+      reasonCode: typeof entry.reasonCode === 'string' ? entry.reasonCode : 'UNKNOWN',
+      connectionGeneration: typeof entry.connectionGeneration === 'number' ? entry.connectionGeneration : 0,
+      stateRevision: typeof entry.stateRevision === 'number' ? entry.stateRevision : 0,
+      confirmationStatus: typeof entry.confirmationStatus === 'string' ? entry.confirmationStatus : 'NOT_REQUIRED',
+      dispatchStatus: typeof entry.dispatchStatus === 'string' ? entry.dispatchStatus : 'NOT_DISPATCHED',
+      result: typeof entry.result === 'string' ? entry.result.slice(0, 220) : '',
+      completedAt: typeof entry.completedAt === 'string' ? entry.completedAt : null,
+    }));
+    files['operator-audit-trail.json'] = JSON.stringify({
+      schemaVersion: 1,
+      entryCount: safeAuditEntries.length,
+      entries: safeAuditEntries,
+    }, null, 2) + '\n';
+  }
 
   files['manifest.json'] = JSON.stringify({
     schemaVersion: 1,
