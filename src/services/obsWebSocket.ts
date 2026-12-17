@@ -249,9 +249,10 @@ export class OBSWebSocketService {
     // Kick off non-blocking idempotent legacy credential migration
     const migrationPromise = this.credentials.migrateLegacyCredentials().catch(() => null);
 
-    // Auto-connect on startup only when enabled and not in overlay renderer mode
-    const isOverlayMode = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('overlay');
-    if (this.opts.autoConnectOnInit && this.config.autoConnect && !isOverlayMode) {
+    // Auto-connect on startup only in browser/renderer environment when enabled and not in overlay mode
+    const isBrowserEnv = typeof window !== 'undefined';
+    const isOverlayMode = isBrowserEnv && new URLSearchParams(window.location.search).has('overlay');
+    if (isBrowserEnv && this.opts.autoConnectOnInit && this.config.autoConnect && !isOverlayMode) {
       setTimeout(() => {
         void migrationPromise.finally(() => {
           if (!this.manualDisconnect && this.connectionState === 'DISCONNECTED') {
