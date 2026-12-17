@@ -27,6 +27,7 @@ export type PersistenceErrorCode =
   | 'RESTORE_ROLLBACK'
   | 'WRITER_LOCKED'
   | 'RECOVERY_LOCKED'
+  | 'QUEUE_OVERLOADED'
   | 'IO_ERROR';
 
 export class PersistenceError extends Error {
@@ -50,9 +51,14 @@ export class PersistenceError extends Error {
 
 export interface StorageFaultHooks {
   beforeWrite?: (target: string, temp: string) => void | Promise<void>;
+  afterTempCreate?: (target: string, temp: string) => void | Promise<void>;
+  duringWrite?: (target: string, temp: string, bytesWritten: number) => void | Promise<void>;
   afterWriteBeforeSync?: (target: string, temp: string) => void | Promise<void>;
+  afterSyncBeforeClose?: (target: string, temp: string) => void | Promise<void>;
   beforeRename?: (target: string, temp: string) => void | Promise<void>;
   afterRename?: (target: string) => void | Promise<void>;
+  beforeDirSync?: (target: string, parentDir: string) => void | Promise<void>;
+  afterDirSync?: (target: string, parentDir: string) => void | Promise<void>;
 }
 
 export function classifyFsError(err: unknown, context: string): PersistenceError {
@@ -216,21 +222,26 @@ export async function atomicWriteFile(
     if (hooks?.beforeWrite) await hooks.beforeWrite(absTarget, temp);
     handle = await open(temp, 'wx', mode);
     created = true;
+    if (hooks?.afterTempCreate) await hooks.afterTempCreate(absTarget, temp);
     let offset = 0;
     while (offset < buf.length) {
       const { bytesWritten } = await handle.write(buf, offset, buf.length - offset);
       if (bytesWritten < 1) throw new Error('Escritura incompleta en archivo temporal');
       offset += bytesWritten;
+      if (hooks?.duringWrite) await hooks.duringWrite(absTarget, temp, offset);
     }
     if (hooks?.afterWriteBeforeSync) await hooks.afterWriteBeforeSync(absTarget, temp);
     await handle.sync();
+    if (hooks?.afterSyncBeforeClose) await hooks.afterSyncBeforeClose(absTarget, temp);
     await handle.close();
     handle = undefined;
     if (hooks?.beforeRename) await hooks.beforeRename(absTarget, temp);
     await renameWithRetry(temp, absTarget);
     created = false;
-    await syncDirectory(parent);
     if (hooks?.afterRename) await hooks.afterRename(absTarget);
+    if (hooks?.beforeDirSync) await hooks.beforeDirSync(absTarget, parent);
+    await syncDirectory(parent);
+    if (hooks?.afterDirSync) await hooks.afterDirSync(absTarget, parent);
   } catch (err) {
     if (handle) {
       await handle.close().catch(() => undefined);
@@ -243,17 +254,32 @@ export async function atomicWriteFile(
 }
 
 /**
- * In-process async FIFO serializer preventing interleaved mutations.
+ * Bounded in-process async FIFO serializer preventing interleaved mutations and unbounded queues (09A.1).
  */
 export class SerializedQueue {
   private tail: Promise<unknown> = Promise.resolve();
   private pendingCount = 0;
+  readonly maxDepth: number;
+
+  constructor(maxDepth = 128) {
+    this.maxDepth = Math.max(1, maxDepth);
+  }
 
   get depth(): number {
     return this.pendingCount;
   }
 
   enqueue<T>(task: () => Promise<T> | T): Promise<T> {
+    if (this.pendingCount >= this.maxDepth) {
+      return Promise.reject(
+        new PersistenceError(
+          'QUEUE_OVERLOADED',
+          `Cola de persistencia saturada (${this.pendingCount}/${this.maxDepth}). Reintenta en unos segundos.`,
+          503,
+          { depth: this.pendingCount, maxDepth: this.maxDepth },
+        ),
+      );
+    }
     this.pendingCount += 1;
     const run = this.tail.then(
       () => task(),
@@ -264,6 +290,21 @@ export class SerializedQueue {
     });
     this.tail = finalized.catch(() => undefined);
     return finalized;
+  }
+
+  /** Waits for all currently queued tasks to settle (used for graceful shutdown draining). */
+  async drain(timeoutMs = 5000): Promise<boolean> {
+    const settled = this.tail.then(() => true, () => true);
+    if (timeoutMs <= 0) return settled;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), timeoutMs);
+    });
+    try {
+      return await Promise.race([settled, timeout]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 }
 

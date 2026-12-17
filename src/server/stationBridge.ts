@@ -151,6 +151,11 @@ export function closeAllSseClients(): void {
   subscribers.clear();
 }
 
+/** Drains all in-flight serialized persistence writes prior to releasing writer lock on graceful shutdown (09A.1). */
+export async function drainPendingWrites(timeoutMs = 5000): Promise<boolean> {
+  return await writeQueue.drain(timeoutMs);
+}
+
 /** Never send drafts or publication history into the OBS Browser Source stream. */
 function broadcastSnapshot(state: StationDocument | null): Record<string, unknown> | null {
   if (!state) return null;
@@ -657,8 +662,11 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
               recoveryBusy = false;
             }
           })
-          .catch(() => {
+          .catch((err) => {
             recoveryBusy = false;
+            if (!res.headersSent && !res.destroyed) {
+              sendPersistenceError(res, err, 503, 'Operación de recuperación rechazada por sobrecarga');
+            }
           });
       })
       .catch(err => sendPersistenceError(res, err, 413, 'Solicitud demasiado grande'));

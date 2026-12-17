@@ -13,6 +13,7 @@ import { DATA_DIRECTORY } from './runtimePaths.ts';
 import { SingleWriterLock } from './singleWriterLock.ts';
 import {
   closeAllSseClients,
+  drainPendingWrites,
   ensureStationReady,
   getBridgeDiagnostics,
   safeOrigin,
@@ -384,6 +385,8 @@ export async function startGraphicsEngine(options: GraphicsEngineOptions): Promi
             }),
         ),
       );
+      // 09A.1 — Drain any in-flight async atomicWriteFile() before releasing SingleWriterLock.
+      await drainPendingWrites(5000);
       await rm(controlTokenPath, { force: true }).catch(() => undefined);
       writerLock.release();
       state = 'STOPPED';
