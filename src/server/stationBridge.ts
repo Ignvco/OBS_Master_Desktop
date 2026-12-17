@@ -33,6 +33,7 @@ import type { PublicationDocument } from '../utils/publicationEngine.ts';
 import {
   PersistenceError,
   SerializedQueue,
+  atomicWriteFile,
   atomicWriteFileSync,
   classifyFsError,
 } from './atomicStorage.ts';
@@ -219,16 +220,16 @@ function load(): StationDocument | null {
   return cached;
 }
 
-function save(
+async function save(
   next: Record<string, unknown>,
   notifyBroadcast = true,
   liveStateStatus?: LiveStateStatus,
-): StationDocument {
+): Promise<StationDocument> {
   if (legacyMigrationPending && existsSync(FILE)) {
     const preMigrationBackup = resolve(DATA_DIRECTORY, 'station.json.v1-pre-migration.bak');
     if (!existsSync(preMigrationBackup)) {
       try {
-        atomicWriteFileSync(preMigrationBackup, readFileSync(FILE), { mode: 0o600, tag: 'migbak' });
+        await atomicWriteFile(preMigrationBackup, readFileSync(FILE), { mode: 0o600, tag: 'migbak' });
       } catch {
         /* non-fatal */
       }
@@ -237,7 +238,9 @@ function save(
   }
 
   const stamped = stampStationDocument(next, cached?._persistence ?? null, { liveStateStatus });
-  atomicWriteFileSync(FILE, JSON.stringify(stamped), { mode: 0o600, tag: 'tmp' });
+  // 08.1.A — Offload durable fsync + rename + dir sync to libuv worker threads via atomicWriteFile()
+  // so HTTP reads & SSE remain non-blocking while preserving 100% crash-safe durability.
+  await atomicWriteFile(FILE, JSON.stringify(stamped), { mode: 0o600, tag: 'tmp' });
   cached = stamped;
   lastPersistenceError = null;
 
@@ -466,7 +469,7 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
     }
     void readRequestBody(req, 2500)
       .then(body =>
-        writeQueue.enqueue(() => {
+        writeQueue.enqueue(async () => {
           let action: any;
           try {
             action = JSON.parse(body);
@@ -514,7 +517,7 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
             else if (action.action === 'restore-draft')
               state = restoreRevisionToDraft(old as PublicationDocument, action.id, action.version);
             else state = manageRevision(old as PublicationDocument, action.id, action.version, action.action, action.label);
-            const saved = save(state as Record<string, unknown>);
+            const saved = await save(state as Record<string, unknown>);
             const timeline = state.publicationHistory?.[action.id];
             json(res, 200, {
               ok: true,
@@ -993,7 +996,7 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
 
   void readRequestBody(req, 2_000_000)
     .then(body =>
-      writeQueue.enqueue(() => {
+      writeQueue.enqueue(async () => {
         let patch: Record<string, unknown>;
         try {
           patch = JSON.parse(body);
@@ -1058,7 +1061,7 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
             newState = markVisibilityConfirmed(newState);
             liveStatus = 'OBS_CONFIRMED';
           }
-          const saved = save(
+          const saved = await save(
             newState,
             Boolean(cleanPatch.components || cleanPatch.customComponents || cleanPatch.countdown),
             liveStatus,

@@ -379,7 +379,12 @@ test('07.4 / 07.12 / 07.25 dedicated Browser Source bundle isolation, offline ty
     assert.ok(overlayChunk, 'Expected dedicated overlay-runtime chunk');
     assert.ok(missionChunk, 'Expected separated mission-control chunk');
     assert.ok(studioChunk, 'Expected separated studio-workspace chunk');
-    assert.ok(labChunk, 'Expected isolated lab-scenarios chunk');
+    // 08.1.B — Production build strictly excludes lab-scenarios chunk!
+    assert.equal(labChunk, undefined, 'Lab simulations MUST be tree-shaken out of production dist/');
+    for (const jf of jsFiles) {
+      const code = fs.readFileSync(path.join(assetsDir, jf), 'utf8');
+      assert.ok(!code.includes('LABORATORIO 01 — PREFLIGHT'), `Lab simulation leaked into production chunk ${jf}`);
+    }
 
     const overlayCode = fs.readFileSync(path.join(assetsDir, overlayChunk), 'utf8');
     // Browser Source runtime MUST NOT contain Recharts, Broadcast Guardian, OBS WebSocket credentials, or lab scenarios!

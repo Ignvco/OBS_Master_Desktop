@@ -133,9 +133,12 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
 }) => {
   const [labScenario, setLabScenario] = useState<GuardianLabScenarioState | null>(null);
   useEffect(() => {
+    // 08.1.B — Compile-time exclusion of lab simulations from production builds!
+    // When VITE_OBS_LAB_SIMULATIONS is not 'true', Vite/Rolldown statically tree-shakes
+    // guardianLabScenarios out of dist/ and app.asar completely (zero production simulation bypasses).
+    if (import.meta.env.VITE_OBS_LAB_SIMULATIONS !== 'true') return;
     if (typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
-    // 07.1.D — Lab scenarios require explicit obsLabMode=1 opt-in and are dynamically imported (never eagerly bundled into production startup)
     if (params.get('obsLabMode') !== '1') return;
     const scenarioParam = params.get('guardianScenario');
     if (!scenarioParam) return;

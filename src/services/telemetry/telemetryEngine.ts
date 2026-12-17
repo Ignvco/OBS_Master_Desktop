@@ -746,9 +746,10 @@ export class TelemetryEngine {
   private latestSnapshot: MissionControlSnapshot;
 
   constructor() {
-    if (typeof window !== 'undefined') {
+    // 08.1.B — Compile-time guard: synthetic Mission Control scenarios are excluded from production runtime.
+    const labBuildEnabled = typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_OBS_LAB_SIMULATIONS === 'true';
+    if (labBuildEnabled && typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
-      // 07.1.D — Require explicit obsLabMode=1 opt-in so synthetic scenarios are never activated accidentally in production.
       const labOptIn = params.get('obsLabMode') === '1';
       const scenario = labOptIn ? params.get('mcScenario') : null;
       if (scenario) {
@@ -802,7 +803,8 @@ export class TelemetryEngine {
   }
 
   public getSnapshot(): MissionControlSnapshot {
-    if (this.syntheticScenario) {
+    const labBuildEnabled = typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_OBS_LAB_SIMULATIONS === 'true';
+    if (labBuildEnabled && this.syntheticScenario) {
       const synthetic = buildSyntheticLabSnapshot(this.syntheticScenario);
       if (synthetic) return synthetic;
     }

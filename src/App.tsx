@@ -58,9 +58,13 @@ export default function App() {
     return <Suspense fallback={null}><BroadcastOverlayRenderer overlayType={overlayParam} /></Suspense>;
   }
 
-  // Station Application State (07.1.D: lab scenarios require explicit obsLabMode=1 opt-in)
+  // Station Application State (08.1.B: lab scenarios compiled out of production builds unless VITE_OBS_LAB_SIMULATIONS==='true')
   const initialSpace: NavigationSpace =
-    urlParams.get('obsLabMode') === '1' && urlParams.get('guardianScenario') ? 'en-vivo' : 'inicio';
+    import.meta.env.VITE_OBS_LAB_SIMULATIONS === 'true'
+    && urlParams.get('obsLabMode') === '1'
+    && urlParams.get('guardianScenario')
+      ? 'en-vivo'
+      : 'inicio';
   const [activeSpace, setActiveSpace] = useState<NavigationSpace>(initialSpace);
   const [studioFocusGraphic,setStudioFocusGraphic]=useState<string|null>(null);
   const [episode, setEpisode] = useState<EpisodeData>(() => StorageService.loadEpisode());
