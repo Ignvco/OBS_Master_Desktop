@@ -1,0 +1,394 @@
+/**
+ * OBS Operational State Reconciliation Engine (Checkpoints 04.9 & 04.10).
+ *
+ * Resolves effective visibility across top-level scenes, OBS groups (GetGroupSceneItemList),
+ * and nested scenes (OBS_SOURCE_TYPE_SCENE) with cycle protection and strict UNKNOWN semantics.
+ * Read-only by design: NEVER mutates OBS scenes or sources during reconciliation.
+ */
+
+import type { OBSScene, OBSSceneSource } from '../types/index.ts';
+
+export type OperationalVisibilityState = 'CONFIRMED_VISIBLE' | 'CONFIRMED_NOT_VISIBLE' | 'UNKNOWN';
+
+export interface ReconciledSceneItem extends OBSSceneSource {
+  sceneItemId: number;
+  sourceType: string;
+  isGroup: boolean;
+  /** Nesting path from parent container (e.g., ['MAIN', 'GRP_OVERLAYS']) */
+  containerPath: string[];
+  /** Effective visibility considering all ancestor containers in this scene */
+  effectiveEnabled: boolean;
+}
+
+export interface ReconciledSceneGraph {
+  revision: number;
+  generation: number;
+  synchronized: boolean;
+  graphComplete: boolean;
+  transitionInProgress: boolean;
+  stale: boolean;
+  syncedAt: number | null;
+  obsVersion: string | null;
+  currentProgramScene: string;
+  currentPreviewScene: string;
+  studioMode: boolean | null;
+  streamActive: boolean | null;
+  recordingActive: boolean | null;
+  virtualCamActive: boolean | null;
+  currentTransitionName: string | null;
+  availableTransitions: string[];
+  /** Flat scenes list compatible with legacy OBSScene UI components (includes nested/group items). */
+  scenes: OBSScene[];
+  /** Detailed items per scene including ancestor container path & effective enabled state. */
+  detailedByScene: Record<string, ReconciledSceneItem[]>;
+  /** Group item lists keyed by group sourceName. */
+  groupItems: Record<string, ReconciledSceneItem[]>;
+  /** Set of scene names whose item fetch failed, forcing UNKNOWN on queries. */
+  incompleteContainers: string[];
+}
+
+export interface OBSGraphFetcher {
+  getVersion?: () => Promise<{ obsVersion?: string; obsWebSocketVersion?: string; rpcVersion?: number }>;
+  getSceneList: () => Promise<{
+    currentProgramSceneName?: string;
+    currentPreviewSceneName?: string;
+    scenes?: Array<{ sceneName: string }>;
+  }>;
+  getSceneItemList: (sceneName: string) => Promise<{ sceneItems?: any[] }>;
+  getGroupSceneItemList?: (sceneName: string) => Promise<{ sceneItems?: any[] }>;
+  getInputSettings?: (inputName: string) => Promise<{ inputSettings?: { url?: string }; inputKind?: string }>;
+  getSceneTransitionList?: () => Promise<{ transitions?: Array<{ transitionName: string }>; currentSceneTransitionName?: string }>;
+  getStudioModeEnabled?: () => Promise<{ studioModeEnabled?: boolean }>;
+  getStreamStatus?: () => Promise<Record<string, any>>;
+  getRecordStatus?: () => Promise<{ outputActive?: boolean }>;
+  getVirtualCamStatus?: () => Promise<{ outputActive?: boolean }>;
+}
+
+export function createEmptyReconciledGraph(generation = 0): ReconciledSceneGraph {
+  return {
+    revision: 0,
+    generation,
+    synchronized: false,
+    graphComplete: false,
+    transitionInProgress: false,
+    stale: true,
+    syncedAt: null,
+    obsVersion: null,
+    currentProgramScene: '',
+    currentPreviewScene: '',
+    studioMode: null,
+    streamActive: null,
+    recordingActive: null,
+    virtualCamActive: null,
+    currentTransitionName: null,
+    availableTransitions: [],
+    scenes: [],
+    detailedByScene: {},
+    groupItems: {},
+    incompleteContainers: [],
+  };
+}
+
+/**
+ * Fetches a full read-only snapshot from OBS, recursively expanding groups and nested scenes.
+ * Guards against circular nested-scene references and marks `graphComplete = false` if any container fails.
+ */
+export async function reconcileOBSGraph(
+  fetcher: OBSGraphFetcher,
+  generation: number,
+  previousRevision: number,
+  isCurrentGeneration: () => boolean = () => true,
+): Promise<ReconciledSceneGraph> {
+  const incompleteContainers: string[] = [];
+  const rawSceneItems = new Map<string, any[]>();
+  const rawGroupItems = new Map<string, any[]>();
+  const inputUrlCache = new Map<string, Promise<string | undefined>>();
+
+  const resolveBrowserUrl = (inputName: string): Promise<string | undefined> => {
+    if (!fetcher.getInputSettings) return Promise.resolve(undefined);
+    let cached = inputUrlCache.get(inputName);
+    if (!cached) {
+      cached = fetcher.getInputSettings(inputName)
+        .then((res) => (typeof res?.inputSettings?.url === 'string' && res.inputSettings.url ? res.inputSettings.url : undefined))
+        .catch(() => undefined);
+      inputUrlCache.set(inputName, cached);
+    }
+    return cached;
+  };
+
+  let obsVersion: string | null = null;
+  if (fetcher.getVersion) {
+    try {
+      const ver = await fetcher.getVersion();
+      if (typeof ver?.obsVersion === 'string') obsVersion = ver.obsVersion;
+    } catch {
+      // Optional metadata; does not fail graph sync.
+    }
+  }
+  if (!isCurrentGeneration()) return createEmptyReconciledGraph(generation);
+
+  const sceneList = await fetcher.getSceneList();
+  if (!isCurrentGeneration()) return createEmptyReconciledGraph(generation);
+
+  const sceneNames: string[] = Array.isArray(sceneList?.scenes)
+    ? sceneList.scenes.map((s) => s.sceneName).filter((n): n is string => typeof n === 'string' && n.length > 0)
+    : [];
+  const sceneNameSet = new Set(sceneNames);
+
+  // Fetch top-level items for all scenes
+  for (const sceneName of sceneNames) {
+    if (!isCurrentGeneration()) return createEmptyReconciledGraph(generation);
+    try {
+      const res = await fetcher.getSceneItemList(sceneName);
+      if (Array.isArray(res?.sceneItems)) {
+        rawSceneItems.set(sceneName, res.sceneItems);
+      } else {
+        incompleteContainers.push(sceneName);
+      }
+    } catch {
+      incompleteContainers.push(sceneName);
+    }
+  }
+
+  // Discover and fetch all groups referenced in scenes (GetGroupSceneItemList)
+  const groupQueue: string[] = [];
+  const seenGroups = new Set<string>();
+  for (const items of rawSceneItems.values()) {
+    for (const item of items) {
+      if (item?.isGroup === true && typeof item.sourceName === 'string' && !seenGroups.has(item.sourceName)) {
+        seenGroups.add(item.sourceName);
+        groupQueue.push(item.sourceName);
+      }
+    }
+  }
+
+  while (groupQueue.length > 0) {
+    const groupName = groupQueue.shift()!;
+    if (!isCurrentGeneration()) return createEmptyReconciledGraph(generation);
+    if (!fetcher.getGroupSceneItemList) {
+      incompleteContainers.push(`group:${groupName}`);
+      continue;
+    }
+    try {
+      const res = await fetcher.getGroupSceneItemList(groupName);
+      if (Array.isArray(res?.sceneItems)) {
+        rawGroupItems.set(groupName, res.sceneItems);
+        for (const child of res.sceneItems) {
+          if (child?.isGroup === true && typeof child.sourceName === 'string' && !seenGroups.has(child.sourceName)) {
+            seenGroups.add(child.sourceName);
+            groupQueue.push(child.sourceName);
+          }
+        }
+      } else {
+        incompleteContainers.push(`group:${groupName}`);
+      }
+    } catch {
+      incompleteContainers.push(`group:${groupName}`);
+    }
+  }
+
+  // Recursive expansion helper with cycle detection
+  const expandContainer = async (
+    containerName: string,
+    items: any[],
+    parentPath: string[],
+    parentEnabled: boolean,
+    visitedScenes: Set<string>,
+  ): Promise<ReconciledSceneItem[]> => {
+    const results: ReconciledSceneItem[] = [];
+    for (const item of items) {
+      const itemEnabled = Boolean(item?.sceneItemEnabled);
+      const effectiveEnabled = parentEnabled && itemEnabled;
+      const isGroup = Boolean(item?.isGroup);
+      const sourceType = String(item?.sourceType || (isGroup ? 'OBS_SOURCE_TYPE_SCENE' : 'OBS_SOURCE_TYPE_INPUT'));
+      const type = String(item?.inputKind || item?.sourceType || 'source');
+      const name = String(item?.sourceName || '');
+      const sceneItemId = Number(item?.sceneItemId);
+
+      let browserUrl: string | undefined;
+      if (type === 'browser_source' && name) {
+        browserUrl = await resolveBrowserUrl(name);
+      }
+
+      results.push({
+        id: String(item?.sceneItemId ?? ''),
+        sceneItemId,
+        name,
+        type,
+        sourceType,
+        isGroup,
+        enabled: itemEnabled,
+        locked: Boolean(item?.sceneItemLocked),
+        browserUrl,
+        containerPath: [...parentPath],
+        effectiveEnabled,
+      });
+
+      // Expand group children
+      if (isGroup && name) {
+        const gItems = rawGroupItems.get(name);
+        if (gItems) {
+          const children = await expandContainer(name, gItems, [...parentPath, name], effectiveEnabled, visitedScenes);
+          results.push(...children);
+        }
+      } else if (!isGroup && sourceType === 'OBS_SOURCE_TYPE_SCENE' && name && sceneNameSet.has(name)) {
+        // Expand nested scene children with cycle guard
+        if (!visitedScenes.has(name)) {
+          const nextVisited = new Set(visitedScenes);
+          nextVisited.add(name);
+          const nestedItems = rawSceneItems.get(name);
+          if (nestedItems) {
+            const children = await expandContainer(name, nestedItems, [...parentPath, name], effectiveEnabled, nextVisited);
+            results.push(...children);
+          } else {
+            incompleteContainers.push(`nested:${name}`);
+          }
+        }
+      }
+    }
+    return results;
+  };
+
+  const detailedByScene: Record<string, ReconciledSceneItem[]> = {};
+  const scenes: OBSScene[] = [];
+  for (let idx = 0; idx < sceneNames.length; idx++) {
+    const sceneName = sceneNames[idx];
+    const items = rawSceneItems.get(sceneName) || [];
+    const expanded = await expandContainer(sceneName, items, [sceneName], true, new Set([sceneName]));
+    detailedByScene[sceneName] = expanded;
+    scenes.push({
+      id: `scene-${idx + 1}`,
+      name: sceneName,
+      // Top-level sources preserve direct sceneItemId semantics while nested/group browser sources
+      // are also visible to live reconciliation.
+      sources: expanded.map((it) => ({
+        id: it.id,
+        name: it.name,
+        type: it.type,
+        enabled: it.effectiveEnabled,
+        locked: it.locked,
+        ...(it.browserUrl ? { browserUrl: it.browserUrl } : {}),
+      })),
+    });
+  }
+
+  const groupItems: Record<string, ReconciledSceneItem[]> = {};
+  for (const [groupName, gItems] of rawGroupItems.entries()) {
+    groupItems[groupName] = await expandContainer(groupName, gItems, [groupName], true, new Set());
+  }
+
+  let availableTransitions: string[] = [];
+  let currentTransitionName: string | null = null;
+  if (fetcher.getSceneTransitionList) {
+    try {
+      const tr = await fetcher.getSceneTransitionList();
+      availableTransitions = [...new Set((tr?.transitions || []).map((t) => t.transitionName).filter((n): n is string => typeof n === 'string' && n.length > 0))];
+      currentTransitionName = typeof tr?.currentSceneTransitionName === 'string' ? tr.currentSceneTransitionName : null;
+    } catch {
+      incompleteContainers.push('transitions');
+    }
+  }
+
+  let studioMode: boolean | null = null;
+  if (fetcher.getStudioModeEnabled) {
+    try {
+      const st = await fetcher.getStudioModeEnabled();
+      if (typeof st?.studioModeEnabled === 'boolean') studioMode = st.studioModeEnabled;
+    } catch {
+      incompleteContainers.push('studioMode');
+    }
+  }
+
+  let streamActive: boolean | null = null;
+  if (fetcher.getStreamStatus) {
+    try {
+      const s = await fetcher.getStreamStatus();
+      if (typeof s?.outputActive === 'boolean') streamActive = s.outputActive;
+    } catch {
+      incompleteContainers.push('streamStatus');
+    }
+  }
+
+  let recordingActive: boolean | null = null;
+  if (fetcher.getRecordStatus) {
+    try {
+      const r = await fetcher.getRecordStatus();
+      if (typeof r?.outputActive === 'boolean') recordingActive = r.outputActive;
+    } catch {
+      incompleteContainers.push('recordStatus');
+    }
+  }
+
+  let virtualCamActive: boolean | null = null;
+  if (fetcher.getVirtualCamStatus) {
+    try {
+      const v = await fetcher.getVirtualCamStatus();
+      if (typeof v?.outputActive === 'boolean') virtualCamActive = v.outputActive;
+    } catch {
+      incompleteContainers.push('virtualCamStatus');
+    }
+  }
+
+  const currentProgramScene = typeof sceneList?.currentProgramSceneName === 'string' ? sceneList.currentProgramSceneName : '';
+  const currentPreviewScene = typeof sceneList?.currentPreviewSceneName === 'string' ? sceneList.currentPreviewSceneName : '';
+  const graphComplete = incompleteContainers.length === 0 && Boolean(currentProgramScene);
+
+  return {
+    revision: previousRevision + 1,
+    generation,
+    synchronized: true,
+    graphComplete,
+    transitionInProgress: false,
+    stale: false,
+    syncedAt: Date.now(),
+    obsVersion,
+    currentProgramScene,
+    currentPreviewScene,
+    studioMode,
+    streamActive,
+    recordingActive,
+    virtualCamActive,
+    currentTransitionName,
+    availableTransitions,
+    scenes,
+    detailedByScene,
+    groupItems,
+    incompleteContainers,
+  };
+}
+
+/**
+ * Evaluates confirmed effective operational visibility of a named source in the current Program scene.
+ *
+ * Guarantees:
+ * - Returns `UNKNOWN` if disconnected, unsynchronized, stale, mid-transition, or graph incomplete.
+ * - Returns `CONFIRMED_VISIBLE` if at least one fully-enabled path (direct, group, or nested scene)
+ *   reaches `sourceName` inside `currentProgramScene`.
+ * - Returns `CONFIRMED_NOT_VISIBLE` ONLY when the Program graph is complete and no enabled path reaches it.
+ * - Never treats disabled status in a non-Program scene as proof that the source is hidden in Program.
+ */
+export function evaluateSourceVisibilityInProgram(
+  graph: ReconciledSceneGraph,
+  sourceName: string,
+  options?: { maxFreshnessMs?: number; nowMs?: number },
+): OperationalVisibilityState {
+  if (!graph.synchronized || graph.stale || !graph.graphComplete || graph.transitionInProgress || !graph.currentProgramScene) {
+    return 'UNKNOWN';
+  }
+  if (options?.maxFreshnessMs && graph.syncedAt !== null) {
+    const now = options.nowMs ?? Date.now();
+    if (now - graph.syncedAt > options.maxFreshnessMs) {
+      return 'UNKNOWN';
+    }
+  }
+  const programItems = graph.detailedByScene[graph.currentProgramScene];
+  if (!Array.isArray(programItems)) {
+    return 'UNKNOWN';
+  }
+  const target = sourceName.trim().toLocaleLowerCase();
+  const matching = programItems.filter((item) => item.name.trim().toLocaleLowerCase() === target);
+  if (matching.some((item) => item.effectiveEnabled)) {
+    return 'CONFIRMED_VISIBLE';
+  }
+  return 'CONFIRMED_NOT_VISIBLE';
+}

@@ -1,5 +1,46 @@
-import type { OBSStatus, OBSConnectionConfig, OBSScene, OBSSceneSource, OBSTelemetryPoint } from '../types';
+/**
+ * OBS MASTER V5.0 — OBS WebSocket v5 Communication & Security Engine (Fase 04).
+ *
+ * Architectural guarantees:
+ * - Official OBS WebSocket v5 protocol contract (rpcVersion 1, OBS Studio 32.2.0 compatible).
+ * - Explicit 12-state Connection FSM distinguishing transport, auth, sync, and operational readiness.
+ * - Strict connection generation isolation (no stale sockets, timers, hashes, or responses cross sessions).
+ * - Resilient bounded reconnection with exponential backoff, jitter, and circuit breaker.
+ * - Zero plaintext passwords persisted to localStorage (delegated to Electron safeStorage IPC or volatile session memory).
+ * - Recursive read-only OBS operational state reconciliation (scenes, groups via GetGroupSceneItemList, nested scenes, UNKNOWN state).
+ * - Safe command dispatch: explicit non-toggle operations, zero auto-retries on sensitive commands, zero replay on reconnect, OUTCOME_UNKNOWN tracking.
+ * - Completely independent from the Graphics Engine (OBS outages never affect published overlays).
+ */
+
+import type { OBSStatus, OBSConnectionConfig, OBSScene, OBSSceneSource, OBSTelemetryPoint } from '../types/index.ts';
 import { SOURCE_ALIASES } from '../constants/obsSources.ts';
+import {
+  OBS_WS_OP,
+  OBS_WS_OPERATIONAL_SUBSCRIPTIONS,
+  OBS_WS_SUPPORTED_RPC_VERSION,
+  SENSITIVE_OBS_MUTATION_REQUESTS,
+  classifyCloseCode,
+  isValidStateTransition,
+  parseStreamStatusV5,
+  sanitizeSecretString,
+  validateHelloPayload,
+  validateIncomingObsFrame,
+  type OBSCommandOutcome,
+  type OBSConnectionState,
+} from './obsProtocol.ts';
+import {
+  OBSCredentialManager,
+  stripPasswordFromConfig,
+  type CredentialMigrationResult,
+  type OBSCredentialStatus,
+} from './obsCredentials.ts';
+import {
+  createEmptyReconciledGraph,
+  evaluateSourceVisibilityInProgram,
+  reconcileOBSGraph,
+  type OperationalVisibilityState,
+  type ReconciledSceneGraph,
+} from './obsStateReconciler.ts';
 
 export interface OBSLogEntry {
   time: string;
@@ -7,37 +48,135 @@ export interface OBSLogEntry {
   message: string;
 }
 
+export interface OBSCommandDispatchResult<T = any> {
+  requestId: string;
+  requestType: string;
+  generation: number;
+  outcome: OBSCommandOutcome;
+  data?: T;
+  error?: string;
+}
+
+export interface OBSCommunicationDiagnostics {
+  connectionState: OBSConnectionState;
+  connectionGeneration: number;
+  connectionId: string | null;
+  protocolVersion: number | null;
+  obsVersion: string | null;
+  obsWebSocketVersion: string | null;
+  transportConnected: boolean;
+  authenticated: boolean;
+  synchronized: boolean;
+  operationallyReady: boolean;
+  connectedAt: string | null;
+  lastSuccessfulRequestAt: string | null;
+  lastEventAt: string | null;
+  pendingRequests: number;
+  requestLatencyMs: number | null;
+  reconnectAttempts: number;
+  circuitOpenUntil: string | null;
+  stateFreshnessMs: number | null;
+  stateRevision: number;
+  graphComplete: boolean;
+  transitionInProgress: boolean;
+  lastErrorCode: string | null;
+  credentialStorageMode: OBSCredentialStatus['storageMode'];
+  credentialBackend: string;
+  lastCommandOutcome: {
+    requestType: string;
+    outcome: OBSCommandOutcome;
+    at: string;
+  } | null;
+}
+
+export interface OBSClientOptions {
+  connectTimeoutMs?: number;
+  authTimeoutMs?: number;
+  requestTimeoutMs?: number;
+  statsPollIntervalMs?: number;
+  reconnectBaseDelayMs?: number;
+  reconnectMaxDelayMs?: number;
+  circuitBreakerThreshold?: number;
+  circuitCooldownMs?: number;
+  maxPendingRequests?: number;
+  jitterRatio?: number;
+  randomFn?: () => number;
+  autoConnectOnInit?: boolean;
+  credentialManager?: OBSCredentialManager;
+}
+
+interface PendingRequestEntry {
+  requestId: string;
+  requestType: string;
+  generation: number;
+  sensitive: boolean;
+  createdAt: number;
+  deadline: number;
+  resolve: (data: any) => void;
+  reject: (err: Error) => void;
+  timeout: ReturnType<typeof setTimeout>;
+}
+
 export type OBSStatusListener = (status: OBSStatus) => void;
 export type OBSLogListener = (log: OBSLogEntry) => void;
 
-/**
- * Standard Browser WebCrypto SHA-256 helper for OBS WebSocket v5 Authentication
- */
-async function sha256Base64(str: string): Promise<string> {
-  const buffer = new TextEncoder().encode(str);
-  const digest = await crypto.subtle.digest('SHA-256', buffer);
-  const binary = String.fromCharCode(...new Uint8Array(digest));
-  return btoa(binary);
+export { SOURCE_ALIASES } from '../constants/obsSources.ts';
+export type { OBSConnectionState, OBSCommandOutcome } from './obsProtocol.ts';
+export type { OperationalVisibilityState, ReconciledSceneGraph } from './obsStateReconciler.ts';
+export type { OBSCredentialStatus, CredentialMigrationResult } from './obsCredentials.ts';
+
+function createInitialTelemetry(): OBSTelemetryPoint[] {
+  return [];
 }
 
-// Never invent historical CPU/FPS/bitrate samples. Charts remain empty until OBS responds.
-function createInitialTelemetry(): OBSTelemetryPoint[] { return []; }
+function generateId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
-// Exact aliases for the OBS sources created by the earlier Content Studio editions.
-export { SOURCE_ALIASES } from '../constants/obsSources.ts';
-
-
-class OBSWebSocketService {
+export class OBSWebSocketService {
   private static instance: OBSWebSocketService;
+
+  private readonly opts: Required<Omit<OBSClientOptions, 'credentialManager'>>;
+  private readonly credentials: OBSCredentialManager;
+
   private ws: WebSocket | null = null;
+  private activeGeneration = 0;
+  private activeConnectionId: string | null = null;
+  private connectionState: OBSConnectionState = 'DISCONNECTED';
+
   private listeners: Set<OBSStatusListener> = new Set();
   private logListeners: Set<OBSLogListener> = new Set();
-  private pendingRequests: Map<string, { resolve: (data: any) => void; reject: (err: any) => void; timeout: any }> = new Map();
-  private reconnectTimer: any = null;
-  private statsTimer: any = null;
-  private connectionTimeoutTimer: any = null;
+  private pendingRequests: Map<string, PendingRequestEntry> = new Map();
+
+  private connectTimer: ReturnType<typeof setTimeout> | null = null;
+  private authTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private statsTimer: ReturnType<typeof setInterval> | null = null;
+  private resyncDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private handshake: { generation: number; resolve: (ok: boolean) => void; timer: ReturnType<typeof setTimeout> } | null = null;
   private manualDisconnect = false;
-  private handshake: { resolve: (ok: boolean) => void; timer: ReturnType<typeof setTimeout> } | null = null;
+  private consecutiveFailures = 0;
+  private reconnectAttempts = 0;
+  private circuitOpenUntilMs: number | null = null;
+
+  // Single-flight guards (prevent overlapping polling & concurrent resync races)
+  private statsInFlight = false;
+  private syncInFlight: Promise<void> | null = null;
+  private bufferedEventsDuringSync: Array<{ eventType: string; eventData: any }> = [];
+
+  // Reconciled operational graph & diagnostics timestamps
+  private graph: ReconciledSceneGraph = createEmptyReconciledGraph(0);
+  private connectedAtMs: number | null = null;
+  private lastSuccessfulRequestAtMs: number | null = null;
+  private lastEventAtMs: number | null = null;
+  private lastRequestLatencyMs: number | null = null;
+  private lastErrorCode: string | null = null;
+  private lastCommandOutcome: { requestType: string; outcome: OBSCommandOutcome; at: string } | null = null;
+  private uncertainCommands = new Set<string>();
 
   public logs: OBSLogEntry[] = [];
 
@@ -47,6 +186,12 @@ class OBSWebSocketService {
     authenticated: false,
     isSimulated: false,
     handshakeStage: 'idle',
+    connectionState: 'DISCONNECTED',
+    connectionGeneration: 0,
+    transportConnected: false,
+    protocolAuthenticated: false,
+    stateSynchronized: false,
+    operationallyReady: false,
     currentProgramScene: '',
     currentPreviewScene: '',
     studioMode: false,
@@ -57,10 +202,15 @@ class OBSWebSocketService {
     availableTransitions: [],
     currentTransitionName: undefined,
     lastError: null,
+    lastErrorCode: null,
     latencyMs: 0,
     cpuUsagePercent: 0,
     memoryUsageMb: 0,
     kbitsPerSec: 0,
+    bitrateKnown: false,
+    streamBytes: null,
+    streamDurationMs: null,
+    streamCongestion: null,
     droppedFrames: 0,
     totalFrames: 0,
     fps: 0,
@@ -76,21 +226,38 @@ class OBSWebSocketService {
     useSsl: false,
   };
 
-  private constructor() {
-    // Load saved connection config
-    try {
-      const saved = localStorage.getItem('stdq_obs_connection_config');
-      if (saved) {
-        this.config = { ...this.config, ...JSON.parse(saved) };
-      }
-    } catch {
-      // default config
-    }
+  constructor(options?: OBSClientOptions) {
+    this.opts = {
+      connectTimeoutMs: options?.connectTimeoutMs ?? 4500,
+      authTimeoutMs: options?.authTimeoutMs ?? 5000,
+      requestTimeoutMs: options?.requestTimeoutMs ?? 5000,
+      statsPollIntervalMs: options?.statsPollIntervalMs ?? 1500,
+      reconnectBaseDelayMs: options?.reconnectBaseDelayMs ?? 1000,
+      reconnectMaxDelayMs: options?.reconnectMaxDelayMs ?? 30000,
+      circuitBreakerThreshold: options?.circuitBreakerThreshold ?? 6,
+      circuitCooldownMs: options?.circuitCooldownMs ?? 60000,
+      maxPendingRequests: options?.maxPendingRequests ?? 64,
+      jitterRatio: options?.jitterRatio ?? 0.2,
+      randomFn: options?.randomFn ?? Math.random,
+      autoConnectOnInit: options?.autoConnectOnInit ?? true,
+    };
+    this.credentials = options?.credentialManager ?? new OBSCredentialManager();
 
-    // Auto-connect on startup if enabled
-    if (this.config.autoConnect && !(typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('overlay'))) {
+    // Load ONLY non-sensitive config fields; legacy plaintext password is migrated safely out of localStorage.
+    this.config = this.credentials.loadSanitizedConfig(this.config);
+
+    // Kick off non-blocking idempotent legacy credential migration
+    const migrationPromise = this.credentials.migrateLegacyCredentials().catch(() => null);
+
+    // Auto-connect on startup only when enabled and not in overlay renderer mode
+    const isOverlayMode = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('overlay');
+    if (this.opts.autoConnectOnInit && this.config.autoConnect && !isOverlayMode) {
       setTimeout(() => {
-        this.connect();
+        void migrationPromise.finally(() => {
+          if (!this.manualDisconnect && this.connectionState === 'DISCONNECTED') {
+            void this.connect();
+          }
+        });
       }, 500);
     }
   }
@@ -102,12 +269,82 @@ class OBSWebSocketService {
     return OBSWebSocketService.instance;
   }
 
+  // ---------------------------------------------------------------------------
+  // State, Config, Credentials & Diagnostics Accessors
+  // ---------------------------------------------------------------------------
+
   public getStatus(): OBSStatus {
-    return { ...this.status };
+    return {
+      ...this.status,
+      scenes: this.status.scenes.map((sc) => ({
+        ...sc,
+        sources: sc.sources.map((src) => ({ ...src })),
+      })),
+    };
   }
 
   public getConfig(): OBSConnectionConfig {
-    return { ...this.config };
+    // Never expose stored plaintext password through getConfig()
+    return { ...stripPasswordFromConfig(this.config), host: this.config.host, port: this.config.port, autoConnect: this.config.autoConnect, useSsl: this.config.useSsl, password: '' };
+  }
+
+  public getConnectionState(): OBSConnectionState {
+    return this.connectionState;
+  }
+
+  public getReconciledGraph(): ReconciledSceneGraph {
+    return { ...this.graph };
+  }
+
+  public getSourceVisibilityInProgram(sourceName: string, maxFreshnessMs?: number): OperationalVisibilityState {
+    if (this.connectionState !== 'READY' && this.connectionState !== 'IDENTIFIED') {
+      return 'UNKNOWN';
+    }
+    return evaluateSourceVisibilityInProgram(this.graph, sourceName, maxFreshnessMs ? { maxFreshnessMs } : undefined);
+  }
+
+  public async getCredentialStatus(): Promise<OBSCredentialStatus> {
+    return await this.credentials.refreshStatus();
+  }
+
+  public async migrateLegacyCredentials(): Promise<CredentialMigrationResult> {
+    return await this.credentials.migrateLegacyCredentials({ force: true });
+  }
+
+  public async clearStoredPassword(): Promise<OBSCredentialStatus> {
+    return await this.credentials.clearPassword();
+  }
+
+  public getDiagnostics(): OBSCommunicationDiagnostics {
+    const cred = this.credentials.getCachedStatus();
+    const now = Date.now();
+    return {
+      connectionState: this.connectionState,
+      connectionGeneration: this.activeGeneration,
+      connectionId: this.activeConnectionId,
+      protocolVersion: this.status.rpcVersion ?? null,
+      obsVersion: this.graph.obsVersion ?? this.status.obsVersion ?? null,
+      obsWebSocketVersion: this.status.obsWebSocketVersion ?? null,
+      transportConnected: Boolean(this.status.transportConnected),
+      authenticated: Boolean(this.status.protocolAuthenticated),
+      synchronized: Boolean(this.status.stateSynchronized),
+      operationallyReady: Boolean(this.status.operationallyReady),
+      connectedAt: this.connectedAtMs ? new Date(this.connectedAtMs).toISOString() : null,
+      lastSuccessfulRequestAt: this.lastSuccessfulRequestAtMs ? new Date(this.lastSuccessfulRequestAtMs).toISOString() : null,
+      lastEventAt: this.lastEventAtMs ? new Date(this.lastEventAtMs).toISOString() : null,
+      pendingRequests: this.pendingRequests.size,
+      requestLatencyMs: this.lastRequestLatencyMs,
+      reconnectAttempts: this.reconnectAttempts,
+      circuitOpenUntil: this.circuitOpenUntilMs ? new Date(this.circuitOpenUntilMs).toISOString() : null,
+      stateFreshnessMs: this.graph.syncedAt !== null ? Math.max(0, now - this.graph.syncedAt) : null,
+      stateRevision: this.graph.revision,
+      graphComplete: this.graph.graphComplete,
+      transitionInProgress: this.graph.transitionInProgress,
+      lastErrorCode: this.lastErrorCode,
+      credentialStorageMode: cred.storageMode,
+      credentialBackend: cred.backend,
+      lastCommandOutcome: this.lastCommandOutcome ? { ...this.lastCommandOutcome } : null,
+    };
   }
 
   public subscribe(listener: OBSStatusListener): () => void {
@@ -125,16 +362,68 @@ class OBSWebSocketService {
     };
   }
 
+  public getLogs(): OBSLogEntry[] {
+    return [...this.logs];
+  }
+
+  public clearLogs() {
+    this.logs = [];
+    this.logListeners.forEach((listener) => {
+      try {
+        listener({
+          time: new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+          type: 'info',
+          message: 'Registro de conexión limpiado.',
+        });
+      } catch {}
+    });
+  }
+
+  /**
+   * Updates non-sensitive OBS connection config and routes any provided password exclusively
+   * through OBSCredentialManager (NEVER persisted in plaintext to localStorage).
+   */
+  public updateConfig(newConfig: Partial<OBSConnectionConfig>) {
+    const cleanPatch = stripPasswordFromConfig(newConfig);
+    this.config = {
+      ...this.config,
+      ...cleanPatch,
+      password: '',
+    };
+    this.credentials.saveSanitizedConfig(this.config);
+
+    if (typeof newConfig.password === 'string' && newConfig.password.length > 0) {
+      void this.credentials.setPassword(newConfig.password).catch(() => {
+        this.addLog('warn', 'No se pudo almacenar la contraseña en el almacén seguro del sistema.');
+      });
+    }
+  }
+
+  public getTargetUrl(): string {
+    const rawHost = (this.config.host || '127.0.0.1').trim();
+    if (rawHost.startsWith('ws://') || rawHost.startsWith('wss://')) {
+      return rawHost;
+    }
+    const protocol = this.config.useSsl ? 'wss' : 'ws';
+    const port = this.config.port || 4455;
+    return `${protocol}://${rawHost}:${port}`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Internal FSM & Logging Helpers
+  // ---------------------------------------------------------------------------
+
   private addLog(type: 'info' | 'success' | 'warn' | 'error', message: string) {
-    const entry = {
+    const sanitized = sanitizeSecretString(message, this.credentials.getVolatileSecretsForRedaction());
+    const entry: OBSLogEntry = {
       time: new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
       type,
-      message,
+      message: sanitized,
     };
     this.logs.unshift(entry);
     if (this.logs.length > 80) this.logs.pop();
 
-    this.logListeners.forEach(listener => {
+    this.logListeners.forEach((listener) => {
       try {
         listener(entry);
       } catch (e) {
@@ -154,279 +443,460 @@ class OBSWebSocketService {
     });
   }
 
-  public getLogs(): OBSLogEntry[] {
-    return [...this.logs];
+  private transitionState(next: OBSConnectionState, errorMessage?: string | null, errorCode?: string | null) {
+    if (!isValidStateTransition(this.connectionState, next)) {
+      // Defensive: enforce deterministic state even on unexpected transitions
+      this.addLog('warn', `Transición FSM normalizada: ${this.connectionState} -> ${next}`);
+    }
+    this.connectionState = next;
+    this.status.connectionState = next;
+    this.status.connectionGeneration = this.activeGeneration;
+
+    const transportUp = next === 'AUTHENTICATING' || next === 'IDENTIFIED' || next === 'SYNCHRONIZING' || next === 'READY' || next === 'DEGRADED';
+    const authUp = next === 'IDENTIFIED' || next === 'SYNCHRONIZING' || next === 'READY' || next === 'DEGRADED';
+    const synced = next === 'READY' && this.graph.synchronized && !this.graph.stale;
+
+    this.status.transportConnected = transportUp;
+    this.status.protocolAuthenticated = authUp;
+    this.status.stateSynchronized = synced;
+    this.status.operationallyReady = next === 'READY' && synced && this.graph.graphComplete;
+
+    // Preserve backward-compatible boolean status flags for existing React views
+    this.status.connected = authUp;
+    this.status.authenticated = authUp;
+    this.status.connecting = next === 'CONNECTING' || next === 'AUTHENTICATING' || next === 'RECONNECTING';
+
+    if (next === 'CONNECTING') this.status.handshakeStage = 'opening_socket';
+    else if (next === 'AUTHENTICATING') this.status.handshakeStage = 'identifying';
+    else if (authUp) this.status.handshakeStage = 'authenticated';
+    else if (next === 'DISCONNECTED' || next === 'STOPPING') this.status.handshakeStage = 'idle';
+    else this.status.handshakeStage = 'failed';
+
+    if (errorMessage !== undefined) {
+      this.status.lastError = errorMessage;
+    }
+    if (errorCode !== undefined) {
+      this.lastErrorCode = errorCode;
+      this.status.lastErrorCode = errorCode;
+    }
+
+    this.notify();
   }
 
-  public clearLogs() {
-    this.logs = [];
-    this.logListeners.forEach(listener => {
-      try {
-        listener({
-          time: new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-          type: 'info',
-          message: 'Registro de conexión limpiado.'
-        });
-      } catch {}
-    });
-  }
-
-  public updateConfig(newConfig: Partial<OBSConnectionConfig>) {
-    this.config = { ...this.config, ...newConfig };
-    try {
-      localStorage.setItem('stdq_obs_connection_config', JSON.stringify(this.config));
-    } catch (err) {
-      console.warn('Failed to save OBS config', err);
+  private clearSessionTimers() {
+    if (this.connectTimer) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
+    if (this.authTimer) {
+      clearTimeout(this.authTimer);
+      this.authTimer = null;
+    }
+    if (this.resyncDebounceTimer) {
+      clearTimeout(this.resyncDebounceTimer);
+      this.resyncDebounceTimer = null;
     }
   }
 
-  /**
-   * Determine exact target WebSocket URL based on config & browser environment
-   */
-  public getTargetUrl(): string {
-    const rawHost = (this.config.host || '127.0.0.1').trim();
-    if (rawHost.startsWith('ws://') || rawHost.startsWith('wss://')) {
-      return rawHost;
-    }
-    const protocol = this.config.useSsl ? 'wss' : 'ws';
-    const port = this.config.port || 4455;
-    return `${protocol}://${rawHost}:${port}`;
-  }
-
-  /**
-   * Connect to real OBS WebSocket v5
-   */
-  public async connect(overrideConfig?: Partial<OBSConnectionConfig>): Promise<boolean> {
-    if (overrideConfig) {
-      this.updateConfig(overrideConfig);
-    }
-
-    this.manualDisconnect = false;
+  private clearReconnectTimer() {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.connectionTimeoutTimer) {
-      clearTimeout(this.connectionTimeoutTimer);
-      this.connectionTimeoutTimer = null;
+  }
+
+  private resolveHandshake(generation: number, ok: boolean) {
+    if (this.handshake && this.handshake.generation === generation) {
+      clearTimeout(this.handshake.timer);
+      const resolver = this.handshake.resolve;
+      this.handshake = null;
+      resolver(ok);
+    }
+  }
+
+  private rejectAllPendingRequests(reason: string, markSensitiveUnknown: boolean) {
+    for (const entry of this.pendingRequests.values()) {
+      clearTimeout(entry.timeout);
+      if (markSensitiveUnknown && entry.sensitive) {
+        this.uncertainCommands.add(entry.requestType);
+        this.lastCommandOutcome = {
+          requestType: entry.requestType,
+          outcome: 'OUTCOME_UNKNOWN',
+          at: new Date().toISOString(),
+        };
+      }
+      entry.reject(new Error(reason));
+    }
+    this.pendingRequests.clear();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Connection Lifecycle & Generation Isolation (04.3, 04.4, 04.5)
+  // ---------------------------------------------------------------------------
+
+  public async connect(overrideConfig?: Partial<OBSConnectionConfig>): Promise<boolean> {
+    if (overrideConfig) {
+      if (typeof overrideConfig.password === 'string' && overrideConfig.password.length > 0) {
+        await this.credentials.setPassword(overrideConfig.password);
+      }
+      this.updateConfig({ ...overrideConfig, password: '' });
     }
 
-    this.status.connecting = true;
-    this.status.connected = false;
-    this.status.authenticated = false;
-    this.status.isSimulated = false;
-    this.status.handshakeStage = 'opening_socket';
-    this.status.lastError = null;
-    this.notify();
+    // Manual connect resets circuit breaker and manual disconnect flag
+    this.manualDisconnect = false;
+    this.circuitOpenUntilMs = null;
+    this.clearReconnectTimer();
+
+    return await this.openConnectionGeneration(false);
+  }
+
+  private async openConnectionGeneration(isAutoReconnect: boolean): Promise<boolean> {
+    // Advance generation FIRST so all previous sockets, timers, and async auth tasks become immediately inert.
+    const generation = ++this.activeGeneration;
+    const connectionId = generateId('obs-conn');
+    this.activeConnectionId = connectionId;
+
+    this.clearSessionTimers();
+    this.stopStatsPolling();
+    this.statsInFlight = false;
+    this.syncInFlight = null;
+    this.bufferedEventsDuringSync = [];
+
+    if (this.handshake) {
+      const old = this.handshake;
+      this.handshake = null;
+      clearTimeout(old.timer);
+      old.resolve(false);
+    }
+
+    if (this.ws) {
+      const previousWs = this.ws;
+      this.ws = null;
+      try {
+        previousWs.onopen = null;
+        previousWs.onmessage = null;
+        previousWs.onerror = null;
+        previousWs.onclose = null;
+        previousWs.close();
+      } catch { /* ignore */ }
+    }
+
+    this.rejectAllPendingRequests('Conexión OBS reemplazada por nueva sesión.', true);
+    this.graph = createEmptyReconciledGraph(generation);
+    this.transitionState('CONNECTING', null, null);
 
     const targetUrl = this.getTargetUrl();
     const isHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
-
-    this.addLog('info', `Iniciando conexión con OBS Studio en ${targetUrl}...`);
+    this.addLog('info', `${isAutoReconnect ? 'Reintentando' : 'Iniciando'} conexión con OBS Studio (gen #${generation}) en ${targetUrl}...`);
 
     if (isHttps && targetUrl.startsWith('ws://')) {
-      this.addLog('warn', 'Nota del navegador: Esta página está en HTTPS. Si el navegador bloquea ws://127.0.0.1, abre http://localhost:3000 o habilita "Insecure content" en la configuración del sitio.');
+      this.addLog('warn', 'Nota del navegador: Esta página está en HTTPS y puede bloquear ws://127.0.0.1.');
     }
 
     try {
-      if (this.ws) {
-        try {
-          this.ws.close();
-        } catch {}
-        this.ws = null;
-      }
-
       const ws = new WebSocket(targetUrl);
+      if (generation !== this.activeGeneration) {
+        try { ws.close(); } catch {}
+        return false;
+      }
       this.ws = ws;
-      const connected = new Promise<boolean>((resolve) => {
+
+      const handshakeTotalMs = this.opts.connectTimeoutMs + this.opts.authTimeoutMs;
+      const connectedPromise = new Promise<boolean>((resolve) => {
         const timer = setTimeout(() => {
-          if (this.handshake?.timer === timer) { this.handshake = null; resolve(false); }
-          if (this.ws === ws && !this.status.authenticated) {
-            this.handleConnectionFailure('OBS no completó el handshake en 8 segundos');
-            ws.close();
+          if (generation !== this.activeGeneration) {
+            resolve(false);
+            return;
           }
-        }, 8000);
-        this.handshake = { resolve, timer };
+          this.resolveHandshake(generation, false);
+          this.handleRecoverableFailure(generation, 'OBS no completó el handshake dentro del tiempo límite.', 'OBS_HANDSHAKE_TIMEOUT');
+          try { ws.close(); } catch {}
+        }, handshakeTotalMs);
+        this.handshake = { generation, resolve, timer };
       });
 
-      this.connectionTimeoutTimer = setTimeout(() => {
-        if (!this.status.authenticated && this.ws === ws) {
-          const errMsg = `Tiempo de espera agotado al conectar a ${targetUrl}. Verifique que OBS Studio esté abierto con Servidor WebSocket activo.`;
+      this.connectTimer = setTimeout(() => {
+        if (generation !== this.activeGeneration) return;
+        if (this.connectionState === 'CONNECTING') {
+          const errMsg = `Tiempo de espera agotado al conectar a ${targetUrl}. Verifique que OBS Studio esté abierto con WebSocket activo.`;
           this.addLog('warn', errMsg);
-          this.handleConnectionFailure(errMsg);
-          try {
-            ws.close();
-          } catch {}
+          this.resolveHandshake(generation, false);
+          this.handleRecoverableFailure(generation, errMsg, 'OBS_CONNECT_TIMEOUT');
+          try { ws.close(); } catch {}
         }
-      }, 4500);
+      }, this.opts.connectTimeoutMs);
 
       ws.onopen = () => {
-        if (this.connectionTimeoutTimer) {
-          clearTimeout(this.connectionTimeoutTimer);
-          this.connectionTimeoutTimer = null;
+        if (generation !== this.activeGeneration || this.ws !== ws) return;
+        if (this.connectTimer) {
+          clearTimeout(this.connectTimer);
+          this.connectTimer = null;
         }
-        this.addLog('info', `Socket abierto con OBS en ${targetUrl}. Esperando saludo inicial (Hello OpCode 0)...`);
+        this.addLog('info', `Socket abierto con OBS (gen #${generation}). Esperando Hello (OpCode 0)...`);
+        // Start auth/Hello deadline
+        this.authTimer = setTimeout(() => {
+          if (generation !== this.activeGeneration || this.ws !== ws) return;
+          if (this.connectionState === 'CONNECTING' || this.connectionState === 'AUTHENTICATING') {
+            this.resolveHandshake(generation, false);
+            this.handleRecoverableFailure(generation, 'Tiempo de espera agotado durante la autenticación OBS.', 'OBS_AUTH_TIMEOUT');
+            try { ws.close(); } catch {}
+          }
+        }, this.opts.authTimeoutMs);
       };
 
-      ws.onerror = (e) => {
-        if (this.ws !== ws) return;
-        if (this.connectionTimeoutTimer) {
-          clearTimeout(this.connectionTimeoutTimer);
-          this.connectionTimeoutTimer = null;
-        }
-        console.warn('OBS WebSocket onerror', e);
-        let detail = `Error al conectar con OBS Studio en ${targetUrl}.`;
+      ws.onerror = () => {
+        if (generation !== this.activeGeneration || this.ws !== ws) return;
+        let detail = `Error de transporte al conectar con OBS Studio en ${targetUrl}.`;
         if (isHttps && targetUrl.startsWith('ws://')) {
-          detail += ' Bloqueado por política de contenido mixto del navegador (HTTPS -> ws://).';
+          detail += ' Bloqueado por política de contenido mixto (HTTPS -> ws://).';
         }
         this.addLog('error', detail);
-        this.handleConnectionFailure(detail);
+        // Close socket cleanly; onclose drives FSM & backoff without double-counting
         try { ws.close(); } catch {}
       };
 
       ws.onclose = (event) => {
-        if (this.connectionTimeoutTimer) {
-          clearTimeout(this.connectionTimeoutTimer);
-          this.connectionTimeoutTimer = null;
-        }
-        if (this.ws !== ws) return;
-        if (this.handshake) { clearTimeout(this.handshake.timer); this.handshake.resolve(false); this.handshake = null; }
+        // Strict generation isolation: stale sockets NEVER mutate active session state
+        if (generation !== this.activeGeneration || this.ws !== ws) return;
+        this.ws = null;
+        this.clearSessionTimers();
         this.stopStatsPolling();
-        this.status.connected = false;
-        this.status.connecting = false;
-        this.status.authenticated = false;
-        this.status.lastError = `Conexión cerrada (${event.code}): ${event.reason || 'sin detalles'}`;
-        this.addLog('warn', `Conexión cerrada con OBS Studio (Código ${event.code}: ${event.reason || 'Sin razón especificada'}).`);
-        this.notify();
+        this.statsInFlight = false;
+        this.syncInFlight = null;
+        this.graph.stale = true;
+        this.graph.synchronized = false;
 
-        // Reject all pending requests
-        this.pendingRequests.forEach(({ reject, timeout }) => {
-          clearTimeout(timeout);
-          reject(new Error('Conexión con OBS cerrada'));
-        });
-        this.pendingRequests.clear();
+        this.resolveHandshake(generation, false);
+        this.rejectAllPendingRequests('Conexión con OBS cerrada.', true);
 
-        // Schedule reconnect if autoConnect is enabled
-        if (this.config.autoConnect && !this.manualDisconnect && !this.reconnectTimer) {
-          this.reconnectTimer = setTimeout(() => {
-            this.reconnectTimer = null;
-            this.connect();
-          }, 6000);
+        if (this.manualDisconnect || this.connectionState === 'STOPPING') {
+          this.transitionState('DISCONNECTED', null, null);
+          return;
         }
+
+        const classified = classifyCloseCode(event?.code ?? 0, event?.reason);
+        this.addLog(classified.shouldRetry ? 'warn' : 'error', classified.message);
+
+        if (!classified.shouldRetry) {
+          // Permanent error (e.g. 4009 AuthenticationFailed or 4010 UnsupportedRpcVersion): NEVER auto-retry
+          this.clearReconnectTimer();
+          this.transitionState(classified.targetState, classified.message, classified.errorCode);
+          return;
+        }
+
+        this.handleRecoverableFailure(generation, classified.message, classified.errorCode);
       };
 
       ws.onmessage = async (event) => {
-        if (this.ws !== ws) return;
+        if (generation !== this.activeGeneration || this.ws !== ws) return;
+        const validated = validateIncomingObsFrame(event?.data);
+        if (!validated.ok) {
+          this.addLog('warn', `Trama OBS descartada (${validated.code}): ${validated.reason}`);
+          this.lastErrorCode = validated.code;
+          return;
+        }
         try {
-          const msg = JSON.parse(event.data);
-          await this.handleMessage(msg);
-        } catch (err) {
-          console.error('Error al procesar mensaje de OBS WebSocket:', err);
+          await this.handleMessage(generation, ws, validated.op, validated.d);
+        } catch (err: any) {
+          if (generation !== this.activeGeneration) return;
+          this.addLog('error', `Error interno procesando mensaje OBS: ${err?.message || 'desconocido'}`);
         }
       };
 
-      return await connected;
+      return await connectedPromise;
     } catch (err: any) {
-      this.handleConnectionFailure(err.message || 'Error de conexión');
+      if (generation !== this.activeGeneration) return false;
+      this.handleRecoverableFailure(generation, err?.message || 'Error de conexión OBS', 'OBS_SOCKET_INIT_ERROR');
       return false;
     }
   }
 
-  private handleConnectionFailure(reason: string) {
-    this.status.connected = false;
-    this.status.connecting = false;
-    this.status.authenticated = false;
-    this.status.handshakeStage = 'failed';
-    this.status.lastError = reason;
-    this.notify();
+  private handleRecoverableFailure(generation: number, message: string, errorCode: string) {
+    if (generation !== this.activeGeneration) return;
+    this.clearSessionTimers();
+    this.stopStatsPolling();
+
+    if (this.manualDisconnect || !this.config.autoConnect) {
+      this.transitionState('DISCONNECTED', message, errorCode);
+      return;
+    }
+
+    this.consecutiveFailures += 1;
+    if (this.consecutiveFailures >= this.opts.circuitBreakerThreshold) {
+      this.circuitOpenUntilMs = Date.now() + this.opts.circuitCooldownMs;
+      this.transitionState(
+        'CIRCUIT_OPEN',
+        `Circuito abierto tras ${this.consecutiveFailures} fallos consecutivos (${message}). Reintentos pausados.`,
+        'OBS_CIRCUIT_OPEN',
+      );
+      this.addLog('warn', `Circuit breaker abierto por ${Math.round(this.opts.circuitCooldownMs / 1000)}s para evitar tormenta de reconexión.`);
+      this.scheduleReconnect(generation, this.opts.circuitCooldownMs);
+      return;
+    }
+
+    this.reconnectAttempts += 1;
+    const base = Math.min(
+      this.opts.reconnectMaxDelayMs,
+      this.opts.reconnectBaseDelayMs * Math.pow(2, Math.max(0, this.consecutiveFailures - 1)),
+    );
+    const jitterSpan = base * this.opts.jitterRatio;
+    const jitterOffset = (this.opts.randomFn() * 2 - 1) * jitterSpan;
+    const delayMs = Math.max(100, Math.round(base + jitterOffset));
+
+    this.transitionState('RECONNECTING', message, errorCode);
+    this.addLog('info', `Reconexión programada en ${delayMs} ms (intento #${this.reconnectAttempts}).`);
+    this.scheduleReconnect(generation, delayMs);
   }
 
-  /**
-   * Handle OBS WebSocket v5 Protocol OpCodes
-   */
-  private async handleMessage(msg: { op: number; d: any }) {
-    switch (msg.op) {
-      // OpCode 0: Hello from OBS Studio
-      case 0: {
-        const { obsWebSocketVersion, rpcVersion, authentication } = msg.d;
+  private scheduleReconnect(sourceGeneration: number, delayMs: number) {
+    this.clearReconnectTimer();
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (sourceGeneration !== this.activeGeneration || this.manualDisconnect || !this.config.autoConnect) {
+        return;
+      }
+      if (this.connectionState === 'CIRCUIT_OPEN') {
+        this.consecutiveFailures = 0;
+        this.circuitOpenUntilMs = null;
+      }
+      void this.openConnectionGeneration(true);
+    }, delayMs);
+  }
+
+  // ---------------------------------------------------------------------------
+  // OBS WebSocket v5 Message Handling (04.2, 04.4)
+  // ---------------------------------------------------------------------------
+
+  private async handleMessage(generation: number, ws: WebSocket, op: number, d: Record<string, any>) {
+    if (generation !== this.activeGeneration || this.ws !== ws) return;
+
+    switch (op) {
+      case OBS_WS_OP.Hello: {
+        const parsedHello = validateHelloPayload(d);
+        if (!parsedHello.ok) {
+          this.addLog('error', parsedHello.reason);
+          this.resolveHandshake(generation, false);
+          this.clearSessionTimers();
+          this.ws = null;
+          const targetState: OBSConnectionState = parsedHello.code === 'UNSUPPORTED_RPC_VERSION' ? 'INCOMPATIBLE' : 'DEGRADED';
+          this.transitionState(targetState, parsedHello.reason, parsedHello.code);
+          try { ws.close(1002, parsedHello.code); } catch {}
+          return;
+        }
+
+        const { obsWebSocketVersion, rpcVersion, authentication } = parsedHello.hello;
         this.status.obsWebSocketVersion = obsWebSocketVersion;
         this.status.rpcVersion = rpcVersion;
         this.status.handshakeStage = 'received_hello';
-        this.notify();
-        this.addLog('info', `OBS Hello recibido: Protocolo v${rpcVersion}, OBS-WebSocket v${obsWebSocketVersion}.`);
+        this.transitionState('AUTHENTICATING', null, null);
+        this.addLog('info', `OBS Hello validado: RPC v${rpcVersion}, obs-websocket v${obsWebSocketVersion}.`);
 
-        let authResponse: string | undefined = undefined;
-
-        // If OBS requires password authentication
+        let authResponse: string | undefined;
         if (authentication) {
-          this.addLog('info', 'OBS requiere autenticación de contraseña. Calculando hash SHA-256...');
-          if (!this.config.password) {
-            this.addLog('warn', 'OBS requiere contraseña, pero no se ha configurado ninguna en el panel.');
+          this.addLog('info', 'OBS requiere autenticación challenge-response SHA-256...');
+          const authResult = await this.credentials.computeAuthResponse(authentication.challenge, authentication.salt);
+          // Critical generation guard AFTER async await! Stale auth must NEVER touch replacement socket.
+          if (generation !== this.activeGeneration || this.ws !== ws) return;
+          if (!authResult.ok) {
+            this.addLog('warn', 'OBS requiere contraseña y no hay ninguna configurada en el almacén seguro.');
+          } else {
+            authResponse = authResult.authResponse;
           }
-          const { challenge, salt } = authentication;
-          const secret = await sha256Base64((this.config.password || '') + salt);
-          authResponse = await sha256Base64(secret + challenge);
         }
 
-        // Send OpCode 1: Identify
-        const identifyPayload: any = {
-          op: 1,
+        const identifyPayload: Record<string, any> = {
+          op: OBS_WS_OP.Identify,
           d: {
-            rpcVersion: 1,
-            // Subscriptions: General(1) + Config(2) + Scenes(4) + Inputs(8) + Transitions(16) + Filters(32) + Outputs(64) + SceneItems(128) + MediaInputs(256) + UI(1024)
-            eventSubscriptions: 1 | 2 | 4 | 8 | 16 | 64 | 128 | 256 | 512 | 1024,
-          }
+            rpcVersion: OBS_WS_SUPPORTED_RPC_VERSION,
+            eventSubscriptions: OBS_WS_OPERATIONAL_SUBSCRIPTIONS,
+          },
         };
-
         if (authResponse) {
           identifyPayload.d.authentication = authResponse;
         }
-
-        this.status.handshakeStage = 'identifying';
-        this.notify();
-        this.sendRaw(identifyPayload);
+        this.sendRaw(generation, ws, identifyPayload);
         break;
       }
 
-      // OpCode 2: Identified (Authentication & Handshake Succeeded)
-      case 2: {
-        this.status.connected = true;
-        this.status.connecting = false;
-        this.status.authenticated = true;
+      case OBS_WS_OP.Identified: {
+        if (typeof d.negotiatedRpcVersion !== 'number' || d.negotiatedRpcVersion !== OBS_WS_SUPPORTED_RPC_VERSION) {
+          const msg = `OBS negoció rpcVersion=${String(d.negotiatedRpcVersion)} incompatible.`;
+          this.addLog('error', msg);
+          this.resolveHandshake(generation, false);
+          this.clearSessionTimers();
+          this.ws = null;
+          this.transitionState('INCOMPATIBLE', msg, 'UNSUPPORTED_RPC_VERSION');
+          try { ws.close(1002, 'UNSUPPORTED_RPC_VERSION'); } catch {}
+          return;
+        }
+
+        if (this.authTimer) {
+          clearTimeout(this.authTimer);
+          this.authTimer = null;
+        }
+        this.consecutiveFailures = 0;
+        this.reconnectAttempts = 0;
+        this.circuitOpenUntilMs = null;
+        this.connectedAtMs = Date.now();
         this.status.isSimulated = false;
-        this.status.handshakeStage = 'authenticated';
-        if (this.handshake) { clearTimeout(this.handshake.timer); this.handshake.resolve(true); this.handshake = null; }
-        this.status.lastError = null;
-        this.addLog('success', '¡Conexión establecida y autenticada con OBS Studio con éxito!');
-        this.notify();
 
-        // Perform initial synchronization of scenes, virtual cam, and telemetry
-        await this.syncWithOBS();
-        this.startStatsPolling();
+        this.transitionState('IDENTIFIED', null, null);
+        this.resolveHandshake(generation, true);
+        this.addLog('success', `Sesión autenticada con OBS Studio (gen #${generation}). Iniciando reconciliación de estado...`);
+
+        // Read-only initial synchronization; NEVER replays commands from previous sessions
+        await this.syncWithOBS(generation);
+        if (generation !== this.activeGeneration || this.ws !== ws) return;
+        this.startStatsPolling(generation);
         break;
       }
 
-      // OpCode 7: RequestResponse
-      case 7: {
-        const { requestId, requestType, requestStatus, responseData } = msg.d;
+      case OBS_WS_OP.RequestResponse: {
+        const requestId = typeof d.requestId === 'string' ? d.requestId : '';
         const pending = this.pendingRequests.get(requestId);
-        if (pending) {
-          clearTimeout(pending.timeout);
-          this.pendingRequests.delete(requestId);
-          if (requestStatus && requestStatus.result) {
-            pending.resolve(responseData || {});
-          } else {
-            const comment = requestStatus?.comment || `OBS Error ${requestStatus?.code || 'desconocido'}`;
-            this.addLog('error', `Error en petición OBS ${requestType}: ${comment}`);
-            pending.reject(new Error(comment));
+        if (!pending) return;
+        // Never allow cross-session response resolution
+        if (pending.generation !== generation) return;
+
+        clearTimeout(pending.timeout);
+        this.pendingRequests.delete(requestId);
+
+        const latency = Math.max(0, Date.now() - pending.createdAt);
+        this.lastRequestLatencyMs = latency;
+
+        const statusObj = d.requestStatus;
+        if (statusObj && statusObj.result === true) {
+          this.lastSuccessfulRequestAtMs = Date.now();
+          if (pending.sensitive) {
+            this.uncertainCommands.delete(pending.requestType);
+            this.lastCommandOutcome = {
+              requestType: pending.requestType,
+              outcome: 'COMMAND_ACKNOWLEDGED',
+              at: new Date().toISOString(),
+            };
           }
+          pending.resolve(d.responseData || {});
+        } else {
+          const code = statusObj?.code ?? 'desconocido';
+          const comment = statusObj?.comment || `OBS Error ${code}`;
+          if (pending.sensitive) {
+            this.lastCommandOutcome = {
+              requestType: pending.requestType,
+              outcome: 'COMMAND_REJECTED',
+              at: new Date().toISOString(),
+            };
+          }
+          this.addLog('error', `Error en petición OBS ${d.requestType || pending.requestType}: ${comment}`);
+          pending.reject(new Error(comment));
         }
         break;
       }
 
-      // OpCode 5: Events from OBS Studio
-      case 5: {
-        this.handleOBSEvent(msg.d.eventType, msg.d.eventData);
+      case OBS_WS_OP.Event: {
+        if (typeof d.eventType !== 'string' || !d.eventType) return;
+        this.lastEventAtMs = Date.now();
+        const eventData = d.eventData && typeof d.eventData === 'object' ? d.eventData : {};
+        this.handleOBSEvent(generation, d.eventType, eventData);
         break;
       }
 
@@ -435,246 +905,434 @@ class OBSWebSocketService {
     }
   }
 
-  /**
-   * Handle live OBS Studio events in real time
-   */
-  private handleOBSEvent(eventType: string, eventData: any) {
+  // ---------------------------------------------------------------------------
+  // Event-Driven State Synchronization & Invalidation (04.10)
+  // ---------------------------------------------------------------------------
+
+  private handleOBSEvent(generation: number, eventType: string, eventData: Record<string, any>) {
+    if (generation !== this.activeGeneration) return;
+
+    // Buffer events received mid-synchronization so initial snapshot never silently misses a change
+    if (this.syncInFlight) {
+      this.bufferedEventsDuringSync.push({ eventType, eventData });
+      return;
+    }
+
     switch (eventType) {
       case 'CurrentProgramSceneChanged':
-        if (eventData.sceneName) {
+        if (typeof eventData.sceneName === 'string' && eventData.sceneName) {
           this.status.currentProgramScene = eventData.sceneName;
+          this.graph.currentProgramScene = eventData.sceneName;
+          this.graph.transitionInProgress = false;
+          this.graph.revision += 1;
           this.addLog('info', `Escena al Aire cambiada a: ${eventData.sceneName}`);
           this.notify();
         }
         break;
 
       case 'CurrentPreviewSceneChanged':
-        if (eventData.sceneName) {
+        if (typeof eventData.sceneName === 'string' && eventData.sceneName) {
           this.status.currentPreviewScene = eventData.sceneName;
+          this.graph.currentPreviewScene = eventData.sceneName;
+          this.graph.revision += 1;
           this.addLog('info', `Escena en Preview cambiada a: ${eventData.sceneName}`);
           this.notify();
         }
         break;
 
-      case 'SceneItemCreated':
-      case 'SceneItemRemoved':
-      case 'SceneItemListReindexed':
-      case 'SceneListChanged':
-        this.syncWithOBS();
-        break;
-
-      case 'CurrentSceneTransitionChanged':
-        this.status.currentTransitionName = eventData.transitionName;
+      case 'SceneTransitionStarted':
+        // During an active transition, Program visibility is ambiguous -> UNKNOWN until ended
+        this.graph.transitionInProgress = true;
+        this.graph.revision += 1;
         this.notify();
         break;
 
+      case 'SceneTransitionEnded':
+        this.graph.transitionInProgress = false;
+        this.graph.revision += 1;
+        this.notify();
+        break;
+
+      case 'CurrentSceneTransitionChanged':
+        if (typeof eventData.transitionName === 'string') {
+          this.status.currentTransitionName = eventData.transitionName;
+          this.graph.currentTransitionName = eventData.transitionName;
+          this.notify();
+        }
+        break;
+
       case 'SceneTransitionListChanged':
-        void this.fetchTransitions();
+        void this.fetchTransitions().catch(() => undefined);
         break;
 
       case 'VirtualcamStateChanged':
         this.status.virtualCamActive = Boolean(eventData.outputActive);
+        this.graph.virtualCamActive = this.status.virtualCamActive;
+        this.uncertainCommands.delete('StartVirtualCam');
+        this.uncertainCommands.delete('StopVirtualCam');
+        this.uncertainCommands.delete('ToggleVirtualCam');
         this.addLog('info', `Cámara Virtual de OBS: ${this.status.virtualCamActive ? 'ACTIVADA' : 'DETENIDA'}`);
         this.notify();
         break;
 
       case 'StreamStateChanged':
         this.status.streamActive = Boolean(eventData.outputActive);
+        this.graph.streamActive = this.status.streamActive;
+        this.uncertainCommands.delete('StartStream');
+        this.uncertainCommands.delete('StopStream');
+        this.uncertainCommands.delete('ToggleStream');
         this.addLog('info', `Emisión en Directo (Stream): ${this.status.streamActive ? 'AL AIRE' : 'DETENIDA'}`);
         this.notify();
         break;
 
       case 'RecordStateChanged':
         this.status.recordingActive = Boolean(eventData.outputActive);
+        this.graph.recordingActive = this.status.recordingActive;
+        this.uncertainCommands.delete('StartRecord');
+        this.uncertainCommands.delete('StopRecord');
+        this.uncertainCommands.delete('ToggleRecord');
         this.addLog('info', `Grabación Local de OBS: ${this.status.recordingActive ? 'GRABANDO' : 'DETENIDA'}`);
         this.notify();
         break;
 
       case 'StudioModeStateChanged':
         this.status.studioMode = Boolean(eventData.studioModeEnabled);
+        this.graph.studioMode = this.status.studioMode;
         this.addLog('info', `Modo Estudio de OBS: ${this.status.studioMode ? 'ACTIVADO' : 'DESACTIVADO'}`);
         this.notify();
         break;
 
       case 'SceneItemEnableStateChanged':
-        this.updateSourceState(eventData.sceneName, eventData.sceneItemId, eventData.sceneItemEnabled);
+        if (typeof eventData.sceneName === 'string' && typeof eventData.sceneItemId === 'number') {
+          this.applySceneItemToggle(generation, eventData.sceneName, eventData.sceneItemId, Boolean(eventData.sceneItemEnabled));
+        }
+        break;
+
+      // Structural invalidations: immediately mark state UNKNOWN/stale and resync (read-only)
+      case 'CurrentSceneCollectionChanged':
+      case 'CurrentProfileChanged':
+      case 'SceneListChanged':
+      case 'SceneNameChanged':
+      case 'SceneItemCreated':
+      case 'SceneItemRemoved':
+      case 'SceneItemListReindexed':
+      case 'InputNameChanged':
+      case 'InputRemoved':
+      case 'InputSettingsChanged':
+        this.invalidateAndScheduleResync(generation, eventType);
+        break;
+
+      case 'ExitStarted':
+        this.addLog('warn', 'OBS Studio anunció inicio de cierre (ExitStarted).');
+        this.graph.stale = true;
+        this.notify();
         break;
 
       default:
+        // Unknown events are safely ignored without crashing
         break;
     }
   }
 
-  private sendRaw(data: any) {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(data));
+  private applySceneItemToggle(generation: number, sceneName: string, sceneItemId: number, enabled: boolean) {
+    // If toggled item is a group or nested scene, effective visibility of children changed -> full resync
+    const sceneDetailed = this.graph.detailedByScene[sceneName];
+    const toggledItem = sceneDetailed?.find((it) => it.sceneItemId === sceneItemId && it.containerPath.length === 1);
+    const isGroupOrNestedContainer =
+      Boolean(toggledItem?.isGroup)
+      || toggledItem?.sourceType === 'OBS_SOURCE_TYPE_SCENE'
+      || Boolean(this.graph.groupItems[sceneName]);
+
+    this.updateSourceState(sceneName, sceneItemId, enabled);
+
+    if (isGroupOrNestedContainer) {
+      this.invalidateAndScheduleResync(generation, 'ContainerEnableStateChanged');
     }
   }
 
-  /**
-   * Send request to OBS Studio and wait for response
-   */
-  public sendRequest<T = any>(requestType: string, requestData?: Record<string, any>): Promise<T> {
+  private invalidateAndScheduleResync(generation: number, reason: string) {
+    if (generation !== this.activeGeneration) return;
+    this.graph.stale = true;
+    this.graph.synchronized = false;
+    this.status.stateSynchronized = false;
+    this.status.operationallyReady = false;
+    this.notify();
+
+    if (this.resyncDebounceTimer) {
+      clearTimeout(this.resyncDebounceTimer);
+    }
+    this.resyncDebounceTimer = setTimeout(() => {
+      this.resyncDebounceTimer = null;
+      if (generation !== this.activeGeneration) return;
+      this.addLog('info', `Reconciliando estado OBS tras evento ${reason}...`);
+      void this.syncWithOBS(generation);
+    }, 30);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Request Transport & Safe Dispatch (04.4, 04.11)
+  // ---------------------------------------------------------------------------
+
+  private sendRaw(generation: number, ws: WebSocket, data: unknown) {
+    if (generation !== this.activeGeneration || this.ws !== ws) return;
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(data));
+    }
+  }
+
+  public sendRequest<T = any>(requestType: string, requestData?: Record<string, any>, options?: { timeoutMs?: number }): Promise<T> {
     return new Promise((resolve, reject) => {
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.status.authenticated) {
+      const generation = this.activeGeneration;
+      const ws = this.ws;
+      const authReady = this.connectionState === 'IDENTIFIED'
+        || this.connectionState === 'SYNCHRONIZING'
+        || this.connectionState === 'READY'
+        || this.connectionState === 'DEGRADED';
+
+      if (!ws || ws.readyState !== WebSocket.OPEN || !authReady) {
         reject(new Error('OBS está desconectado. No se envió la acción.'));
         return;
       }
 
-      const requestId = 'req-' + Date.now() + '-' + Math.random().toString(36).substring(2, 7);
+      if (this.pendingRequests.size >= this.opts.maxPendingRequests) {
+        reject(new Error(`Límite de solicitudes OBS simultáneas alcanzado (${this.opts.maxPendingRequests}).`));
+        return;
+      }
+
+      const sensitive = SENSITIVE_OBS_MUTATION_REQUESTS.has(requestType);
+      if (sensitive && this.uncertainCommands.has(requestType)) {
+        reject(new Error(`Resultado previo de ${requestType} desconocido tras desconexión; sincroniza el estado de OBS antes de repetir la acción.`));
+        return;
+      }
+
+      const requestId = generateId('req');
+      const createdAt = Date.now();
+      const timeoutMs = options?.timeoutMs ?? this.opts.requestTimeoutMs;
+      const deadline = createdAt + timeoutMs;
 
       const timeout = setTimeout(() => {
+        const entry = this.pendingRequests.get(requestId);
+        if (!entry || entry.generation !== generation) return;
         this.pendingRequests.delete(requestId);
+        if (entry.sensitive) {
+          this.uncertainCommands.add(entry.requestType);
+          this.lastCommandOutcome = {
+            requestType: entry.requestType,
+            outcome: 'OUTCOME_UNKNOWN',
+            at: new Date().toISOString(),
+          };
+        }
         this.addLog('error', `Tiempo de espera agotado para petición OBS: ${requestType}`);
         reject(new Error(`Timeout en petición ${requestType}`));
-      }, 5000);
+      }, timeoutMs);
 
-      this.pendingRequests.set(requestId, { resolve, reject, timeout });
+      this.pendingRequests.set(requestId, {
+        requestId,
+        requestType,
+        generation,
+        sensitive,
+        createdAt,
+        deadline,
+        resolve,
+        reject,
+        timeout,
+      });
 
-      this.sendRaw({
-        op: 6,
+      if (sensitive) {
+        this.lastCommandOutcome = {
+          requestType,
+          outcome: 'COMMAND_SENT',
+          at: new Date().toISOString(),
+        };
+      }
+
+      this.sendRaw(generation, ws, {
+        op: OBS_WS_OP.Request,
         d: {
           requestType,
           requestId,
           requestData: requestData || {},
-        }
+        },
       });
     });
   }
 
-  /**
-   * Synchronize full scene list and states from real OBS
-   */
-  /** Transiciones declaradas por la instalación OBS actualmente conectada. */
+  public async dispatchSafeCommand<T = any>(
+    requestType: string,
+    requestData?: Record<string, any>,
+    options?: { requireReady?: boolean },
+  ): Promise<OBSCommandDispatchResult<T>> {
+    const generation = this.activeGeneration;
+    if (options?.requireReady && this.connectionState !== 'READY') {
+      return {
+        requestId: '',
+        requestType,
+        generation,
+        outcome: 'COMMAND_REJECTED',
+        error: `OBS no está en estado READY (actual: ${this.connectionState}).`,
+      };
+    }
+
+    try {
+      const data = await this.sendRequest<T>(requestType, requestData);
+      this.lastCommandOutcome = {
+        requestType,
+        outcome: 'STATE_CONFIRMED',
+        at: new Date().toISOString(),
+      };
+      return {
+        requestId: generateId('ack'),
+        requestType,
+        generation,
+        outcome: 'STATE_CONFIRMED',
+        data,
+      };
+    } catch (err: any) {
+      const outcome: OBSCommandOutcome = this.uncertainCommands.has(requestType) ? 'OUTCOME_UNKNOWN' : 'COMMAND_REJECTED';
+      return {
+        requestId: '',
+        requestType,
+        generation,
+        outcome,
+        error: err?.message || 'Error ejecutando comando OBS',
+      };
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Read-Only State Synchronization (04.9, 04.10)
+  // ---------------------------------------------------------------------------
+
   public async fetchTransitions(): Promise<string[]> {
     const data = await this.sendRequest<{ transitions?: { transitionName: string }[]; currentSceneTransitionName?: string }>('GetSceneTransitionList');
     const names = (data.transitions || [])
-      .map(item => item.transitionName)
+      .map((item) => item.transitionName)
       .filter((name): name is string => typeof name === 'string' && name.length > 0);
     const uniqueNames = [...new Set(names)];
     this.status.availableTransitions = uniqueNames;
     this.status.currentTransitionName = data.currentSceneTransitionName;
+    this.graph.availableTransitions = uniqueNames;
+    this.graph.currentTransitionName = data.currentSceneTransitionName ?? null;
     this.notify();
     return uniqueNames;
   }
 
-  public async syncWithOBS() {
-    try {
-      // 1. Get Scene List
-      const sceneList = await this.sendRequest('GetSceneList');
-      if (sceneList && sceneList.scenes) {
-        this.status.currentProgramScene = sceneList.currentProgramSceneName || this.status.currentProgramScene;
-        this.status.currentPreviewScene = sceneList.currentPreviewSceneName || this.status.currentPreviewScene;
+  public async syncWithOBS(expectedGeneration?: number): Promise<void> {
+    const generation = expectedGeneration ?? this.activeGeneration;
+    if (generation !== this.activeGeneration) return;
+    if (this.syncInFlight) return await this.syncInFlight;
 
-        const formattedScenes: OBSScene[] = [];
-        // Multiple scenes can share the same OBS input. Resolve each Browser Source URL once per sync.
-        const inputUrlCache=new Map<string,Promise<string|undefined>>();
-        for (let idx = 0; idx < sceneList.scenes.length; idx++) {
-          const s = sceneList.scenes[idx];
-          const sceneName = s.sceneName;
-
-          // Fetch items for this scene
-          let sources: OBSSceneSource[] = [];
-          try {
-            const itemsRes = await this.sendRequest('GetSceneItemList', { sceneName });
-            if (itemsRes && Array.isArray(itemsRes.sceneItems)) {
-              sources = await Promise.all(itemsRes.sceneItems.map(async (item: any):Promise<OBSSceneSource> => {
-                const source:OBSSceneSource={
-                  id:String(item.sceneItemId),name:item.sourceName,
-                  type:item.inputKind||item.sourceType||'source',enabled:Boolean(item.sceneItemEnabled),locked:Boolean(item.sceneItemLocked),
-                };
-                if(source.type==='browser_source'){
-                  // URL is source-owned metadata. Verify before associating a graphic; an
-                  // alias match alone is insufficient for custom graphics.
-                  let read=inputUrlCache.get(source.name);
-                  if(!read){read=this.browserSourceUrl(source.name).catch(()=>undefined);inputUrlCache.set(source.name,read);}
-                  source.browserUrl=await read;
-                }
-                return source;
-              }));
-            }
-          } catch {
-            // ignore item listing failure
-          }
-
-          formattedScenes.push({
-            id: `scene-${idx + 1}`,
-            name: sceneName,
-            sources,
-          });
-        }
-
-        if (formattedScenes.length > 0) {
-          this.status.scenes = formattedScenes;
-        }
+    const task = (async () => {
+      if (this.connectionState === 'IDENTIFIED' || this.connectionState === 'READY' || this.connectionState === 'DEGRADED') {
+        this.transitionState('SYNCHRONIZING', null, null);
       }
 
-      // 2. Transiciones efectivamente instaladas; nunca ofrecer Wipe/Cut inventados.
-      try { await this.fetchTransitions(); }
-      catch { this.status.availableTransitions = []; this.status.currentTransitionName = undefined; }
-
-      // 3. Get Virtual Camera Status
       try {
-        const vcam = await this.sendRequest('GetVirtualCamStatus');
-        if (vcam && typeof vcam.outputActive === 'boolean') {
-          this.status.virtualCamActive = vcam.outputActive;
+        const reconciled = await reconcileOBSGraph(
+          {
+            getVersion: () => this.sendRequest('GetVersion'),
+            getSceneList: () => this.sendRequest('GetSceneList'),
+            getSceneItemList: (sceneName) => this.sendRequest('GetSceneItemList', { sceneName }),
+            getGroupSceneItemList: (sceneName) => this.sendRequest('GetGroupSceneItemList', { sceneName }),
+            getInputSettings: (inputName) => this.sendRequest('GetInputSettings', { inputName }),
+            getSceneTransitionList: () => this.sendRequest('GetSceneTransitionList'),
+            getStudioModeEnabled: () => this.sendRequest('GetStudioModeEnabled'),
+            getStreamStatus: () => this.sendRequest('GetStreamStatus'),
+            getRecordStatus: () => this.sendRequest('GetRecordStatus'),
+            getVirtualCamStatus: () => this.sendRequest('GetVirtualCamStatus'),
+          },
+          generation,
+          this.graph.revision,
+          () => generation === this.activeGeneration,
+        );
+
+        if (generation !== this.activeGeneration) return;
+
+        this.graph = reconciled;
+        if (reconciled.obsVersion) this.status.obsVersion = reconciled.obsVersion;
+        if (reconciled.currentProgramScene) this.status.currentProgramScene = reconciled.currentProgramScene;
+        if (reconciled.currentPreviewScene) this.status.currentPreviewScene = reconciled.currentPreviewScene;
+        if (reconciled.scenes.length > 0) this.status.scenes = reconciled.scenes;
+        this.status.availableTransitions = reconciled.availableTransitions;
+        this.status.currentTransitionName = reconciled.currentTransitionName ?? undefined;
+        if (reconciled.studioMode !== null) this.status.studioMode = reconciled.studioMode;
+        if (reconciled.streamActive !== null) this.status.streamActive = reconciled.streamActive;
+        if (reconciled.recordingActive !== null) this.status.recordingActive = reconciled.recordingActive;
+        if (reconciled.virtualCamActive !== null) this.status.virtualCamActive = reconciled.virtualCamActive;
+
+        // Clear uncertain command flags ONLY after authoritative state reconciliation completes
+        this.uncertainCommands.clear();
+
+        await this.queryStats(generation);
+        if (generation !== this.activeGeneration) return;
+
+        this.transitionState(reconciled.graphComplete ? 'READY' : 'DEGRADED', null, reconciled.graphComplete ? null : 'OBS_GRAPH_INCOMPLETE');
+      } catch (err: any) {
+        if (generation !== this.activeGeneration) return;
+        this.graph.stale = true;
+        this.graph.synchronized = false;
+        this.addLog('warn', `Reconciliación OBS incompleta: ${err?.message || 'error'}`);
+        if (this.status.authenticated) {
+          this.transitionState('DEGRADED', `Sincronización OBS incompleta: ${err?.message || 'error'}`, 'OBS_SYNC_FAILED');
         }
-      } catch (e) {}
+      }
+    })();
 
-      // 3. Get Studio Mode Status
-      try {
-        const studio = await this.sendRequest('GetStudioModeEnabled');
-        if (studio && typeof studio.studioModeEnabled === 'boolean') {
-          this.status.studioMode = studio.studioModeEnabled;
+    this.syncInFlight = task;
+    try {
+      await task;
+    } finally {
+      if (this.syncInFlight === task) {
+        this.syncInFlight = null;
+      }
+      // Drain buffered events that arrived during initial snapshot sync
+      if (generation === this.activeGeneration && this.bufferedEventsDuringSync.length > 0) {
+        const queued = this.bufferedEventsDuringSync.splice(0, this.bufferedEventsDuringSync.length);
+        for (const ev of queued) {
+          this.handleOBSEvent(generation, ev.eventType, ev.eventData);
         }
-      } catch (e) {}
-
-      // 4. Get Stream & Record Status
-      try {
-        const stream = await this.sendRequest('GetStreamStatus');
-        if (stream && typeof stream.outputActive === 'boolean') {
-          this.status.streamActive = stream.outputActive;
-        }
-      } catch (e) {}
-
-      try {
-        const rec = await this.sendRequest('GetRecordStatus');
-        if (rec && typeof rec.outputActive === 'boolean') {
-          this.status.recordingActive = rec.outputActive;
-        }
-      } catch (e) {}
-
-      // 5. Initial Stats
-      await this.queryStats();
-
-      this.notify();
-    } catch (err) {
-      console.error('Error synchronizing with OBS:', err);
+      }
     }
   }
 
   private updateSourceState(sceneName: string, sceneItemId: number, enabled: boolean) {
-    this.status.scenes = this.status.scenes.map(sc => {
+    this.status.scenes = this.status.scenes.map((sc) => {
       if (sc.name === sceneName) {
         return {
           ...sc,
-          sources: sc.sources.map(src => 
-            Number(src.id) === sceneItemId ? { ...src, enabled } : src
-          )
+          sources: sc.sources.map((src) =>
+            Number(src.id) === sceneItemId ? { ...src, enabled } : src,
+          ),
         };
       }
       return sc;
     });
+
+    if (this.graph.detailedByScene[sceneName]) {
+      this.graph.detailedByScene[sceneName] = this.graph.detailedByScene[sceneName].map((it) =>
+        it.sceneItemId === sceneItemId && it.containerPath.length === 1
+          ? { ...it, enabled, effectiveEnabled: enabled }
+          : it,
+      );
+      this.graph.revision += 1;
+    }
+
     this.notify();
   }
 
   /**
-   * Query real telemetry from OBS Studio
+   * Single-flight telemetry query honoring official OBS WebSocket v5 GetStreamStatus contract.
    */
-  public async queryStats() {
+  public async queryStats(expectedGeneration?: number): Promise<void> {
+    const generation = expectedGeneration ?? this.activeGeneration;
+    if (generation !== this.activeGeneration) return;
+    if (this.statsInFlight) return;
+
+    this.statsInFlight = true;
     try {
       const start = performance.now();
-      const stats = await this.sendRequest('GetStats');
+      const stats = await this.sendRequest<Record<string, any>>('GetStats');
+      if (generation !== this.activeGeneration) return;
       const latency = Math.round(performance.now() - start);
 
       if (stats && typeof stats.cpuUsage === 'number') {
@@ -685,45 +1343,57 @@ class OBSWebSocketService {
         this.status.renderTimeAverageMs = Number((stats.averageFrameRenderTime || 0).toFixed(1));
       }
 
-      // Query output stream stats
       try {
-        const streamStats = await this.sendRequest('GetStreamStatus');
-        if (streamStats && typeof streamStats.outputActive === 'boolean') {
-          this.status.streamActive = streamStats.outputActive;
-          this.status.kbitsPerSec = streamStats.outputKbitsPerSec || 0;
-          this.status.droppedFrames = streamStats.outputSkippedFrames || 0;
-          this.status.totalFrames = streamStats.outputTotalFrames || 0;
+        const streamRaw = await this.sendRequest<Record<string, any>>('GetStreamStatus');
+        if (generation !== this.activeGeneration) return;
+        const parsed = parseStreamStatusV5(streamRaw);
+        if (parsed) {
+          this.status.streamActive = parsed.outputActive;
+          this.graph.streamActive = parsed.outputActive;
+          // Official v5 GetStreamStatus does NOT provide outputKbitsPerSec;
+          // mark bitrateKnown = false (derived bitrate belongs to Phase 05) instead of reading a nonexistent field.
+          this.status.bitrateKnown = false;
+          this.status.kbitsPerSec = 0;
+          this.status.streamBytes = parsed.outputBytes;
+          this.status.streamDurationMs = parsed.outputDurationMs;
+          this.status.streamCongestion = parsed.outputCongestion;
+          this.status.droppedFrames = parsed.outputSkippedFrames ?? 0;
+          this.status.totalFrames = parsed.outputTotalFrames ?? 0;
         }
-      } catch { /* Stream output unavailable; no invented metrics. */ }
+      } catch {
+        // Stream status unavailable; keep existing known/unknown markers without inventing data
+      }
 
-      // Append point to rolling history for Recharts
-      const now = new Date();
-      const timeStr = now.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-
+      const timeStr = new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
       const newPoint: OBSTelemetryPoint = {
         time: timeStr,
         cpu: this.status.cpuUsagePercent,
         bitrate: this.status.kbitsPerSec,
         droppedFrames: this.status.droppedFrames,
         fps: this.status.fps,
-        memoryMb: this.status.memoryUsageMb
+        memoryMb: this.status.memoryUsageMb,
       };
-
       const history = this.status.telemetryHistory || [];
       this.status.telemetryHistory = [...history.slice(-19), newPoint];
       this.notify();
     } catch {
-      // ignore transient query error
+      // Transient polling error ignored safely
+    } finally {
+      this.statsInFlight = false;
     }
   }
 
-  private startStatsPolling() {
+  private startStatsPolling(generation: number) {
     this.stopStatsPolling();
     this.statsTimer = setInterval(() => {
-      if (this.status.connected) {
-        this.queryStats();
+      if (generation !== this.activeGeneration || !this.status.authenticated) {
+        this.stopStatsPolling();
+        return;
       }
-    }, 1500);
+      if (!this.statsInFlight) {
+        void this.queryStats(generation);
+      }
+    }, this.opts.statsPollIntervalMs);
   }
 
   private stopStatsPolling() {
@@ -735,32 +1405,46 @@ class OBSWebSocketService {
 
   public disconnect() {
     this.manualDisconnect = true;
+    const prevGen = this.activeGeneration;
+    this.activeGeneration += 1;
+    this.activeConnectionId = null;
+
+    this.transitionState('STOPPING', null, null);
+    this.clearSessionTimers();
+    this.clearReconnectTimer();
     this.stopStatsPolling();
-    if (this.handshake) { clearTimeout(this.handshake.timer); this.handshake.resolve(false); this.handshake = null; }
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.statsInFlight = false;
+    this.syncInFlight = null;
+    this.bufferedEventsDuringSync = [];
+
+    this.resolveHandshake(prevGen, false);
+
     if (this.ws) {
-      this.ws.close();
+      const ws = this.ws;
       this.ws = null;
+      try {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        ws.close();
+      } catch { /* ignore */ }
     }
-    this.pendingRequests.forEach(({ reject, timeout }) => { clearTimeout(timeout); reject(new Error('Desconectado manualmente')); });
-    this.pendingRequests.clear();
-    this.status.connected = false;
-    this.status.connecting = false;
-    this.status.authenticated = false;
-    this.status.handshakeStage = 'idle';
+
+    this.rejectAllPendingRequests('Desconectado manualmente', false);
+    this.graph = createEmptyReconciledGraph(this.activeGeneration);
+    this.transitionState('DISCONNECTED', null, null);
     this.addLog('info', 'Desconectado de OBS Studio.');
-    this.notify();
   }
 
-  /**
-   * Set Program Scene in OBS
-   */
+  // ---------------------------------------------------------------------------
+  // Explicit & Backward-Compatible Operational Commands (04.11)
+  // ---------------------------------------------------------------------------
+
   public async setProgramScene(sceneName: string): Promise<boolean> {
     await this.sendRequest('SetCurrentProgramScene', { sceneName });
     this.status.currentProgramScene = sceneName;
+    this.graph.currentProgramScene = sceneName;
     this.notify();
     this.addLog('success', `Escena en Program confirmada: ${sceneName}`);
     return true;
@@ -769,13 +1453,13 @@ class OBSWebSocketService {
   public async setPreviewScene(sceneName: string): Promise<boolean> {
     await this.sendRequest('SetCurrentPreviewScene', { sceneName });
     this.status.currentPreviewScene = sceneName;
+    this.graph.currentPreviewScene = sceneName;
     this.notify();
     return true;
   }
 
   public async executeTransition(transitionName: string = 'Fade'): Promise<boolean> {
     if (!this.status.studioMode) throw new Error('Activa Modo Estudio para realizar transiciones.');
-    // Always check the current OBS catalogue; status can be out of date after scene collection edits.
     const names = await this.fetchTransitions();
     if (!names.includes(transitionName)) {
       throw new Error(`«${transitionName}» no está instalada en OBS. Disponibles: ${names.join(', ') || 'ninguna'}.`);
@@ -785,14 +1469,39 @@ class OBSWebSocketService {
       this.status.currentTransitionName = transitionName;
     }
     await this.sendRequest('TriggerStudioModeTransition');
-    // OBS emits CurrentProgramSceneChanged / CurrentPreviewSceneChanged; do not guess.
     return true;
+  }
+
+  // Explicit non-toggle output commands (preferred per Checkpoint 04.11)
+  public async startStream(): Promise<OBSCommandDispatchResult> {
+    return await this.dispatchSafeCommand('StartStream', {}, { requireReady: true });
+  }
+
+  public async stopStream(): Promise<OBSCommandDispatchResult> {
+    return await this.dispatchSafeCommand('StopStream', {}, { requireReady: true });
+  }
+
+  public async startRecord(): Promise<OBSCommandDispatchResult> {
+    return await this.dispatchSafeCommand('StartRecord', {}, { requireReady: true });
+  }
+
+  public async stopRecord(): Promise<OBSCommandDispatchResult> {
+    return await this.dispatchSafeCommand('StopRecord', {}, { requireReady: true });
+  }
+
+  public async startVirtualCam(): Promise<OBSCommandDispatchResult> {
+    return await this.dispatchSafeCommand('StartVirtualCam', {}, { requireReady: true });
+  }
+
+  public async stopVirtualCam(): Promise<OBSCommandDispatchResult> {
+    return await this.dispatchSafeCommand('StopVirtualCam', {}, { requireReady: true });
   }
 
   public async toggleVirtualCam(): Promise<boolean> {
     const res = await this.sendRequest<{ outputActive: boolean }>('ToggleVirtualCam');
     if (typeof res.outputActive !== 'boolean') throw new Error('OBS no confirmó el estado de cámara virtual.');
     this.status.virtualCamActive = res.outputActive;
+    this.graph.virtualCamActive = res.outputActive;
     this.notify();
     return res.outputActive;
   }
@@ -801,6 +1510,7 @@ class OBSWebSocketService {
     const res = await this.sendRequest<{ outputActive: boolean }>('ToggleStream');
     if (typeof res.outputActive !== 'boolean') throw new Error('OBS no confirmó el estado de emisión.');
     this.status.streamActive = res.outputActive;
+    this.graph.streamActive = res.outputActive;
     this.notify();
     return res.outputActive;
   }
@@ -809,6 +1519,7 @@ class OBSWebSocketService {
     const res = await this.sendRequest<{ outputActive: boolean }>('ToggleRecord');
     if (typeof res.outputActive !== 'boolean') throw new Error('OBS no confirmó el estado de grabación.');
     this.status.recordingActive = res.outputActive;
+    this.graph.recordingActive = res.outputActive;
     this.notify();
     return res.outputActive;
   }
@@ -817,25 +1528,25 @@ class OBSWebSocketService {
     const newState = !this.status.studioMode;
     await this.sendRequest('SetStudioModeEnabled', { studioModeEnabled: newState });
     this.status.studioMode = newState;
+    this.graph.studioMode = newState;
     this.notify();
     return newState;
   }
 
-  /**
-   * Toggle Source / Overlay visibility inside scene in OBS
-   */
   public async setSourceVisibility(sceneName: string, sourceName: string, enabled: boolean, type?: string): Promise<boolean> {
     const target = sceneName || this.status.currentProgramScene;
     if (!target) throw new Error('No hay escena de programa confirmada.');
     const response = await this.sendRequest<{ sceneItems: any[] }>('GetSceneItemList', { sceneName: target });
     if (!Array.isArray(response.sceneItems)) throw new Error('OBS no entregó la lista de fuentes.');
     const aliases = [sourceName, ...(type ? SOURCE_ALIASES[type] || [] : [])]
-      .map(s => s.trim().toLocaleLowerCase());
-    const matched = response.sceneItems.filter(item => aliases.includes(String(item.sourceName).trim().toLocaleLowerCase()));
+      .map((s) => s.trim().toLocaleLowerCase());
+    const matched = response.sceneItems.filter((item) => aliases.includes(String(item.sourceName).trim().toLocaleLowerCase()));
     if (matched.length !== 1) {
-      throw new Error(matched.length > 1
-        ? `Más de una fuente coincide con ${sourceName}; asígnala de forma única.`
-        : `No se encontró «${sourceName}» en «${target}». Configura la fuente OBS (ej. ${SOURCE_ALIASES[type || '']?.[0] || sourceName}).`);
+      throw new Error(
+        matched.length > 1
+          ? `Más de una fuente coincide con ${sourceName}; asígnala de forma única.`
+          : `No se encontró «${sourceName}» en «${target}». Configura la fuente OBS (ej. ${SOURCE_ALIASES[type || '']?.[0] || sourceName}).`,
+      );
     }
     const item = matched[0];
     await this.sendRequest('SetSceneItemEnabled', { sceneName: target, sceneItemId: item.sceneItemId, sceneItemEnabled: enabled });
@@ -843,34 +1554,35 @@ class OBSWebSocketService {
     return true;
   }
 
-  /** Read back the real Browser Source URL before allowing a custom graphic to affect it. */
-  public async browserSourceUrl(sourceName:string):Promise<string> {
-    const data=await this.sendRequest<{inputSettings?:{url?:string};inputKind?:string}>('GetInputSettings',{inputName:sourceName});
-    const url=data.inputSettings?.url;
-    if(typeof url!=='string'||!url)throw new Error(`OBS no confirmó la URL de «${sourceName}».`);
+  public async browserSourceUrl(sourceName: string): Promise<string> {
+    const data = await this.sendRequest<{ inputSettings?: { url?: string }; inputKind?: string }>('GetInputSettings', { inputName: sourceName });
+    const url = data.inputSettings?.url;
+    if (typeof url !== 'string' || !url) throw new Error(`OBS no confirmó la URL de «${sourceName}».`);
     return url;
   }
 
-  /** Explicitly create a disabled and uniquely named Browser Source in the selected scene. */
-  public async createCustomBrowserSource(sceneName:string,sourceName:string,url:string):Promise<void> {
-    if(!this.status.connected)throw new Error('Conecta OBS primero.');
-    if(!this.status.scenes.some(scene=>scene.name===sceneName))throw new Error('Escena no disponible en OBS.');
-    await this.sendRequest('CreateInput',{
-      sceneName,inputName:sourceName,inputKind:'browser_source',
-      inputSettings:{url,width:1920,height:1080,reroute_audio:false},
-      sceneItemEnabled:false,
+  public async createCustomBrowserSource(sceneName: string, sourceName: string, url: string): Promise<void> {
+    if (!this.status.connected) throw new Error('Conecta OBS primero.');
+    if (!this.status.scenes.some((scene) => scene.name === sceneName)) throw new Error('Escena no disponible en OBS.');
+    await this.sendRequest('CreateInput', {
+      sceneName,
+      inputName: sourceName,
+      inputKind: 'browser_source',
+      inputSettings: { url, width: 1920, height: 1080, reroute_audio: false },
+      sceneItemEnabled: false,
     });
     await this.syncWithOBS();
   }
 
-  /** Emergency clear across ALL scenes. Never claims success without OBS acknowledgements. */
   public async hideOverlaySources(components: Record<string, { name: string }>, linkedNames: string[] = []): Promise<{ hidden: number; failures: string[] }> {
     if (!this.status.connected) throw new Error('OBS desconectado. No se pudieron controlar sus fuentes.');
     const aliases = new Set<string>();
     Object.entries(components).forEach(([type, config]) => {
-      [config.name, ...(SOURCE_ALIASES[type] || [])].forEach(name => aliases.add(name.trim().toLocaleLowerCase()));
+      [config.name, ...(SOURCE_ALIASES[type] || [])].forEach((name) => aliases.add(name.trim().toLocaleLowerCase()));
     });
-    linkedNames.forEach(name => { if (typeof name === 'string' && name.trim()) aliases.add(name.trim().toLocaleLowerCase()); });
+    linkedNames.forEach((name) => {
+      if (typeof name === 'string' && name.trim()) aliases.add(name.trim().toLocaleLowerCase());
+    });
     const failures: string[] = [];
     let hidden = 0;
     const list = await this.sendRequest<{ scenes: { sceneName: string }[] }>('GetSceneList');
@@ -883,10 +1595,14 @@ class OBSWebSocketService {
               await this.sendRequest('SetSceneItemEnabled', { sceneName: scene.sceneName, sceneItemId: item.sceneItemId, sceneItemEnabled: false });
               this.updateSourceState(scene.sceneName, Number(item.sceneItemId), false);
               hidden++;
-            } catch (e: any) { failures.push(`${scene.sceneName}/${item.sourceName}: ${e.message}`); }
+            } catch (e: any) {
+              failures.push(`${scene.sceneName}/${item.sourceName}: ${e.message}`);
+            }
           }
         }
-      } catch (e: any) { failures.push(`${scene.sceneName}: ${e.message}`); }
+      } catch (e: any) {
+        failures.push(`${scene.sceneName}: ${e.message}`);
+      }
     }
     return { hidden, failures };
   }

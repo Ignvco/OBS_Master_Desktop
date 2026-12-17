@@ -257,6 +257,26 @@ export interface OBSStatus {
   authenticated: boolean;
   isSimulated: boolean;
   handshakeStage?: 'idle' | 'opening_socket' | 'received_hello' | 'identifying' | 'authenticated' | 'failed';
+  /** Explicit 12-state communication FSM (Fase 04). */
+  connectionState?:
+    | 'DISCONNECTED'
+    | 'CONNECTING'
+    | 'AUTHENTICATING'
+    | 'IDENTIFIED'
+    | 'SYNCHRONIZING'
+    | 'READY'
+    | 'DEGRADED'
+    | 'RECONNECTING'
+    | 'AUTH_FAILED'
+    | 'INCOMPATIBLE'
+    | 'CIRCUIT_OPEN'
+    | 'STOPPING';
+  connectionGeneration?: number;
+  transportConnected?: boolean;
+  protocolAuthenticated?: boolean;
+  stateSynchronized?: boolean;
+  operationallyReady?: boolean;
+  obsVersion?: string;
   obsWebSocketVersion?: string;
   rpcVersion?: number;
   currentProgramScene: string;
@@ -270,10 +290,17 @@ export interface OBSStatus {
   availableTransitions?: string[];
   currentTransitionName?: string;
   lastError: string | null;
+  lastErrorCode?: string | null;
   latencyMs: number;
   cpuUsagePercent: number;
   memoryUsageMb: number;
+  /** Numeric compatibility field for existing charts; check `bitrateKnown` before treating 0 as measured. */
   kbitsPerSec: number;
+  /** False because OBS WebSocket v5 GetStreamStatus does not provide outputKbitsPerSec (Fase 05 derives from outputBytes). */
+  bitrateKnown?: boolean;
+  streamBytes?: number | null;
+  streamDurationMs?: number | null;
+  streamCongestion?: number | null;
   droppedFrames: number;
   totalFrames: number;
   fps: number;
