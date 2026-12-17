@@ -78,7 +78,12 @@ export const MissionControlSpace: React.FC<MissionControlSpaceProps> = ({
   onDisconnectObs,
   onShowToast,
 }) => {
-  const [subTab, setSubTab] = useState<'overview' | 'performance' | 'settings' | 'recovery'>('overview');
+  const [subTab, setSubTab] = useState<'overview' | 'performance' | 'settings' | 'recovery'>(() => {
+    if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('mcScenario')) {
+      return 'performance';
+    }
+    return 'overview';
+  });
   // Compute health score
   const activeComponentsCount = [...Object.values(components),...Object.values(customComponents)].filter(c => c.visibleInOBS).length;
   const isReady = obsStatus.virtualCamActive && obsStatus.connected;
