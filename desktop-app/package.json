@@ -12,7 +12,7 @@
     "check:runtime": "node ../scripts/check-runtime.mjs"
   },
   "devDependencies": {
-    "electron": "^38.0.0",
+    "electron": "45.8.1",
     "electron-builder": "^26.0.0"
   },
   "build": {

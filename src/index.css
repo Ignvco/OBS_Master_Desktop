@@ -1,4 +1,9 @@
-@import "tailwindcss";
+@import "tailwindcss" source(none);
+@source "../index.html";
+@source "./App.tsx";
+@source "./main.tsx";
+@source "./components/**/*.tsx";
+@source "./{constants,hooks,services,types,utils}/*.ts";
 
 @layer base {
   :root {
