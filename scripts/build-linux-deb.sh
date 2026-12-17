@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# OBS MASTER — Native Debian/Ubuntu (.deb) builder for Xubuntu 24.04 amd64 (01C).
+# Zero npm packaging dependencies. Zero privileged maintainer scripts.
+# User data remains outside /opt/obs-master in ~/.config/STDQ OBS Master/.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+DESKTOP_DIR="${ROOT_DIR}/desktop-app"
+SRC_DIR="${1:-${DESKTOP_DIR}/release/STDQ OBS MASTER-linux-x64}"
+OUT_DIR="${2:-${DESKTOP_DIR}/release}"
+
+PKG_NAME="obs-master"
+DEB_VERSION="4.2.0~rc1"
+ARCH="amd64"
+DEB_FILE="${OUT_DIR}/${PKG_NAME}_${DEB_VERSION}_${ARCH}.deb"
+
+if ! command -v dpkg-deb >/dev/null 2>&1; then
+  echo "ERROR: dpkg-deb is required to build native .deb packages on Debian/Ubuntu Linux." >&2
+  exit 1
+fi
+
+if [ ! -f "${SRC_DIR}/obs-master" ] || [ ! -f "${SRC_DIR}/resources/app.asar" ]; then
+  echo "ERROR: Packaged Linux x64 directory not found at ${SRC_DIR}. Run npm --prefix desktop-app run package:linux first." >&2
+  exit 1
+fi
+
+STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/obs-master-deb.XXXXXX")"
+trap 'rm -rf "${STAGE_DIR}"' EXIT
+
+mkdir -p \
+  "${STAGE_DIR}/DEBIAN" \
+  "${STAGE_DIR}/opt/${PKG_NAME}" \
+  "${STAGE_DIR}/usr/bin" \
+  "${STAGE_DIR}/usr/share/applications" \
+  "${STAGE_DIR}/usr/share/icons/hicolor/512x512/apps"
+
+cp -a "${SRC_DIR}/." "${STAGE_DIR}/opt/${PKG_NAME}/"
+cp -p "${DESKTOP_DIR}/assets/icon.png" "${STAGE_DIR}/usr/share/icons/hicolor/512x512/apps/${PKG_NAME}.png"
+ln -s "/opt/${PKG_NAME}/obs-master" "${STAGE_DIR}/usr/bin/${PKG_NAME}"
+
+# Enforce strict FHS permissions; chrome-sandbox requires 4755 root:root for Ubuntu 24.04 SUID sandbox
+# without weakening Chromium sandbox or passing --no-sandbox.
+chmod 0755 "${STAGE_DIR}/opt/${PKG_NAME}/obs-master"
+if [ -f "${STAGE_DIR}/opt/${PKG_NAME}/chrome-sandbox" ]; then
+  chmod 4755 "${STAGE_DIR}/opt/${PKG_NAME}/chrome-sandbox"
+fi
+chmod 0644 "${STAGE_DIR}/usr/share/icons/hicolor/512x512/apps/${PKG_NAME}.png"
+
+cat > "${STAGE_DIR}/usr/share/applications/${PKG_NAME}.desktop" <<'DESKTOP'
+[Desktop Entry]
+Name=OBS MASTER
+Comment=Broadcast Production Graphics & Control Station for OBS Studio
+Exec=/opt/obs-master/obs-master %U
+Icon=obs-master
+Terminal=false
+Type=Application
+Categories=AudioVideo;Video;Broadcasting;
+StartupWMClass=STDQ OBS MASTER
+DESKTOP
+chmod 0644 "${STAGE_DIR}/usr/share/applications/${PKG_NAME}.desktop"
+
+INSTALLED_KB="$(du -sk "${STAGE_DIR}/opt" "${STAGE_DIR}/usr" | awk '{sum+=$1} END {print sum}')"
+
+cat > "${STAGE_DIR}/DEBIAN/control" <<CONTROL
+Package: ${PKG_NAME}
+Version: ${DEB_VERSION}
+Section: video
+Priority: optional
+Architecture: ${ARCH}
+Installed-Size: ${INSTALLED_KB}
+Depends: libgtk-3-0t64 | libgtk-3-0, libnotify4, libnss3, libxss1, libxtst6, xdg-utils, libatspi2.0-0t64 | libatspi2.0-0, libuuid1, libsecret-1-0, libasound2t64 | libasound2
+Maintainer: Equipo Si Te Dijera Que <obs-master@sitedijeraque.cl>
+Description: OBS MASTER V5.0 - Broadcast Production Edition
+ Visual graphics, rundown, and control station for OBS Studio via WebSocket v5.
+ Built cleanly without bundled npm build tools or privileged maintainer scripts.
+CONTROL
+chmod 0644 "${STAGE_DIR}/DEBIAN/control"
+
+(cd "${STAGE_DIR}" && find opt usr -type f -print0 | LC_ALL=C sort -z | xargs -0 md5sum > DEBIAN/md5sums)
+chmod 0644 "${STAGE_DIR}/DEBIAN/md5sums"
+
+mkdir -p "${OUT_DIR}"
+dpkg-deb --build --root-owner-group -Zxz "${STAGE_DIR}" "${DEB_FILE}"
+sha256sum "${DEB_FILE}"

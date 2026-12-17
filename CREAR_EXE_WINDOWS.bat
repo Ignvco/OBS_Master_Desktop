@@ -22,12 +22,13 @@ call node_modules\.bin\tsc.cmd -p tsconfig.desktop.json || goto :fail
 echo [5/6] Copiando build a Electron...
 if exist desktop-app\dist rmdir /s /q desktop-app\dist
 xcopy /e /i /q dist desktop-app\dist >nul || goto :fail
-echo [6/6] Empaquetando Electron...
+echo [6/6] Empaquetando Electron Windows x64 (@electron/packager)...
 cd /d "%~dp0desktop-app"
 call npm ci --include=optional || goto :fail
 call npm run dist:win || goto :fail
  echo.
- echo OK: revisa desktop-app\release\
+ echo OK: paquete portable Windows x64 generado en desktop-app\release\STDQ OBS MASTER-win32-x64\
+ echo NOTA: la generacion de instalador NSIS se desacopla a makensis (sin dependencias npm vulnerables).
  explorer "%~dp0desktop-app\release"
  pause
 exit /b 0
