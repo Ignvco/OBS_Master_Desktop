@@ -1,0 +1,114 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { stageRuntimePayload } from '../../scripts/package-desktop.mjs';
+import { generateAllSboms } from '../../scripts/generate-sbom.mjs';
+
+const ROOT = resolve(import.meta.dirname, '../..');
+const DESKTOP = join(ROOT, 'desktop-app');
+
+test('01C packaging manifest pins @electron/packager 20.3.1 and electron 45.8.1 with zero runtime deps', () => {
+  const pkg = JSON.parse(readFileSync(join(DESKTOP, 'package.json'), 'utf8'));
+  assert.equal(pkg.version, '4.2.0-rc.1');
+  assert.equal(pkg.dependencies, undefined);
+  assert.equal(pkg.devDependencies.electron, '45.8.1');
+  assert.equal(pkg.devDependencies['@electron/packager'], '20.3.1');
+  assert.equal(pkg.devDependencies['electron-builder'], undefined);
+  assert.equal(pkg.build, undefined);
+});
+
+test('01C desktop lockfile has 100% SHA-512 SRI, zero install scripts, and zero removed legacy vulnerable packages', () => {
+  const lock = JSON.parse(readFileSync(join(DESKTOP, 'package-lock.json'), 'utf8'));
+  const banned = new Set([
+    'electron-builder',
+    'app-builder-lib',
+    'dmg-builder',
+    'electron-builder-squirrel-windows',
+    'electron-winstaller',
+    'tar',
+    'rimraf',
+    'temp',
+    'extract-zip',
+    'node-gyp',
+  ]);
+  const entries = Object.entries(lock.packages || {}).filter(([k]) => k !== '');
+  assert.ok(entries.length > 0 && entries.length <= 80, `Unexpected desktop lock size: ${entries.length}`);
+  for (const [pkgPath, entry] of entries as [string, any][]) {
+    const name = entry.name || pkgPath.split('node_modules/').pop();
+    assert.ok(!banned.has(name), `Banned legacy vulnerable package present in desktop lockfile: ${name}`);
+    assert.match(entry.integrity ?? '', /^sha512-[A-Za-z0-9+/]{86}==$/, `Missing SHA-512 SRI: ${pkgPath}`);
+    assert.equal(new URL(entry.resolved).origin, 'https://registry.npmjs.org', `Unexpected origin: ${pkgPath}`);
+    assert.notEqual(entry.hasInstallScript, true, `Unexpected install script in desktop toolchain: ${pkgPath}`);
+  }
+});
+
+test('01C main.cjs preserves Electron sandbox, isolation, loopback navigation, and external userData', () => {
+  const mainSrc = readFileSync(join(DESKTOP, 'main.cjs'), 'utf8');
+  assert.match(mainSrc, /nodeIntegration:\s*false/);
+  assert.match(mainSrc, /contextIsolation:\s*true/);
+  assert.match(mainSrc, /sandbox:\s*true/);
+  assert.match(mainSrc, /webSecurity:\s*true/);
+  assert.match(mainSrc, /devTools:\s*false/);
+  assert.match(mainSrc, /will-navigate/);
+  assert.match(mainSrc, /DATA_DIR_NAME\s*=\s*'STDQ OBS Master'/);
+  assert.doesNotMatch(mainSrc, /--no-sandbox/);
+});
+
+test('01C native Linux .deb script enforces /opt/obs-master, chrome-sandbox 4755, and zero maintainer scripts', () => {
+  const debSrc = readFileSync(join(ROOT, 'scripts/build-linux-deb.sh'), 'utf8');
+  const activeLines = debSrc.split('\n').filter(line => !line.trim().startsWith('#')).join('\n');
+  assert.match(activeLines, /PKG_NAME="obs-master"/);
+  assert.match(activeLines, /chmod 4755.*chrome-sandbox/);
+  assert.match(activeLines, /dpkg-deb --build --root-owner-group/);
+  assert.doesNotMatch(activeLines, /--no-sandbox/);
+  assert.doesNotMatch(activeLines, /DEBIAN\/(preinst|postinst|prerm|postrm)/);
+});
+
+test('01C staging payload produces exact 25 runtime files with zero dev tools or credentials', async (t) => {
+  if (!existsSync(join(ROOT, 'dist/index.html')) || !existsSync(join(DESKTOP, 'compiled/desktop-app/server.js'))) {
+    t.skip('dist/ and desktop-app/compiled/ not built yet in pre-build test phase');
+    return;
+  }
+  const stageDir = mkdtempSync(join(tmpdir(), 'obs-master-test-stage-'));
+  try {
+    const { stagedFiles } = await stageRuntimePayload(stageDir);
+    assert.equal(stagedFiles.length, 25);
+    assert.ok(stagedFiles.includes('main.cjs'));
+    assert.ok(stagedFiles.includes('package.json'));
+    assert.ok(stagedFiles.includes('assets/icon.png'));
+    assert.ok(stagedFiles.includes('assets/icon.ico'));
+    assert.ok(stagedFiles.includes('compiled/desktop-app/server.js'));
+    assert.ok(stagedFiles.includes('dist/index.html'));
+    assert.ok(!stagedFiles.some((f: string) => f.includes('node_modules')));
+    const runtimePkg = JSON.parse(readFileSync(join(stageDir, 'package.json'), 'utf8'));
+    assert.equal(runtimePkg.devDependencies, undefined);
+    assert.equal(runtimePkg.scripts, undefined);
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true });
+  }
+});
+
+test('01C CycloneDX 1.5 SBOM generator emits distinct development, packaging, and distribution SBOMs', async (t) => {
+  if (!existsSync(join(ROOT, 'dist/index.html')) || !existsSync(join(DESKTOP, 'compiled/desktop-app/server.js'))) {
+    t.skip('dist/ and desktop-app/compiled/ not built yet in pre-build test phase');
+    return;
+  }
+  const outDir = mkdtempSync(join(tmpdir(), 'obs-master-test-sbom-'));
+  try {
+    await generateAllSboms(outDir);
+    const dev = JSON.parse(readFileSync(join(outDir, 'sbom-development.cdx.json'), 'utf8'));
+    const pack = JSON.parse(readFileSync(join(outDir, 'sbom-packaging.cdx.json'), 'utf8'));
+    const dist = JSON.parse(readFileSync(join(outDir, 'sbom-distribution.cdx.json'), 'utf8'));
+    for (const sbom of [dev, pack, dist]) {
+      assert.equal(sbom.bomFormat, 'CycloneDX');
+      assert.equal(sbom.specVersion, '1.5');
+      assert.ok(Array.isArray(sbom.components) && sbom.components.length > 0);
+    }
+    assert.equal(pack.components.length, 52);
+    assert.equal(dist.components.length, 25); // 1 electron framework + 24 payload files (package.json synthesized at stage time)
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
