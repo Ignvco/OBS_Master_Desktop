@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { 
   NavigationSpace, 
   EpisodeData, 
@@ -18,14 +18,28 @@ import { obsService } from './services/obsWebSocket';
 import { Header } from './components/common/Header';
 import { ConnectionModal } from './components/common/ConnectionModal';
 import { NotificationToast, ToastMessage } from './components/common/NotificationToast';
-import { MissionControlSpace } from './components/spaces/MissionControlSpace';
-import { PreflightRundownSpace } from './components/spaces/PreflightRundownSpace';
-import { BroadcastControlSpace } from './components/spaces/BroadcastControlSpace';
 import { broadcastGuardian } from './services/guardian/broadcastGuardian';
-import { ContentStudioSpace } from './components/spaces/ContentStudioSpace';
-import { AssetLibrarySpace } from './components/spaces/AssetLibrarySpace';
-import { BroadcastOverlayRenderer } from './components/overlays/BroadcastOverlayRenderer';
 import { INITIAL_COMPONENTS } from './constants/initialData';
+
+// 07.5 / 07.19 — Lazy-load heavy workspace spaces so cold startup parses ONLY the active route
+const MissionControlSpace = lazy(() =>
+  import('./components/spaces/MissionControlSpace').then((m) => ({ default: m.MissionControlSpace })),
+);
+const PreflightRundownSpace = lazy(() =>
+  import('./components/spaces/PreflightRundownSpace').then((m) => ({ default: m.PreflightRundownSpace })),
+);
+const BroadcastControlSpace = lazy(() =>
+  import('./components/spaces/BroadcastControlSpace').then((m) => ({ default: m.BroadcastControlSpace })),
+);
+const ContentStudioSpace = lazy(() =>
+  import('./components/spaces/ContentStudioSpace').then((m) => ({ default: m.ContentStudioSpace })),
+);
+const AssetLibrarySpace = lazy(() =>
+  import('./components/spaces/AssetLibrarySpace').then((m) => ({ default: m.AssetLibrarySpace })),
+);
+const BroadcastOverlayRenderer = lazy(() =>
+  import('./components/overlays/BroadcastOverlayRenderer').then((m) => ({ default: m.BroadcastOverlayRenderer })),
+);
 import { matchingLiveSources } from './utils/liveSources';
 import {addCustomGraphic,createCustomGraphic,createBlankGraphic,removeCustomGraphic,isCustomRegistry,CUSTOM_ID_PATTERN,matchesCustomOverlayUrl,customOverlayPath,defaultCustomSourceName} from './utils/componentRegistry';
 
@@ -37,10 +51,11 @@ export default function App() {
 
   if (customOverlayId) {
     return CUSTOM_ID_PATTERN.test(customOverlayId)
-      ? <BroadcastOverlayRenderer overlayType='banner' instanceId={customOverlayId} /> : null;
+      ? <Suspense fallback={null}><BroadcastOverlayRenderer overlayType='banner' instanceId={customOverlayId} /></Suspense>
+      : null;
   }
   if (overlayParam && Object.hasOwn(INITIAL_COMPONENTS, overlayParam)) {
-    return <BroadcastOverlayRenderer overlayType={overlayParam} />;
+    return <Suspense fallback={null}><BroadcastOverlayRenderer overlayType={overlayParam} /></Suspense>;
   }
 
   // Station Application State (07.1.D: lab scenarios require explicit obsLabMode=1 opt-in)
@@ -635,6 +650,7 @@ export default function App() {
 
       {/* Main Workspace Frame */}
       <div className="flex-1 flex overflow-hidden relative">
+        <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs font-mono text-slate-400">Cargando espacio de producción…</div>}>
         {activeSpace === 'inicio' && (
           <MissionControlSpace
             episode={episode}
@@ -749,6 +765,7 @@ export default function App() {
             onShowToast={showToast}
           />
         )}
+        </Suspense>
       </div>
 
       {/* Connection & Setup Modal */}

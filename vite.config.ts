@@ -12,6 +12,38 @@ export default defineConfig(() => {
         '@': path.resolve(import.meta.dirname, '.'),
       },
     },
+    build: {
+      rolldownOptions: {
+        output: {
+          // 07.4 / 07.19 — Purposeful coarse code splitting (zero icon micro-chunks):
+          // Strictly separates lightweight Browser Source runtime from Editor, Broadcast Guardian, and Mission Control/Recharts.
+          codeSplitting: {
+            groups: [
+              {
+                name: 'mission-control',
+                test: /node_modules\/(recharts|d3-|victory-vendor)|src\/components\/(spaces\/MissionControlSpace|PerformanceTab)|src\/services\/telemetry\//,
+                priority: 30,
+              },
+              {
+                name: 'overlay-runtime',
+                test: /src\/components\/overlays\/|src\/hooks\/useLayerTimeline|src\/utils\/(animationEngine|animationLifecycle|layerTimeline|tickerMotion|graphicLayers|creativeStyles|socialNetwork)|node_modules\/(motion|framer-motion)/,
+                priority: 25,
+              },
+              {
+                name: 'lab-scenarios',
+                test: /src\/services\/guardian\/guardianLabScenarios/,
+                priority: 20,
+              },
+              {
+                name: 'studio-workspace',
+                test: /src\/App\.tsx|src\/components\/(spaces\/(ContentStudioSpace|BroadcastControlSpace|PreflightRundownSpace|AssetLibrarySpace)|guardian\/|common\/|studio\/)|src\/services\/(obsWebSocket|obsProtocol|obsCredentials|obsStateReconciler|guardian\/|libraryService)/,
+                priority: 15,
+              },
+            ],
+          },
+        },
+      },
+    },
     server: {
       host: 'localhost',
       port: 3000,
