@@ -19,6 +19,7 @@
   },
   "include": [
     "desktop-app/server.ts",
+    "desktop-app/graphicsEngine.ts",
     "src/server/**/*.ts",
     "src/utils/libraryCatalog.ts",
     "src/types/index.ts"
