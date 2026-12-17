@@ -4,6 +4,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const { ensureGraphicsEngine, requestEngineShutdown } = require('./engineClient.cjs');
 const { createCredentialVault } = require('./credentialStore.cjs');
+const { createHostTelemetryCollector } = require('./hostTelemetry.cjs');
 
 const DATA_DIR_NAME = 'STDQ OBS Master';
 const APP_ID = 'cl.sitedijeraque.obsmaster';
@@ -200,6 +201,16 @@ else {
           return { ok: false, code: 'INVALID_CHALLENGE' };
         }
         return await credentialVault.computeAuthResponse(payload.challenge, payload.salt);
+      });
+
+      // Read-only, unprivileged host telemetry collector (Fase 05 — zero root, zero shell, rate-limited cache).
+      const hostTelemetry = createHostTelemetryCollector({
+        diskTargetDir: runtimeDir,
+        minCacheMs: 500,
+      });
+      ipcMain.handle('host-telemetry:snapshot', (event) => {
+        assertTrustedSender(event);
+        return hostTelemetry.collectSnapshot();
       });
       session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
         // Preserve Copy URL and media export interactions in the studio.

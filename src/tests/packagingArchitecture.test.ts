@@ -74,11 +74,12 @@ test('01C staging payload produces exact 25 runtime files with zero dev tools or
   const stageDir = mkdtempSync(join(tmpdir(), 'obs-master-test-stage-'));
   try {
     const { stagedFiles } = await stageRuntimePayload(stageDir);
-    assert.equal(stagedFiles.length, 33);
+    assert.equal(stagedFiles.length, 34);
     assert.ok(stagedFiles.includes('main.cjs'));
     assert.ok(stagedFiles.includes('engineClient.cjs'));
     assert.ok(stagedFiles.includes('preload.cjs'));
     assert.ok(stagedFiles.includes('credentialStore.cjs'));
+    assert.ok(stagedFiles.includes('hostTelemetry.cjs'));
     assert.ok(stagedFiles.includes('package.json'));
     assert.ok(stagedFiles.includes('assets/icon.png'));
     assert.ok(stagedFiles.includes('assets/icon.ico'));
@@ -115,7 +116,7 @@ test('01C CycloneDX 1.5 SBOM generator emits distinct development, packaging, an
       assert.ok(Array.isArray(sbom.components) && sbom.components.length > 0);
     }
     assert.equal(pack.components.length, 52);
-    assert.equal(dist.components.length, 33); // 1 electron framework + 32 payload files (package.json synthesized at stage time)
+    assert.equal(dist.components.length, 34); // 1 electron framework + 33 payload files (package.json synthesized at stage time)
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }

@@ -26,6 +26,7 @@ const api = Object.freeze({
     }
     return ipcRenderer.invoke('obs-credentials:compute-auth', { challenge, salt });
   },
+  getHostTelemetry: () => ipcRenderer.invoke('host-telemetry:snapshot'),
 });
 
 contextBridge.exposeInMainWorld('obsMasterSecurity', api);

@@ -69,11 +69,13 @@ export async function stageRuntimePayload(stageDir) {
   await stat(join(DESKTOP, 'engineClient.cjs'));
   await stat(join(DESKTOP, 'preload.cjs'));
   await stat(join(DESKTOP, 'credentialStore.cjs'));
+  await stat(join(DESKTOP, 'hostTelemetry.cjs'));
 
   await cp(join(DESKTOP, 'main.cjs'), join(stageDir, 'main.cjs'));
   await cp(join(DESKTOP, 'engineClient.cjs'), join(stageDir, 'engineClient.cjs'));
   await cp(join(DESKTOP, 'preload.cjs'), join(stageDir, 'preload.cjs'));
   await cp(join(DESKTOP, 'credentialStore.cjs'), join(stageDir, 'credentialStore.cjs'));
+  await cp(join(DESKTOP, 'hostTelemetry.cjs'), join(stageDir, 'hostTelemetry.cjs'));
   await cp(assetsDir, join(stageDir, 'assets'), { recursive: true });
   await cp(compiledDir, join(stageDir, 'compiled'), { recursive: true });
   await cp(distDir, join(stageDir, 'dist'), { recursive: true });
