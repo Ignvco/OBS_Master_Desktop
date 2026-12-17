@@ -7,57 +7,17 @@
   "type": "module",
   "main": "main.cjs",
   "scripts": {
-    "dist:win": "electron-builder --win nsis portable --x64",
+    "package:linux": "node ../scripts/package-desktop.mjs --platform=linux --arch=x64",
+    "package:win": "node ../scripts/package-desktop.mjs --platform=win32 --arch=x64",
+    "package:mac": "node ../scripts/package-desktop.mjs --platform=darwin --arch=x64",
+    "package:deb": "bash ../scripts/build-linux-deb.sh",
+    "dist:win": "node ../scripts/package-desktop.mjs --platform=win32 --arch=x64",
     "start": "electron .",
     "check:runtime": "node ../scripts/check-runtime.mjs"
   },
   "devDependencies": {
-    "electron": "45.8.1",
-    "electron-builder": "^26.0.0"
-  },
-  "build": {
-    "appId": "cl.sitedijeraque.obsmaster",
-    "productName": "STDQ OBS MASTER",
-    "directories": {
-      "output": "release"
-    },
-    "asar": true,
-    "files": [
-      "main.cjs",
-      "assets/**/*",
-      "dist/**/*",
-      "compiled/**/*",
-      "package.json"
-    ],
-    "win": {
-      "icon": "assets/icon.ico",
-      "target": [
-        {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        },
-        {
-          "target": "portable",
-          "arch": [
-            "x64"
-          ]
-        }
-      ]
-    },
-    "nsis": {
-      "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true,
-      "createStartMenuShortcut": true,
-      "shortcutName": "OBS MASTER",
-      "artifactName": "STDQ-OBS-MASTER-Setup-${version}.${ext}"
-    },
-    "portable": {
-      "artifactName": "STDQ-OBS-MASTER-Portable-${version}.${ext}"
-    },
-    "artifactName": "STDQ-OBS-MASTER-${version}.${ext}"
+    "@electron/packager": "20.3.1",
+    "electron": "45.8.1"
   },
   "author": "Equipo Si Te Dijera Que?",
   "engines": {
