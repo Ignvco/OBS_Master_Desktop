@@ -25,6 +25,8 @@ export type PersistenceErrorCode =
   | 'SCHEMA_UNSUPPORTED'
   | 'REVISION_CONFLICT'
   | 'RESTORE_ROLLBACK'
+  | 'WRITER_LOCKED'
+  | 'RECOVERY_LOCKED'
   | 'IO_ERROR';
 
 export class PersistenceError extends Error {

@@ -34,20 +34,50 @@ export const BroadcastOverlayRenderer: React.FC<BroadcastOverlayRendererProps> =
   }, []);
 
   // The OBS browser is a separate browser storage partition. State arrives from
-  // our local server; the localStorage fallback is used only when offline.
+  // the independent Graphics Engine; on transient disconnect we strictly preserve
+  // the Last Known Good State (never hide visible graphics, never show error UI,
+  // never replay animations unnecessarily on identical reconnect snapshots).
   useEffect(() => {
     let alive = true;
+    let appliedEpoch: string | null = null;
     let appliedRevision = -1;
-    const applyIfNewer = (state: { components?: Record<ComponentType, EditorialComponentConfig>; customComponents?: CustomComponentRegistry; countdown?: CountdownState; _revision?: number; _persistence?: { revision?: number } }) => {
+    let lastSerialized = '';
+    const applyIfNewer = (state: {
+      components?: Record<ComponentType, EditorialComponentConfig>;
+      customComponents?: CustomComponentRegistry;
+      countdown?: CountdownState;
+      _revision?: number;
+      _epoch?: string;
+      _persistence?: { revision?: number; epoch?: string };
+    }) => {
+      const epoch = typeof state._epoch === 'string'
+        ? state._epoch
+        : typeof state._persistence?.epoch === 'string'
+          ? state._persistence.epoch
+          : null;
       const rev = typeof state._revision === 'number'
         ? state._revision
         : typeof state._persistence?.revision === 'number'
           ? state._persistence.revision
           : null;
-      if (rev !== null) {
-        if (rev < appliedRevision) return;
-        appliedRevision = rev;
+      if (epoch !== null && appliedEpoch !== null && epoch !== appliedEpoch) {
+        appliedEpoch = epoch;
+        appliedRevision = rev ?? -1;
+      } else {
+        if (epoch !== null && appliedEpoch === null) appliedEpoch = epoch;
+        if (rev !== null) {
+          if (rev < appliedRevision) return;
+          appliedRevision = rev;
+        }
       }
+      // Avoid redundant React state updates / animation restarts on identical reconnect snapshots.
+      const serialized = JSON.stringify({
+        c: state.components,
+        cc: state.customComponents,
+        cd: state.countdown,
+      });
+      if (serialized === lastSerialized) return;
+      lastSerialized = serialized;
       if (state.components) setComponents(state.components);
       if (state.customComponents) setCustomComponents(state.customComponents);
       if (state.countdown) setCountdown(state.countdown);
@@ -55,7 +85,7 @@ export const BroadcastOverlayRenderer: React.FC<BroadcastOverlayRendererProps> =
     void SharedStation.read().then(state => {
       if (!alive || !state) return;
       applyIfNewer(state);
-    }).catch(() => console.warn('OBS overlay: servidor de sincronización no disponible'));
+    }).catch(() => console.warn('OBS overlay: conservando último estado válido (motor gráfico no disponible)'));
     const stop = SharedStation.watch(state => {
       if (!alive) return;
       applyIfNewer(state);

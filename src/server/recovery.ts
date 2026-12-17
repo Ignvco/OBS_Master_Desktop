@@ -399,6 +399,8 @@ function prepareRestoredStationBytes(rawJson: string): Buffer {
   const parsed = JSON.parse(rawJson) as StationDocument;
   const neutralized = neutralizeLiveBroadcastFlags(parsed);
   if (neutralized._persistence && typeof neutralized._persistence === 'object') {
+    // Rotate storage epoch on every restore so SSE clients reconcile cleanly across revision resets (REV-02-03).
+    neutralized._persistence.epoch = randomUUID();
     neutralized._persistence.checksum = computePayloadChecksum(neutralized);
   }
   return Buffer.from(JSON.stringify(neutralized), 'utf8');
@@ -563,55 +565,141 @@ export async function restoreBackup(
   }
 }
 
-/**
- * Startup transaction recovery:
- * Detects any unfinished .restore-journal.json left by a process crash (SIGKILL/power loss),
- * rolls back atomically from its safetyBackupId, verifies consistency, and cleans orphan temps.
- */
-export async function recoverPendingTransactions(dataDir: string): Promise<{
+export interface RecoveryStartupResult {
   recovered: boolean;
-  action: 'none' | 'rolled_back' | 'cleaned_invalid_journal';
+  blocked: boolean;
+  action:
+    | 'none'
+    | 'rolled_back'
+    | 'locked_corrupt_journal'
+    | 'locked_missing_safety_backup'
+    | 'locked_rollback_failed'
+    | 'locked_journal_delete_failed';
+  reason?: string;
   txId?: string;
   safetyBackupId?: string;
   cleanedTemps: string[];
-}> {
+}
+
+/**
+ * Startup transaction recovery (REV-02-01 hardened):
+ * - NEVER silently deletes a corrupt, truncated, or unrecoverable .restore-journal.json.
+ * - If consistency cannot be proved via verified safety backup rollback, preserves all files,
+ *   returns blocked=true so the engine enters DEGRADED/RECOVERY_LOCKED mode, blocks mutations,
+ *   and refuses to serve a potentially mixed generation.
+ */
+export async function recoverPendingTransactions(
+  dataDir: string,
+  hooks?: { beforeDeleteJournal?: (journalPath: string) => void | Promise<void> },
+): Promise<RecoveryStartupResult> {
   const root = resolve(dataDir);
   const journalPath = join(root, RESTORE_JOURNAL_FILE);
-  let recovered = false;
-  let action: 'none' | 'rolled_back' | 'cleaned_invalid_journal' = 'none';
-  let txId: string | undefined;
-  let safetyBackupId: string | undefined;
+
+  let raw: string;
+  try {
+    raw = await readFile(journalPath, 'utf8');
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') {
+      const cleanedTemps = await cleanupOrphanTemps(root);
+      return { recovered: false, blocked: false, action: 'none', cleanedTemps };
+    }
+    return {
+      recovered: false,
+      blocked: true,
+      action: 'locked_corrupt_journal',
+      reason: `No se pudo leer ${RESTORE_JOURNAL_FILE}: ${err?.message || err}`,
+      cleanedTemps: [],
+    };
+  }
+
+  let journal: RestoreJournal | null = null;
+  try {
+    journal = JSON.parse(raw) as RestoreJournal;
+  } catch {
+    return {
+      recovered: false,
+      blocked: true,
+      action: 'locked_corrupt_journal',
+      reason: 'Journal de restauración corrupto o truncado; se preserva evidencia y se bloquean mutaciones hasta restauración manual verificada.',
+      cleanedTemps: [],
+    };
+  }
+
+  if (
+    !journal ||
+    typeof journal !== 'object' ||
+    journal.status !== 'COMMITTING' ||
+    typeof journal.txId !== 'string' ||
+    !isSafeId(journal.safetyBackupId)
+  ) {
+    return {
+      recovered: false,
+      blocked: true,
+      action: 'locked_corrupt_journal',
+      reason: 'Journal de restauración con estructura o referencias inválidas; se bloquea el almacenamiento por seguridad.',
+      txId: typeof journal?.txId === 'string' ? journal.txId : undefined,
+      cleanedTemps: [],
+    };
+  }
+
+  const safetyManifestPath = join(root, 'backups', journal.safetyBackupId, 'manifest.json');
+  try {
+    await stat(safetyManifestPath);
+  } catch {
+    return {
+      recovered: false,
+      blocked: true,
+      action: 'locked_missing_safety_backup',
+      reason: `Respaldo de seguridad (${journal.safetyBackupId}) ausente; no se puede demostrar consistencia.`,
+      txId: journal.txId,
+      safetyBackupId: journal.safetyBackupId,
+      cleanedTemps: [],
+    };
+  }
 
   try {
-    const raw = await readFile(journalPath, 'utf8');
-    let journal: RestoreJournal | null = null;
-    try {
-      journal = JSON.parse(raw) as RestoreJournal;
-    } catch {
-      journal = null;
-    }
-    if (journal && journal.status === 'COMMITTING' && isSafeId(journal.safetyBackupId)) {
-      txId = journal.txId;
-      safetyBackupId = journal.safetyBackupId;
-      await rollbackFromSafetyBackup(
-        root,
-        journal.safetyBackupId,
-        Array.isArray(journal.files) ? journal.files.map(f => f.path) : [],
-      );
-      recovered = true;
-      action = 'rolled_back';
-    } else {
-      recovered = true;
-      action = 'cleaned_invalid_journal';
-    }
-    await rm(journalPath, { force: true }).catch(() => undefined);
+    await rollbackFromSafetyBackup(
+      root,
+      journal.safetyBackupId,
+      Array.isArray(journal.files) ? journal.files.map(f => f.path) : [],
+    );
+  } catch (err: any) {
+    return {
+      recovered: false,
+      blocked: true,
+      action: 'locked_rollback_failed',
+      reason: `Fallo durante el rollback desde ${journal.safetyBackupId}: ${err?.message || err}`,
+      txId: journal.txId,
+      safetyBackupId: journal.safetyBackupId,
+      cleanedTemps: [],
+    };
+  }
+
+  try {
+    if (hooks?.beforeDeleteJournal) await hooks.beforeDeleteJournal(journalPath);
+    await rm(journalPath, { force: true });
     await syncDirectory(root);
   } catch (err: any) {
-    if (err?.code !== 'ENOENT') throw err;
+    return {
+      recovered: false,
+      blocked: true,
+      action: 'locked_journal_delete_failed',
+      reason: `Rollback aplicado pero no se pudo eliminar ${RESTORE_JOURNAL_FILE}: ${err?.message || err}`,
+      txId: journal.txId,
+      safetyBackupId: journal.safetyBackupId,
+      cleanedTemps: [],
+    };
   }
 
   const cleanedTemps = await cleanupOrphanTemps(root);
-  return { recovered, action, txId, safetyBackupId, cleanedTemps };
+  return {
+    recovered: true,
+    blocked: false,
+    action: 'rolled_back',
+    txId: journal.txId,
+    safetyBackupId: journal.safetyBackupId,
+    cleanedTemps,
+  };
 }
 
 export async function inspectRuntime(dataDir: string) {

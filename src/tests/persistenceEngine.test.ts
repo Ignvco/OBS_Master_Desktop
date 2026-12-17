@@ -401,14 +401,15 @@ test('02 HTTP bridge enforces optimistic revision conflict (A00-18), split UTF-8
   }
 });
 
-test('02 recoverPendingTransactions cleanly handles corrupted journal without throwing', async () => {
+test('02/03 REV-02-01 recoverPendingTransactions preserves corrupted journal and locks storage instead of deleting evidence', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'obs02-bad-journal-'));
   try {
     writeFileSync(join(dir, RESTORE_JOURNAL_FILE), '{not-valid-json');
     const res = await recoverPendingTransactions(dir);
-    assert.equal(res.recovered, true);
-    assert.equal(res.action, 'cleaned_invalid_journal');
-    assert.equal(existsSync(join(dir, RESTORE_JOURNAL_FILE)), false);
+    assert.equal(res.recovered, false);
+    assert.equal(res.blocked, true);
+    assert.equal(res.action, 'locked_corrupt_journal');
+    assert.equal(existsSync(join(dir, RESTORE_JOURNAL_FILE)), true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

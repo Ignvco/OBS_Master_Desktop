@@ -1,5 +1,5 @@
 /**
- * Local-only shared state bridge for OBS Browser Sources (Fase 02 — Hardened Persistence Engine).
+ * Local-only shared state bridge for OBS Browser Sources (Fase 02 + Fase 03 REV-02-01..04).
  * Vite dev and preview load the same persisted snapshot. Does not contain OBS credentials.
  */
 import type { Plugin } from 'vite';
@@ -18,6 +18,7 @@ import {
   listBackups,
   recoverPendingTransactions,
   restoreBackup,
+  type RecoveryStartupResult,
 } from './recovery.ts';
 import { readStudioPresets, mutateStudioPresets } from './studioPresetsStore.ts';
 import {
@@ -34,14 +35,15 @@ import {
   SerializedQueue,
   atomicWriteFileSync,
   classifyFsError,
-  cleanupOrphanTempsSync,
 } from './atomicStorage.ts';
 import {
   isValidGraphicRecord,
+  markVisibilityConfirmed,
   neutralizeLiveBroadcastFlags,
   stampStationDocument,
   validateAndMigrateStation,
   type LiveStateStatus,
+  type ObsVisibilityState,
   type StationDocument,
 } from './persistenceSchema.ts';
 
@@ -58,27 +60,46 @@ const MAX_SSE_BACKLOG_BYTES = 512 * 1024;
 
 let cached: StationDocument | null = null;
 let legacyMigrationPending = false;
-let startupRecoveryPromise: Promise<unknown> | null = null;
+let startupRecoveryPromise: Promise<RecoveryStartupResult> | null = null;
+let recoveryLockState: { blocked: boolean; action: string; reason?: string } = {
+  blocked: false,
+  action: 'none',
+};
+let lastPersistenceError: string | null = null;
 const subscribers = new Set<ServerResponse>();
 const writeQueue = new SerializedQueue();
 let recoveryBusy = false;
 
-/** Clean up orphan temp files synchronously on first load; run async journal recovery via ensureStationReady(). */
-cleanupOrphanTempsSync(DATA_DIRECTORY);
-
-export function ensureStationReady(): Promise<unknown> {
+/**
+ * Runs startup transaction recovery and orphan cleanup ONLY when invoked by the owning process
+ * (after acquiring SingleWriterLock in Graphics Engine / desktop server).
+ */
+export function ensureStationReady(): Promise<RecoveryStartupResult> {
   if (!startupRecoveryPromise) {
     startupRecoveryPromise = recoverPendingTransactions(DATA_DIRECTORY)
       .then(result => {
-        if (result.recovered) {
+        if (result.blocked) {
+          recoveryLockState = { blocked: true, action: result.action, reason: result.reason };
           cached = null;
-          resetLibraryCache();
+        } else {
+          recoveryLockState = { blocked: false, action: result.action };
+          if (result.recovered) {
+            cached = null;
+            resetLibraryCache();
+          }
         }
         return result;
       })
       .catch(err => {
-        console.error('Startup transaction recovery failed:', err);
-        return { recovered: false, error: err instanceof Error ? err.message : String(err) };
+        const reason = err instanceof Error ? err.message : String(err);
+        recoveryLockState = { blocked: true, action: 'locked_recovery_error', reason };
+        return {
+          recovered: false,
+          blocked: true,
+          action: 'locked_rollback_failed' as const,
+          reason,
+          cleanedTemps: [],
+        };
       });
   }
   return startupRecoveryPromise;
@@ -87,6 +108,46 @@ export function ensureStationReady(): Promise<unknown> {
 export function resetStationCache(): void {
   cached = null;
   legacyMigrationPending = false;
+  lastPersistenceError = null;
+}
+
+export function getBridgeDiagnostics() {
+  let state: StationDocument | null = cached;
+  let persistenceStatus: 'OK' | 'CORRUPT' | 'RECOVERY_LOCKED' = recoveryLockState.blocked ? 'RECOVERY_LOCKED' : 'OK';
+  if (!recoveryLockState.blocked && !state) {
+    try {
+      state = load();
+    } catch {
+      persistenceStatus = 'CORRUPT';
+      state = null;
+    }
+  }
+  if (lastPersistenceError && persistenceStatus === 'OK') {
+    persistenceStatus = 'CORRUPT';
+  }
+  return {
+    persistenceStatus,
+    recoveryStatus: recoveryLockState.blocked ? recoveryLockState.action.toUpperCase() : recoveryLockState.action === 'rolled_back' ? 'RECOVERED' : 'CLEAN',
+    recoveryBlocked: recoveryLockState.blocked,
+    recoveryReason: recoveryLockState.reason,
+    publishedRevision: currentRevision(state),
+    epoch: currentEpoch(state),
+    visibilityState: (state?._persistence?.visibilityState ?? 'OBS_VISIBILITY_UNKNOWN') as ObsVisibilityState,
+    sseClients: subscribers.size,
+    pendingWrites: writeQueue.depth,
+    recoveryBusy,
+  };
+}
+
+export function closeAllSseClients(): void {
+  for (const client of subscribers) {
+    try {
+      client.end();
+    } catch {
+      /* ignore */
+    }
+  }
+  subscribers.clear();
 }
 
 /** Never send drafts or publication history into the OBS Browser Source stream. */
@@ -100,6 +161,9 @@ function broadcastSnapshot(state: StationDocument | null): Record<string, unknow
   if (typeof state._persistence?.revision === 'number') {
     snapshot._revision = state._persistence.revision;
   }
+  if (typeof state._persistence?.epoch === 'string') {
+    snapshot._epoch = state._persistence.epoch;
+  }
   return snapshot;
 }
 
@@ -107,13 +171,25 @@ function currentRevision(state: StationDocument | null): number {
   return typeof state?._persistence?.revision === 'number' ? state._persistence.revision : 0;
 }
 
+function currentEpoch(state: StationDocument | null): string | null {
+  return typeof state?._persistence?.epoch === 'string' ? state._persistence.epoch : null;
+}
+
 /**
  * Loads station.json safely:
  * - ENOENT -> returns null (legitimate first launch).
  * - Truncated / invalid JSON / invalid checksum / unsupported schema -> throws PersistenceError (NEVER silently overwritten).
- * - Cold load from disk neutralizes stale visibleInOBS flags to false (liveStateStatus = 'UNKNOWN').
+ * - Cold load from disk neutralizes stale visibleInOBS flags and marks OBS_VISIBILITY_UNKNOWN (REV-02-04).
  */
 function load(): StationDocument | null {
+  if (recoveryLockState.blocked) {
+    throw new PersistenceError(
+      'RECOVERY_LOCKED',
+      recoveryLockState.reason || 'Almacenamiento bloqueado por transacción de recuperación incompleta o corrupta.',
+      503,
+      { recoveryStatus: recoveryLockState.action },
+    );
+  }
   if (cached) return cached;
   let rawText: string;
   try {
@@ -126,6 +202,7 @@ function load(): StationDocument | null {
   try {
     parsed = JSON.parse(rawText);
   } catch {
+    lastPersistenceError = 'CORRUPT_DATA';
     throw new PersistenceError(
       'CORRUPT_DATA',
       'station.json está dañado o truncado. No se sobrescribirá automáticamente; restaura desde un respaldo.',
@@ -136,7 +213,8 @@ function load(): StationDocument | null {
   if (migratedFrom !== null) {
     legacyMigrationPending = true;
   }
-  // Cold load never replays historical on-air flags as OBS-confirmed in a new process session.
+  lastPersistenceError = null;
+  // Cold load preserves PUBLISHED_CONTENT while marking OBS visibility explicitly UNKNOWN (REV-02-04).
   cached = neutralizeLiveBroadcastFlags(document);
   return cached;
 }
@@ -146,14 +224,13 @@ function save(
   notifyBroadcast = true,
   liveStateStatus?: LiveStateStatus,
 ): StationDocument {
-  // Preserve a one-time non-destructive copy before upgrading a legacy V4.2 RC1 file to schema v2.
   if (legacyMigrationPending && existsSync(FILE)) {
     const preMigrationBackup = resolve(DATA_DIRECTORY, 'station.json.v1-pre-migration.bak');
     if (!existsSync(preMigrationBackup)) {
       try {
         atomicWriteFileSync(preMigrationBackup, readFileSync(FILE), { mode: 0o600, tag: 'migbak' });
       } catch {
-        /* non-fatal if backup already exists or read-only handled below */
+        /* non-fatal */
       }
     }
     legacyMigrationPending = false;
@@ -162,10 +239,12 @@ function save(
   const stamped = stampStationDocument(next, cached?._persistence ?? null, { liveStateStatus });
   atomicWriteFileSync(FILE, JSON.stringify(stamped), { mode: 0o600, tag: 'tmp' });
   cached = stamped;
+  lastPersistenceError = null;
 
   if (notifyBroadcast) {
     const rev = stamped._persistence!.revision;
-    const message = `id: ${rev}\nevent: update\ndata: ${JSON.stringify(broadcastSnapshot(stamped))}\n\n`;
+    const epoch = stamped._persistence!.epoch;
+    const message = `id: ${epoch}:${rev}\nevent: update\ndata: ${JSON.stringify(broadcastSnapshot(stamped))}\n\n`;
     for (const client of subscribers) {
       try {
         if (client.destroyed || client.writableEnded) {
@@ -188,6 +267,8 @@ function save(
 export function reloadStateAfterRestore() {
   cached = null;
   legacyMigrationPending = false;
+  lastPersistenceError = null;
+  recoveryLockState = { blocked: false, action: 'none' };
   let state: StationDocument | null = null;
   try {
     state = load();
@@ -195,7 +276,8 @@ export function reloadStateAfterRestore() {
     state = null;
   }
   const rev = currentRevision(state);
-  const message = `id: ${rev}\nevent: update\ndata: ${JSON.stringify(broadcastSnapshot(state))}\n\n`;
+  const epoch = currentEpoch(state) ?? 'none';
+  const message = `id: ${epoch}:${rev}\nevent: update\ndata: ${JSON.stringify(broadcastSnapshot(state))}\n\n`;
   for (const client of subscribers) {
     try {
       client.write(message);
@@ -226,8 +308,6 @@ function sendPersistenceError(res: ServerResponse, err: unknown, fallbackStatus 
 
 /**
  * Bounded UTF-8 body reader (fixes A00-10 late limits and A00-15 multi-byte UTF-8 split corruption).
- * Rejects immediately upon exceeding maxBytes without buffering unbounded memory,
- * and decodes UTF-8 once after assembling full byte chunks.
  */
 function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<string> {
   return new Promise((resolveBody, rejectBody) => {
@@ -262,9 +342,13 @@ function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<string
   });
 }
 
-function safeOrigin(req: IncomingMessage): boolean {
+export function safeOrigin(req: IncomingMessage): boolean {
   const host = req.headers.host;
   if (!host || !/^(localhost|127\.0\.0\.1|\[::1\]):\d+$/.test(host)) return false;
+  const secFetchSite = req.headers['sec-fetch-site'];
+  if (typeof secFetchSite === 'string' && !['same-origin', 'same-site', 'none'].includes(secFetchSite)) {
+    return false;
+  }
   const origin = req.headers.origin;
   if (!origin) return true; // Browser source can omit Origin for same-origin requests.
   try {
@@ -275,27 +359,39 @@ function safeOrigin(req: IncomingMessage): boolean {
   }
 }
 
-function parseExpectedRevision(req: IncomingMessage, bodyObj: Record<string, unknown>): number | undefined {
+function parseExpectedRevision(req: IncomingMessage, bodyObj: Record<string, unknown>): {
+  expectedRevision?: number;
+  expectedEpoch?: string;
+} {
+  let expectedRevision: number | undefined;
+  let expectedEpoch: string | undefined;
   if ('expectedRevision' in bodyObj && bodyObj.expectedRevision !== undefined) {
     if (!Number.isInteger(bodyObj.expectedRevision) || (bodyObj.expectedRevision as number) < 0) {
       throw new PersistenceError('IO_ERROR', 'expectedRevision inválido', 400);
     }
-    return bodyObj.expectedRevision as number;
-  }
-  const hdr = req.headers['x-expected-revision'];
-  if (typeof hdr === 'string' && hdr.trim() !== '') {
-    const parsed = Number(hdr.trim());
-    if (!Number.isInteger(parsed) || parsed < 0) {
-      throw new PersistenceError('IO_ERROR', 'Cabecera X-Expected-Revision inválida', 400);
+    expectedRevision = bodyObj.expectedRevision as number;
+  } else {
+    const hdr = req.headers['x-expected-revision'];
+    if (typeof hdr === 'string' && hdr.trim() !== '') {
+      const parsed = Number(hdr.trim());
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        throw new PersistenceError('IO_ERROR', 'Cabecera X-Expected-Revision inválida', 400);
+      }
+      expectedRevision = parsed;
     }
-    return parsed;
   }
-  return undefined;
+  if ('expectedEpoch' in bodyObj && bodyObj.expectedEpoch !== undefined) {
+    if (typeof bodyObj.expectedEpoch !== 'string' || !bodyObj.expectedEpoch.trim()) {
+      throw new PersistenceError('IO_ERROR', 'expectedEpoch inválido', 400);
+    }
+    expectedEpoch = bodyObj.expectedEpoch;
+  }
+  return { expectedRevision, expectedEpoch };
 }
 
 function validPatch(payload: unknown): payload is Record<string, unknown> {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
-  const entries = Object.entries(payload).filter(([k]) => k !== 'expectedRevision');
+  const entries = Object.entries(payload).filter(([k]) => k !== 'expectedRevision' && k !== 'expectedEpoch');
   if (!entries.length || entries.some(([k, v]) => !FIELDS.has(k) || !v || typeof v !== 'object' || Array.isArray(v))) {
     return false;
   }
@@ -318,26 +414,30 @@ function validPatch(payload: unknown): payload is Record<string, unknown> {
   return true;
 }
 
-function hasAnyOnAirFlag(patch: Record<string, unknown>): boolean {
-  for (const key of ['components', 'customComponents']) {
-    const reg = patch[key];
-    if (reg && typeof reg === 'object') {
-      for (const g of Object.values(reg as Record<string, { visibleInOBS?: boolean }>)) {
-        if (g?.visibleInOBS) return true;
-      }
-    }
-  }
-  return false;
-}
-
 export function stationMiddleware(req: IncomingMessage, res: ServerResponse, next: () => void) {
   const route = req.url?.split('?')[0];
-  // Maintenance is an exclusive transaction: an autosave, publication, or media
-  // mutation must not interleave with a restore and silently overwrite its files.
-  // Read-only health/stream requests remain usable during maintenance.
+  // Maintenance is an exclusive transaction.
   if (recoveryBusy && route?.startsWith('/api/station/') && req.method !== 'GET' && req.method !== 'HEAD') {
     json(res, 423, {
       error: 'Estación en mantenimiento: espera a que finalice el respaldo o la restauración antes de guardar o publicar.',
+    });
+    return;
+  }
+
+  // REV-02-01: When a corrupt/unrecoverable restore journal locks storage, block ALL state mutations
+  // (except explicit recovery diagnostics and restore from a verified COMPLETE backup).
+  if (
+    recoveryLockState.blocked &&
+    route?.startsWith('/api/station/') &&
+    route !== '/api/station/recovery' &&
+    route !== '/api/station/health' &&
+    route !== '/api/station/health/live' &&
+    route !== '/api/station/health/ready'
+  ) {
+    json(res, 503, {
+      error: recoveryLockState.reason || 'Almacenamiento bloqueado por journal de recuperación corrupto o incompleto.',
+      code: 'RECOVERY_LOCKED',
+      recoveryStatus: recoveryLockState.action,
     });
     return;
   }
@@ -350,7 +450,11 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
     if (req.method === 'GET') {
       try {
         const state = load() ?? {};
-        json(res, 200, { history: state.publicationHistory ?? {}, revision: currentRevision(state) });
+        json(res, 200, {
+          history: state.publicationHistory ?? {},
+          revision: currentRevision(state),
+          epoch: currentEpoch(state),
+        });
       } catch (err) {
         sendPersistenceError(res, err);
       }
@@ -389,15 +493,19 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
             ) {
               throw new Error('Selecciona una versión válida');
             }
-            const expectedRev = parseExpectedRevision(req, action);
+            const { expectedRevision, expectedEpoch } = parseExpectedRevision(req, action);
             const old = load() ?? {};
             const curRev = currentRevision(old);
-            if (expectedRev !== undefined && expectedRev !== curRev) {
+            const curEpoch = currentEpoch(old);
+            if (
+              (expectedRevision !== undefined && expectedRevision !== curRev) ||
+              (expectedEpoch !== undefined && curEpoch !== null && expectedEpoch !== curEpoch)
+            ) {
               throw new PersistenceError(
                 'REVISION_CONFLICT',
                 'Conflicto de revisión al actualizar publicaciones. Recarga el estado antes de reintentar.',
                 409,
-                { currentRevision: curRev, expectedRevision: expectedRev },
+                { currentRevision: curRev, expectedRevision, epoch: curEpoch },
               );
             }
             let state: PublicationDocument;
@@ -411,6 +519,7 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
             json(res, 200, {
               ok: true,
               revision: saved._persistence!.revision,
+              epoch: saved._persistence!.epoch,
               history: timeline ?? null,
               published:
                 action.action === 'publish'
@@ -445,7 +554,14 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
     }
     if (req.method === 'GET') {
       void Promise.all([listBackups(DATA_DIRECTORY), inspectBackups(DATA_DIRECTORY), inspectRuntime(DATA_DIRECTORY)])
-        .then(([backups, backupInventory, diagnostics]) => json(res, 200, { backups, backupInventory, diagnostics }))
+        .then(([backups, backupInventory, diagnostics]) =>
+          json(res, 200, {
+            backups,
+            backupInventory,
+            diagnostics,
+            recoveryLock: recoveryLockState,
+          }),
+        )
         .catch((err: Error) => json(res, 500, { error: err.message }));
       return;
     }
@@ -470,6 +586,13 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
           json(res, 400, { error: 'Acción inválida' });
           return;
         }
+        if (action.action === 'create' && recoveryLockState.blocked) {
+          json(res, 503, {
+            error: 'No se puede crear un respaldo mientras existe un journal corrupto pendiente. Restaura un respaldo válido primero.',
+            code: 'RECOVERY_LOCKED',
+          });
+          return;
+        }
         if (action.action === 'restore' && (action.confirm !== 'RESTAURAR' || typeof action.id !== 'string')) {
           json(res, 400, { error: 'Restauración sin confirmación explícita' });
           return;
@@ -479,7 +602,7 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
           try {
             current = load();
           } catch {
-            // Allow restoring FROM a valid backup specifically to recover a corrupted station.json!
+            // Allow restoring FROM a verified COMPLETE backup to recover a corrupt or journal-locked station.
             current = null;
           }
           const onAir = [
@@ -774,7 +897,8 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
       const state = load();
       if (state) {
         const rev = currentRevision(state);
-        res.write(`id: ${rev}\nevent: update\ndata: ${JSON.stringify(broadcastSnapshot(state))}\n\n`);
+        const epoch = currentEpoch(state) ?? 'none';
+        res.write(`id: ${epoch}:${rev}\nevent: update\ndata: ${JSON.stringify(broadcastSnapshot(state))}\n\n`);
       }
     } catch {
       res.write('event: error\ndata: {"code":"CORRUPT_DATA"}\n\n');
@@ -797,7 +921,7 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
   if (req.method === 'GET') {
     try {
       const state = load();
-      json(res, 200, { state, revision: currentRevision(state) });
+      json(res, 200, { state, revision: currentRevision(state), epoch: currentEpoch(state) });
     } catch (err) {
       sendPersistenceError(res, err);
     }
@@ -820,23 +944,25 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
           return;
         }
         try {
-          const expectedRev = parseExpectedRevision(req, patch);
+          const { expectedRevision, expectedEpoch } = parseExpectedRevision(req, patch);
           if (!validPatch(patch)) {
             json(res, 400, { error: 'Estado inválido' });
             return;
           }
           const previous = load();
           const curRev = currentRevision(previous);
-          if (expectedRev !== undefined && expectedRev !== curRev) {
+          const curEpoch = currentEpoch(previous);
+          if (
+            (expectedRevision !== undefined && expectedRevision !== curRev) ||
+            (expectedEpoch !== undefined && curEpoch !== null && expectedEpoch !== curEpoch)
+          ) {
             throw new PersistenceError(
               'REVISION_CONFLICT',
               'Conflicto de revisión: existe una versión más reciente en el servidor.',
               409,
-              { currentRevision: curRev, expectedRevision: expectedRev },
+              { currentRevision: curRev, expectedRevision, epoch: curEpoch },
             );
           }
-          // Already-running stations accept ONLY operational changes to on-air records.
-          // Visual edits must use draft* fields and an explicit publication transaction.
           if (
             previous &&
             patch.components &&
@@ -864,20 +990,22 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
             return;
           }
 
-          const cleanPatch = Object.fromEntries(Object.entries(patch).filter(([k]) => k !== 'expectedRevision'));
-          const newState = { ...(previous || {}), ...cleanPatch };
-          const liveStatus: LiveStateStatus | undefined =
-            cleanPatch.components || cleanPatch.customComponents
-              ? hasAnyOnAirFlag(cleanPatch)
-                ? 'OBS_CONFIRMED'
-                : 'UNKNOWN'
-              : undefined;
+          const cleanPatch = Object.fromEntries(
+            Object.entries(patch).filter(([k]) => k !== 'expectedRevision' && k !== 'expectedEpoch'),
+          );
+          let newState: Record<string, unknown> = { ...(previous || {}), ...cleanPatch };
+          let liveStatus: LiveStateStatus | undefined;
+          if (cleanPatch.components || cleanPatch.customComponents) {
+            // Operational PATCH confirms OBS visibility state for this live session (REV-02-04).
+            newState = markVisibilityConfirmed(newState);
+            liveStatus = 'OBS_CONFIRMED';
+          }
           const saved = save(
             newState,
             Boolean(cleanPatch.components || cleanPatch.customComponents || cleanPatch.countdown),
             liveStatus,
           );
-          json(res, 200, { ok: true, revision: saved._persistence!.revision });
+          json(res, 200, { ok: true, revision: saved._persistence!.revision, epoch: saved._persistence!.epoch });
         } catch (err) {
           sendPersistenceError(res, err);
         }

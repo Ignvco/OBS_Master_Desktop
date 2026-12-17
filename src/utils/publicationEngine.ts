@@ -35,8 +35,11 @@ function validateIdentity(config:EditorialComponentConfig,id:string):void {
 }
 /** Publication is an operational decision. It never produces a revision. */
 export function applyPublication(state: PublicationDocument, id: string, now = new Date().toISOString()): PublicationDocument {
-  const current = graphicFromDocument(state, id, false);
+  const current = graphicFromDocument(state, id, false) as (EditorialComponentConfig & { obsVisibilityState?: string }) | undefined;
   if (current?.visibleInOBS) throw new Error('Retira la gráfica del aire antes de publicar.');
+  if (current?.obsVisibilityState === 'OBS_VISIBILITY_UNKNOWN') {
+    throw new Error('Visibilidad en OBS desconocida tras reinicio o restauración. Confirma el estado en OBS antes de sobrescribir contenido publicado.');
+  }
   const draft = graphicFromDocument(state, id, true);
   if (!draft) throw new Error('No hay un borrador guardado de esta gráfica');
   validateIdentity(draft,id);
@@ -99,8 +102,8 @@ export function operationalOnlyPatch(current: Record<string, EditorialComponentC
     const old = current[id];
     if (!old) return false;
     const clean = (c: EditorialComponentConfig) => {
-      const copy: Partial<EditorialComponentConfig> = { ...c };
-      delete copy.visibleInOBS; delete copy.animationReplay; delete copy.obsSourceLinks; delete copy.updatedAt;
+      const copy: Partial<EditorialComponentConfig> & { obsVisibilityState?: unknown } = { ...c };
+      delete copy.visibleInOBS; delete copy.animationReplay; delete copy.obsSourceLinks; delete copy.updatedAt; delete copy.obsVisibilityState;
       return JSON.stringify(copy);
     };
     return clean(old) === clean(value);
