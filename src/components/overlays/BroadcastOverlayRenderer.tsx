@@ -37,17 +37,28 @@ export const BroadcastOverlayRenderer: React.FC<BroadcastOverlayRendererProps> =
   // our local server; the localStorage fallback is used only when offline.
   useEffect(() => {
     let alive = true;
-    void SharedStation.read().then(state => {
-      if (!alive || !state) return;
+    let appliedRevision = -1;
+    const applyIfNewer = (state: { components?: Record<ComponentType, EditorialComponentConfig>; customComponents?: CustomComponentRegistry; countdown?: CountdownState; _revision?: number; _persistence?: { revision?: number } }) => {
+      const rev = typeof state._revision === 'number'
+        ? state._revision
+        : typeof state._persistence?.revision === 'number'
+          ? state._persistence.revision
+          : null;
+      if (rev !== null) {
+        if (rev < appliedRevision) return;
+        appliedRevision = rev;
+      }
       if (state.components) setComponents(state.components);
       if (state.customComponents) setCustomComponents(state.customComponents);
       if (state.countdown) setCountdown(state.countdown);
+    };
+    void SharedStation.read().then(state => {
+      if (!alive || !state) return;
+      applyIfNewer(state);
     }).catch(() => console.warn('OBS overlay: servidor de sincronización no disponible'));
     const stop = SharedStation.watch(state => {
       if (!alive) return;
-      if (state.components) setComponents(state.components);
-      if (state.customComponents) setCustomComponents(state.customComponents);
-      if (state.countdown) setCountdown(state.countdown);
+      applyIfNewer(state);
     });
     return () => { alive = false; stop(); };
   }, []);
