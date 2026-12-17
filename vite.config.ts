@@ -4,8 +4,19 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import { stationBridge } from './src/server/stationBridge.ts';
 
-export default defineConfig(() => {
+export default defineConfig(({ command }) => {
+  // 09A.2 — Production & certification builds unconditionally disable lab simulations
+  // regardless of inherited shell variables or local .env files.
+  const allowLabSimulations =
+    command !== 'build'
+    && process.env.OBS_MASTER_CERT_BUILD !== '1'
+    && process.env.VITE_OBS_LAB_SIMULATIONS === 'true';
+
   return {
+    define: {
+      'import.meta.env.VITE_OBS_LAB_SIMULATIONS': JSON.stringify(allowLabSimulations ? 'true' : 'false'),
+      __OBS_MASTER_ALLOW_LAB_SIMULATIONS__: JSON.stringify(allowLabSimulations),
+    },
     plugins: [stationBridge(), react(), tailwindcss()],
     resolve: {
       alias: {

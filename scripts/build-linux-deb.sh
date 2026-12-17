@@ -7,8 +7,27 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DESKTOP_DIR="${ROOT_DIR}/desktop-app"
-SRC_DIR="${1:-${DESKTOP_DIR}/release/STDQ OBS MASTER-linux-x64}"
-OUT_DIR="${2:-${DESKTOP_DIR}/release}"
+DEFAULT_SRC="${DESKTOP_DIR}/release/STDQ OBS MASTER-linux-x64"
+if [ ! -d "${DEFAULT_SRC}" ] && [ -d "${ROOT_DIR}/STDQ OBS MASTER-linux-x64" ]; then
+  DEFAULT_SRC="${ROOT_DIR}/STDQ OBS MASTER-linux-x64"
+fi
+SRC_DIR="${1:-${DEFAULT_SRC}}"
+DEFAULT_OUT="${DESKTOP_DIR}/release"
+if [ ! -d "${DESKTOP_DIR}" ]; then
+  DEFAULT_OUT="$(cd "$(dirname "${SRC_DIR}")" && pwd)"
+fi
+OUT_DIR="${2:-${DEFAULT_OUT}}"
+
+ICON_SRC=""
+for cand in \
+  "${SRC_DIR}/icon.png" \
+  "${ROOT_DIR}/assets/icon.png" \
+  "${DESKTOP_DIR}/assets/icon.png"; do
+  if [ -f "${cand}" ]; then
+    ICON_SRC="${cand}"
+    break
+  fi
+done
 
 PKG_NAME="obs-master"
 DEB_VERSION="4.2.0~rc1"
@@ -35,8 +54,13 @@ mkdir -p \
   "${STAGE_DIR}/usr/share/applications" \
   "${STAGE_DIR}/usr/share/icons/hicolor/512x512/apps"
 
+if [ -z "${ICON_SRC}" ] || [ ! -f "${ICON_SRC}" ]; then
+  echo "ERROR: Application icon.png not found alongside certification artifact or desktop-app/assets." >&2
+  exit 1
+fi
+
 cp -a "${SRC_DIR}/." "${STAGE_DIR}/opt/${PKG_NAME}/"
-cp -p "${DESKTOP_DIR}/assets/icon.png" "${STAGE_DIR}/usr/share/icons/hicolor/512x512/apps/${PKG_NAME}.png"
+cp -p "${ICON_SRC}" "${STAGE_DIR}/usr/share/icons/hicolor/512x512/apps/${PKG_NAME}.png"
 ln -s "/opt/${PKG_NAME}/obs-master" "${STAGE_DIR}/usr/bin/${PKG_NAME}"
 
 # Enforce strict FHS permissions; chrome-sandbox requires 4755 root:root for Ubuntu 24.04 SUID sandbox

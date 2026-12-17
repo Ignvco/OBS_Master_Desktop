@@ -120,6 +120,8 @@ export interface MissionControlSnapshot {
   telemetryMemoryBytes: number;
 }
 
+declare const __OBS_MASTER_ALLOW_LAB_SIMULATIONS__: boolean | undefined;
+
 export type TelemetryListener = (snapshot: MissionControlSnapshot) => void;
 
 const EMPTY_GRAPHICS: GraphicsEngineHealthView = {
@@ -746,9 +748,8 @@ export class TelemetryEngine {
   private latestSnapshot: MissionControlSnapshot;
 
   constructor() {
-    // 08.1.B — Compile-time guard: synthetic Mission Control scenarios are excluded from production runtime.
-    const labBuildEnabled = typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_OBS_LAB_SIMULATIONS === 'true';
-    if (labBuildEnabled && typeof window !== 'undefined') {
+    // 08.1.B / 09A.2 — Compile-time guard: synthetic Mission Control scenarios are statically tree-shaken from production builds.
+    if (typeof __OBS_MASTER_ALLOW_LAB_SIMULATIONS__ !== 'undefined' && __OBS_MASTER_ALLOW_LAB_SIMULATIONS__ && typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
       const labOptIn = params.get('obsLabMode') === '1';
       const scenario = labOptIn ? params.get('mcScenario') : null;
@@ -803,8 +804,7 @@ export class TelemetryEngine {
   }
 
   public getSnapshot(): MissionControlSnapshot {
-    const labBuildEnabled = typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_OBS_LAB_SIMULATIONS === 'true';
-    if (labBuildEnabled && this.syntheticScenario) {
+    if (typeof __OBS_MASTER_ALLOW_LAB_SIMULATIONS__ !== 'undefined' && __OBS_MASTER_ALLOW_LAB_SIMULATIONS__ && this.syntheticScenario) {
       const synthetic = buildSyntheticLabSnapshot(this.syntheticScenario);
       if (synthetic) return synthetic;
     }

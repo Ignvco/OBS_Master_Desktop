@@ -79,7 +79,11 @@ export const MissionControlSpace: React.FC<MissionControlSpaceProps> = ({
   onShowToast,
 }) => {
   const [subTab, setSubTab] = useState<'overview' | 'performance' | 'settings' | 'recovery'>(() => {
-    if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('mcScenario')) {
+    if (
+      import.meta.env.VITE_OBS_LAB_SIMULATIONS === 'true'
+      && typeof window !== 'undefined'
+      && new URLSearchParams(window.location.search).has('mcScenario')
+    ) {
       return 'performance';
     }
     return 'overview';

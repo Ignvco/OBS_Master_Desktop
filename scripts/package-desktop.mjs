@@ -21,6 +21,17 @@ const FORBIDDEN_PATTERNS = [
   /(^|\/)electron-builder/i,
   /\.(pem|key|p12|pfx|jks)$/i,
   /(^|\/)\.git(\/|$)/i,
+  /(^|\/)lab-scenarios/i,
+];
+
+// 09A.2 — Byte-level content markers that MUST NEVER appear in any production JS/HTML bundle.
+const FORBIDDEN_SIMULATION_MARKERS = [
+  'guardianLabScenarios',
+  'buildGuardianLabScenario',
+  'buildSyntheticLabSnapshot',
+  'obsLabMode',
+  'guardianScenario',
+  'mcScenario',
 ];
 
 function parseArgs(argv) {
@@ -183,6 +194,15 @@ export async function runPackaging(options = parseArgs(process.argv.slice(2))) {
       } else {
         const expectedBytes = await readFile(join(stageDir, rel));
         assert.deepEqual(actualBytes, expectedBytes, `Byte mismatch in app.asar for ${rel}`);
+      }
+      if (rel.startsWith('dist/') && /\.(js|mjs|html)$/i.test(rel)) {
+        const text = actualBytes.toString('utf8');
+        for (const marker of FORBIDDEN_SIMULATION_MARKERS) {
+          assert.ok(
+            !text.includes(marker),
+            `Production isolation violation (09A.2): forbidden simulation marker "${marker}" found inside app.asar/${rel}`,
+          );
+        }
       }
     }
 
