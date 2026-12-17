@@ -13,20 +13,35 @@ export default defineConfig(() => {
       },
     },
     build: {
+      modulePreload: {
+        // Never preload heavy editor, Mission Control, or lab chunks into index.html (critical for OBS Browser Sources!)
+        resolveDependencies: (_filename, deps) =>
+          deps.filter(
+            (d) =>
+              !d.includes('mission-control')
+              && !d.includes('studio-workspace')
+              && !d.includes('lab-scenarios'),
+          ),
+      },
       rolldownOptions: {
         output: {
-          // 07.4 / 07.19 — Purposeful coarse code splitting (zero icon micro-chunks):
-          // Strictly separates lightweight Browser Source runtime from Editor, Broadcast Guardian, and Mission Control/Recharts.
+          // 07.4 / 07.19 — Strict runtime boundary splitting (zero micro-chunks, zero cross-leaks):
+          // Browser Sources load ONLY: index + react-vendor + overlay-runtime (~400 kB vs 1,319 kB!).
           codeSplitting: {
             groups: [
               {
-                name: 'mission-control',
-                test: /node_modules\/(recharts|d3-|victory-vendor)|src\/components\/(spaces\/MissionControlSpace|PerformanceTab)|src\/services\/telemetry\//,
-                priority: 30,
+                name: 'react-vendor',
+                test: /node_modules\/(react|react-dom|scheduler)\/|vite\/preload-helper/,
+                priority: 40,
               },
               {
                 name: 'overlay-runtime',
-                test: /src\/components\/overlays\/|src\/hooks\/useLayerTimeline|src\/utils\/(animationEngine|animationLifecycle|layerTimeline|tickerMotion|graphicLayers|creativeStyles|socialNetwork)|node_modules\/(motion|framer-motion)/,
+                test: /src\/(components\/overlays\/|hooks\/useLayerTimeline|services\/(storage|sharedStation)|constants\/initialData|utils\/(animationEngine|animationLifecycle|layerTimeline|layerStack|tickerMotion|graphicLayers|creativeStyles|socialNetwork|socialPill|componentRegistry))|node_modules\/(motion|framer-motion)/,
+                priority: 30,
+              },
+              {
+                name: 'mission-control',
+                test: /node_modules\/(recharts|d3-|victory-vendor|es-toolkit|decimal\.js-light)|src\/components\/(spaces\/MissionControlSpace|PerformanceTab)|src\/services\/telemetry\//,
                 priority: 25,
               },
               {
