@@ -339,6 +339,16 @@ export class BroadcastGuardian {
           operationalState: opState,
         };
       }
+      if (opState === 'TRANSITION_IN_PROGRESS') {
+        return {
+          decision: 'DENY',
+          actionId: params.actionId,
+          operationClass: opClass,
+          reasonCode: 'TRANSITION_IN_PROGRESS',
+          message: 'No se puede iniciar transmisión mientras hay una transición OBS en progreso.',
+          operationalState: opState,
+        };
+      }
       const preflight = this.runPreflight(ctx);
       if (!preflight.readyToStart) {
         const failed = preflight.checks.filter((c) => c.blocking).map((c) => c.checkId).join(', ');

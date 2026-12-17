@@ -618,7 +618,10 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
             return;
           }
           const unknownVisibility = !recoveryLockState.blocked
-            && publishedGraphics.some(graphic => graphic?.obsVisibilityState === 'OBS_VISIBILITY_UNKNOWN');
+            && (
+              current?._persistence?.liveStateStatus === 'UNKNOWN'
+              || publishedGraphics.some(graphic => graphic?.obsVisibilityState === 'OBS_VISIBILITY_UNKNOWN')
+            );
           if (unknownVisibility && action.acknowledgeUnknownVisibility !== true) {
             json(res, 409, {
               error: 'La visibilidad OBS de una o más gráficas publicadas es desconocida (OBS_VISIBILITY_UNKNOWN). Reconcilia con OBS o confirma explícitamente antes de restaurar.',
