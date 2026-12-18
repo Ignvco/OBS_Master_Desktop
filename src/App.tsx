@@ -123,10 +123,49 @@ export default function App() {
       setObsStatus(newStatus);
     });
     const unhookGuardian = obsService.registerGuardianHooks({
-      onInvalidate: () => broadcastGuardian.invalidateAllConfirmations(),
-      onReconciled: () => broadcastGuardian.markStateReconciled(),
+      onInvalidate: (reason) => {
+        broadcastGuardian.invalidateAllConfirmations();
+        const st = obsService.getStatus();
+        // B01-GRD-001 (09D.1): Immediately invalidate engine visibility certainty on WS disconnect/resync
+        // while keeping published graphics & Browser Sources completely untouched.
+        void SharedStation.reportObsVisibility({
+          visibilityState: 'OBS_VISIBILITY_UNKNOWN',
+          obsConnected: Boolean(st.connected && reason !== 'obs_socket_closed' && reason !== 'obs_manual_disconnect'),
+          connectionGeneration: st.connectionGeneration ?? 0,
+          reason,
+          reconciled: false,
+        }).catch(() => undefined);
+      },
+      onReconciled: (generation) => {
+        broadcastGuardian.markStateReconciled();
+        const st = obsService.getStatus();
+        if (st.operationallyReady && st.connectionState === 'READY' && st.connectionGeneration === generation) {
+          const verifiedSourceCount = st.scenes.reduce((sum, sc) => sum + sc.sources.length, 0);
+          void SharedStation.reportObsVisibility({
+            visibilityState: 'OBS_VISIBILITY_CONFIRMED',
+            obsConnected: true,
+            connectionGeneration: generation,
+            reason: 'obs_graph_reconciled',
+            programScene: st.currentProgramScene ?? null,
+            verifiedSourceCount,
+            reconciled: true,
+          }).catch(() => undefined);
+        }
+      },
     });
+    const handleBeforeUnload = () => {
+      const st = obsService.getStatus();
+      void SharedStation.reportObsVisibility({
+        visibilityState: 'OBS_VISIBILITY_UNKNOWN',
+        obsConnected: false,
+        connectionGeneration: st.connectionGeneration ?? 0,
+        reason: 'control_ui_closed',
+        reconciled: false,
+      }).catch(() => undefined);
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
     return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
       unsubscribe();
       unhookGuardian();
     };

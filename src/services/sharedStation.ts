@@ -194,6 +194,27 @@ export class SharedStation {
     return operation;
   }
 
+  static async reportObsVisibility(update: {
+    visibilityState: 'OBS_VISIBILITY_CONFIRMED' | 'OBS_VISIBILITY_UNKNOWN';
+    obsConnected: boolean;
+    connectionGeneration: number;
+    reason?: string;
+    programScene?: string | null;
+    verifiedSourceCount?: number | null;
+    reconciled?: boolean;
+  }): Promise<void> {
+    // B01-GRD-001: Dedicated operational visibility endpoint; NEVER mutates published content or lastRevision.
+    const response = await fetch('/api/station/obs-visibility', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(update),
+      keepalive: true,
+    });
+    if (!response.ok && response.status !== 409) {
+      throw new Error(`No se pudo actualizar estado de visibilidad OBS (${response.status})`);
+    }
+  }
+
   static publishGraphic(id: string) {
     return this.mutation('publish', id);
   }

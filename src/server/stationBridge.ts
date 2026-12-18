@@ -71,6 +71,101 @@ const subscribers = new Set<ServerResponse>();
 const writeQueue = new SerializedQueue();
 let recoveryBusy = false;
 
+export interface ObsVisibilityRuntimeState {
+  visibilityState: ObsVisibilityState;
+  obsControlConnected: boolean;
+  connectionGeneration: number;
+  lastConfirmedAt: string | null;
+  lastConfirmedProgramScene: string | null;
+  lastConfirmedSourceCount: number | null;
+  lastChangedAt: string | null;
+  reason: string;
+  verificationScope: 'OBS_API_LOGICAL_STATE' | 'UNVERIFIED';
+}
+
+function createInitialObsVisibilityState(reason = 'engine_cold_start'): ObsVisibilityRuntimeState {
+  return {
+    visibilityState: 'OBS_VISIBILITY_UNKNOWN',
+    obsControlConnected: false,
+    connectionGeneration: 0,
+    lastConfirmedAt: null,
+    lastConfirmedProgramScene: null,
+    lastConfirmedSourceCount: null,
+    lastChangedAt: null,
+    reason,
+    verificationScope: 'UNVERIFIED',
+  };
+}
+
+let obsVisibilityRuntime: ObsVisibilityRuntimeState = createInitialObsVisibilityState();
+
+export function applyObsVisibilityUpdate(input: {
+  visibilityState?: unknown;
+  obsConnected?: unknown;
+  connectionGeneration?: unknown;
+  reason?: unknown;
+  programScene?: unknown;
+  verifiedSourceCount?: unknown;
+  reconciled?: unknown;
+}): { ok: true; state: ObsVisibilityRuntimeState } | { ok: false; status: number; code: string; error: string } {
+  const nextVis = input.visibilityState;
+  if (nextVis !== 'OBS_VISIBILITY_CONFIRMED' && nextVis !== 'OBS_VISIBILITY_UNKNOWN') {
+    return { ok: false, status: 400, code: 'INVALID_VISIBILITY_STATE', error: 'visibilityState inválido.' };
+  }
+  const gen = Number(input.connectionGeneration);
+  if (!Number.isInteger(gen) || gen < 0) {
+    return { ok: false, status: 400, code: 'INVALID_CONNECTION_GENERATION', error: 'connectionGeneration inválido.' };
+  }
+  if (gen < obsVisibilityRuntime.connectionGeneration) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'STALE_CONNECTION_GENERATION',
+      error: `Generación de conexión obsoleta (${gen} < ${obsVisibilityRuntime.connectionGeneration}).`,
+    };
+  }
+  const obsConnected = Boolean(input.obsConnected);
+  const reconciled = Boolean(input.reconciled);
+  if (nextVis === 'OBS_VISIBILITY_CONFIRMED' && (!obsConnected || !reconciled)) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'UNVERIFIED_VISIBILITY_CONFIRMATION',
+      error: 'No se puede confirmar visibilidad sin conexión OBS activa y reconciliación completada.',
+    };
+  }
+  const now = new Date().toISOString();
+  const reason = typeof input.reason === 'string' && input.reason.trim() ? input.reason.trim().slice(0, 120) : 'unspecified';
+  if (nextVis === 'OBS_VISIBILITY_CONFIRMED') {
+    obsVisibilityRuntime = {
+      visibilityState: 'OBS_VISIBILITY_CONFIRMED',
+      obsControlConnected: true,
+      connectionGeneration: gen,
+      lastConfirmedAt: now,
+      lastConfirmedProgramScene: typeof input.programScene === 'string' && input.programScene ? input.programScene : obsVisibilityRuntime.lastConfirmedProgramScene,
+      lastConfirmedSourceCount: typeof input.verifiedSourceCount === 'number' && Number.isInteger(input.verifiedSourceCount) && input.verifiedSourceCount >= 0
+        ? input.verifiedSourceCount
+        : obsVisibilityRuntime.lastConfirmedSourceCount,
+      lastChangedAt: now,
+      reason,
+      verificationScope: 'OBS_API_LOGICAL_STATE',
+    };
+  } else {
+    // B01-GRD-001: Loss of OBS control/certainty invalidates current visibility certainty
+    // while preserving lastConfirmed* as historical evidence and NEVER mutating published graphics.
+    obsVisibilityRuntime = {
+      ...obsVisibilityRuntime,
+      visibilityState: 'OBS_VISIBILITY_UNKNOWN',
+      obsControlConnected: obsConnected,
+      connectionGeneration: gen,
+      lastChangedAt: now,
+      reason,
+      verificationScope: 'UNVERIFIED',
+    };
+  }
+  return { ok: true, state: { ...obsVisibilityRuntime } };
+}
+
 /**
  * Runs startup transaction recovery and orphan cleanup ONLY when invoked by the owning process
  * (after acquiring SingleWriterLock in Graphics Engine / desktop server).
@@ -110,6 +205,7 @@ export function resetStationCache(): void {
   cached = null;
   legacyMigrationPending = false;
   lastPersistenceError = null;
+  obsVisibilityRuntime = createInitialObsVisibilityState('cache_reset');
 }
 
 export function getBridgeDiagnostics() {
@@ -133,7 +229,17 @@ export function getBridgeDiagnostics() {
     recoveryReason: recoveryLockState.reason,
     publishedRevision: currentRevision(state),
     epoch: currentEpoch(state),
-    visibilityState: (state?._persistence?.visibilityState ?? 'OBS_VISIBILITY_UNKNOWN') as ObsVisibilityState,
+    visibilityState: obsVisibilityRuntime.visibilityState,
+    obsControlConnected: obsVisibilityRuntime.obsControlConnected,
+    visibilityEvidence: {
+      lastConfirmedAt: obsVisibilityRuntime.lastConfirmedAt,
+      lastConfirmedProgramScene: obsVisibilityRuntime.lastConfirmedProgramScene,
+      lastConfirmedSourceCount: obsVisibilityRuntime.lastConfirmedSourceCount,
+      connectionGeneration: obsVisibilityRuntime.connectionGeneration,
+      lastChangedAt: obsVisibilityRuntime.lastChangedAt,
+      reason: obsVisibilityRuntime.reason,
+      verificationScope: obsVisibilityRuntime.verificationScope,
+    },
     sseClients: subscribers.size,
     pendingWrites: writeQueue.depth,
     recoveryBusy,
@@ -277,6 +383,7 @@ export function reloadStateAfterRestore() {
   legacyMigrationPending = false;
   lastPersistenceError = null;
   recoveryLockState = { blocked: false, action: 'none' };
+  obsVisibilityRuntime = createInitialObsVisibilityState('backup_restored');
   let state: StationDocument | null = null;
   try {
     state = load();
@@ -447,6 +554,39 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
       code: 'RECOVERY_LOCKED',
       recoveryStatus: recoveryLockState.action,
     });
+    return;
+  }
+
+  if (route === '/api/station/obs-visibility') {
+    if (!safeOrigin(req)) {
+      json(res, 403, { error: 'Origen no autorizado' });
+      return;
+    }
+    if (req.method === 'GET') {
+      json(res, 200, { ok: true, ...obsVisibilityRuntime });
+      return;
+    }
+    if (req.method !== 'POST') {
+      json(res, 405, { error: 'Método no permitido' });
+      return;
+    }
+    void readRequestBody(req, 4096)
+      .then((body) => {
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(body);
+        } catch {
+          json(res, 400, { error: 'JSON inválido' });
+          return;
+        }
+        const result = applyObsVisibilityUpdate(parsed);
+        if (!result.ok) {
+          json(res, result.status, { error: result.error, code: result.code });
+          return;
+        }
+        json(res, 200, { ok: true, ...result.state });
+      })
+      .catch((err) => sendPersistenceError(res, err, 413, 'Solicitud demasiado grande'));
     return;
   }
 
@@ -1063,11 +1203,14 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
             Object.entries(patch).filter(([k]) => k !== 'expectedRevision' && k !== 'expectedEpoch'),
           );
           let newState: Record<string, unknown> = { ...(previous || {}), ...cleanPatch };
-          let liveStatus: LiveStateStatus | undefined;
-          if (cleanPatch.components || cleanPatch.customComponents) {
-            // Operational PATCH confirms OBS visibility state for this live session (REV-02-04).
+          // B01-GRD-001 (09D.1): A generic data PATCH MUST NEVER auto-confirm OBS visibility.
+          // Live status mirrors ONLY verified runtime OBS visibility state established via /api/station/obs-visibility.
+          const isVerifiedLive =
+            obsVisibilityRuntime.visibilityState === 'OBS_VISIBILITY_CONFIRMED'
+            && obsVisibilityRuntime.obsControlConnected;
+          const liveStatus: LiveStateStatus = isVerifiedLive ? 'OBS_CONFIRMED' : 'UNKNOWN';
+          if (isVerifiedLive && (cleanPatch.components || cleanPatch.customComponents)) {
             newState = markVisibilityConfirmed(newState);
-            liveStatus = 'OBS_CONFIRMED';
           }
           const saved = await save(
             newState,

@@ -1389,8 +1389,14 @@ export class OBSWebSocketService {
       if (this.syncInFlight === task) {
         this.syncInFlight = null;
       }
-      // Drain buffered events that arrived during initial snapshot sync
-      if (generation === this.activeGeneration) {
+      // 09D.2 — Notify reconciled ONLY when the active generation reached full READY + synchronized + complete graph.
+      if (
+        generation === this.activeGeneration
+        && this.connectionState === 'READY'
+        && this.graph.synchronized
+        && !this.graph.stale
+        && this.graph.graphComplete
+      ) {
         this.notifyGuardianReconciled(generation);
       }
       if (generation === this.activeGeneration && this.bufferedEventsDuringSync.length > 0) {
