@@ -11,7 +11,7 @@ const DESKTOP = join(ROOT, 'desktop-app');
 
 test('01C packaging manifest pins @electron/packager 20.3.1 and electron 45.8.1 with zero runtime deps', () => {
   const pkg = JSON.parse(readFileSync(join(DESKTOP, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '4.2.0-rc.1');
+  assert.equal(pkg.version, '4.2.0-rc.2');
   assert.equal(pkg.dependencies, undefined);
   assert.equal(pkg.devDependencies.electron, '45.8.1');
   assert.equal(pkg.devDependencies['@electron/packager'], '20.3.1');
@@ -60,6 +60,10 @@ test('01C native Linux .deb script enforces /opt/obs-master, chrome-sandbox 4755
   const debSrc = readFileSync(join(ROOT, 'scripts/build-linux-deb.sh'), 'utf8');
   const activeLines = debSrc.split('\n').filter(line => !line.trim().startsWith('#')).join('\n');
   assert.match(activeLines, /PKG_NAME="obs-master"/);
+  assert.match(activeLines, /DEB_VERSION="4\.2\.0~rc2"/);
+  assert.match(activeLines, /chmod 0755 "\$\{STAGE_DIR\}"/);
+  assert.match(activeLines, /Categories=AudioVideo;Video;$/m);
+  assert.doesNotMatch(activeLines, /Categories=.*Broadcasting/);
   assert.match(activeLines, /chmod 4755.*chrome-sandbox/);
   assert.match(activeLines, /dpkg-deb --build --root-owner-group/);
   assert.doesNotMatch(activeLines, /--no-sandbox/);
@@ -74,9 +78,9 @@ test('01C staging payload produces exact 25 runtime files with zero dev tools or
   const stageDir = mkdtempSync(join(tmpdir(), 'obs-master-test-stage-'));
   try {
     const { stagedFiles } = await stageRuntimePayload(stageDir);
-    // 34 (Fase 05/06) + 5 purposeful Vite 8 coarse code-split JS chunks (react-vendor, overlay-runtime, studio-workspace, mission-control, rolldown-runtime)
-    // Lab scenarios chunk is strictly compiled OUT of production builds (08.1.B)!
-    assert.equal(stagedFiles.length, 39);
+    // 39 (Fase 08/09A) + 1 frontendProcessGuard.cjs (Fase 09D B01-ENG-004).
+    // Lab scenarios chunk is strictly compiled OUT of production builds (08.1.B / 09A.2)!
+    assert.equal(stagedFiles.length, 40);
     assert.ok(stagedFiles.some((f: string) => f.startsWith('dist/assets/overlay-runtime-') && f.endsWith('.js')));
     assert.ok(!stagedFiles.some((f: string) => f.includes('lab-scenarios')));
     assert.ok(stagedFiles.includes('main.cjs'));
@@ -84,6 +88,7 @@ test('01C staging payload produces exact 25 runtime files with zero dev tools or
     assert.ok(stagedFiles.includes('preload.cjs'));
     assert.ok(stagedFiles.includes('credentialStore.cjs'));
     assert.ok(stagedFiles.includes('hostTelemetry.cjs'));
+    assert.ok(stagedFiles.includes('frontendProcessGuard.cjs'));
     assert.ok(stagedFiles.includes('package.json'));
     assert.ok(stagedFiles.includes('assets/icon.png'));
     assert.ok(stagedFiles.includes('assets/icon.ico'));
@@ -120,7 +125,7 @@ test('01C CycloneDX 1.5 SBOM generator emits distinct development, packaging, an
       assert.ok(Array.isArray(sbom.components) && sbom.components.length > 0);
     }
     assert.equal(pack.components.length, 52);
-    assert.equal(dist.components.length, 39); // 1 electron framework + 38 payload files (lab-scenarios excluded from production build)
+    assert.equal(dist.components.length, 40); // 1 electron framework + 39 payload files (including frontendProcessGuard.cjs; lab-scenarios excluded)
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }

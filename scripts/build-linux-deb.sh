@@ -30,7 +30,7 @@ for cand in \
 done
 
 PKG_NAME="obs-master"
-DEB_VERSION="4.2.0~rc1"
+DEB_VERSION="4.2.0~rc2"
 ARCH="amd64"
 DEB_FILE="${OUT_DIR}/${PKG_NAME}_${DEB_VERSION}_${ARCH}.deb"
 
@@ -46,6 +46,8 @@ fi
 
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/obs-master-deb.XXXXXX")"
 trap 'rm -rf "${STAGE_DIR}"' EXIT
+# R1 (09D.8): mktemp -d creates 0700; Debian package root MUST be 0755 so / is never restricted.
+chmod 0755 "${STAGE_DIR}"
 
 mkdir -p \
   "${STAGE_DIR}/DEBIAN" \
@@ -63,14 +65,22 @@ cp -a "${SRC_DIR}/." "${STAGE_DIR}/opt/${PKG_NAME}/"
 cp -p "${ICON_SRC}" "${STAGE_DIR}/usr/share/icons/hicolor/512x512/apps/${PKG_NAME}.png"
 ln -s "/opt/${PKG_NAME}/obs-master" "${STAGE_DIR}/usr/bin/${PKG_NAME}"
 
-# Enforce strict FHS permissions; chrome-sandbox requires 4755 root:root for Ubuntu 24.04 SUID sandbox
-# without weakening Chromium sandbox or passing --no-sandbox.
+# Enforce strict FHS permissions (R1 + 09D.8):
+# - Package root & all opt/usr directories 0755 (non-root read/exec, zero world-writable dirs)
+# - All payload files strip group/other write; app.asar strictly 0644
+# - chrome-sandbox requires 4755 root:root for Ubuntu 24.04 SUID sandbox without --no-sandbox
+find "${STAGE_DIR}/opt" "${STAGE_DIR}/usr" -type d -exec chmod 0755 {} +
+find "${STAGE_DIR}/opt/${PKG_NAME}" -type f -exec chmod go-w {} +
 chmod 0755 "${STAGE_DIR}/opt/${PKG_NAME}/obs-master"
+if [ -f "${STAGE_DIR}/opt/${PKG_NAME}/resources/app.asar" ]; then
+  chmod 0644 "${STAGE_DIR}/opt/${PKG_NAME}/resources/app.asar"
+fi
 if [ -f "${STAGE_DIR}/opt/${PKG_NAME}/chrome-sandbox" ]; then
   chmod 4755 "${STAGE_DIR}/opt/${PKG_NAME}/chrome-sandbox"
 fi
 chmod 0644 "${STAGE_DIR}/usr/share/icons/hicolor/512x512/apps/${PKG_NAME}.png"
 
+# R2 (09D.8): Valid freedesktop.org registered categories only (removed non-standard Broadcasting).
 cat > "${STAGE_DIR}/usr/share/applications/${PKG_NAME}.desktop" <<'DESKTOP'
 [Desktop Entry]
 Name=OBS MASTER
@@ -79,10 +89,13 @@ Exec=/opt/obs-master/obs-master %U
 Icon=obs-master
 Terminal=false
 Type=Application
-Categories=AudioVideo;Video;Broadcasting;
+Categories=AudioVideo;Video;
 StartupWMClass=STDQ OBS MASTER
 DESKTOP
 chmod 0644 "${STAGE_DIR}/usr/share/applications/${PKG_NAME}.desktop"
+if command -v desktop-file-validate >/dev/null 2>&1; then
+  desktop-file-validate "${STAGE_DIR}/usr/share/applications/${PKG_NAME}.desktop"
+fi
 
 INSTALLED_KB="$(du -sk "${STAGE_DIR}/opt" "${STAGE_DIR}/usr" | awk '{sum+=$1} END {print sum}')"
 
