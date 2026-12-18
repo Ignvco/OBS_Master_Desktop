@@ -319,6 +319,8 @@ export async function startGraphicsEngine(options: GraphicsEngineOptions): Promi
       persistenceStatus: diag.persistenceStatus,
       recoveryStatus: diag.recoveryStatus,
       visibilityState: diag.visibilityState,
+      obsControlConnected: diag.obsControlConnected,
+      visibilityEvidence: diag.visibilityEvidence,
       publishedRevision: diag.publishedRevision,
       activeClients,
       sseClients: diag.sseClients,
