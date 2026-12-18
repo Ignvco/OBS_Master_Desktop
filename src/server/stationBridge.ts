@@ -580,7 +580,7 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
           return;
         }
         const result = applyObsVisibilityUpdate(parsed);
-        if (!result.ok) {
+        if ('status' in result) {
           json(res, result.status, { error: result.error, code: result.code });
           return;
         }
