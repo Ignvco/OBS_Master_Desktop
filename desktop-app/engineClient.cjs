@@ -60,9 +60,24 @@ async function probeEngine({ port, expectedDataDirHash, dataDir, timeoutMs = 800
     if (
       payload &&
       payload.service === ENGINE_SERVICE_NAME &&
-      payload.protocolVersion === ENGINE_PROTOCOL_VERSION &&
-      payload.dataDirHash === expectedDataDirHash
+      payload.protocolVersion === ENGINE_PROTOCOL_VERSION
     ) {
+      // B01-ENG-003 (09D.4): Distinguish an OBS MASTER engine belonging to ANOTHER data directory
+      // from a generic non-OBS service on port 3000. Never silently adopt, kill, or change port.
+      if (payload.dataDirHash !== expectedDataDirHash) {
+        return {
+          state: 'DATA_DIR_CONFLICT',
+          existingDataDirHash: payload.dataDirHash || null,
+          expectedDataDirHash,
+          existingInstanceId: payload.instanceId || null,
+          reason:
+            `El puerto ${port} ya está ocupado por otro motor gráfico de OBS MASTER con un directorio de datos distinto ` +
+            `(activo: ${String(payload.dataDirHash || 'desconocido').slice(0, 12)}…, ` +
+            `solicitado: ${String(expectedDataDirHash || '').slice(0, 12)}…). ` +
+            'No se adoptará, no se modificará ni se detendrá automáticamente. Cierra esa instancia explícitamente antes de abrir este perfil.',
+          payload,
+        };
+      }
       // Cryptographic identity proof (04.8): if local 0600 control token exists,
       // reject any spoofed local service that cannot prove possession of the token.
       if (controlToken && nonce && !verifyIdentityProof(controlToken, nonce, payload.identityProof)) {
@@ -76,7 +91,7 @@ async function probeEngine({ port, expectedDataDirHash, dataDir, timeoutMs = 800
     }
     return {
       state: 'FOREIGN_PORT_CONFLICT',
-      reason: `El puerto ${port} está ocupado por un servicio ajeno o con otro directorio de datos.`,
+      reason: `El puerto ${port} está ocupado por un servicio ajeno a OBS MASTER.`,
       payload,
     };
   } catch (err) {
@@ -109,9 +124,10 @@ async function ensureGraphicsEngine({
   if (initial.state === 'VERIFIED') {
     return { reused: true, pid: null, health: initial.health };
   }
-  if (initial.state === 'FOREIGN_PORT_CONFLICT') {
+  if (initial.state === 'DATA_DIR_CONFLICT' || initial.state === 'FOREIGN_PORT_CONFLICT') {
     const err = new Error(initial.reason);
-    err.code = 'FOREIGN_PORT_CONFLICT';
+    err.code = initial.state;
+    err.details = initial;
     throw err;
   }
 
@@ -148,9 +164,10 @@ async function ensureGraphicsEngine({
       if (check.state === 'VERIFIED') {
         return { reused: false, pid: spawnedPid, health: check.health };
       }
-      if (check.state === 'FOREIGN_PORT_CONFLICT') {
+      if (check.state === 'DATA_DIR_CONFLICT' || check.state === 'FOREIGN_PORT_CONFLICT') {
         const err = new Error(check.reason);
-        err.code = 'FOREIGN_PORT_CONFLICT';
+        err.code = check.state;
+        err.details = check;
         throw err;
       }
       if (exitedEarly) break;

@@ -5,6 +5,11 @@ const fs = require('node:fs');
 const { ensureGraphicsEngine, requestEngineShutdown } = require('./engineClient.cjs');
 const { createCredentialVault } = require('./credentialStore.cjs');
 const { createHostTelemetryCollector } = require('./hostTelemetry.cjs');
+const {
+  reapOrphanedFrontendHelpers,
+  writeFrontendSession,
+  clearFrontendSession,
+} = require('./frontendProcessGuard.cjs');
 
 const DATA_DIR_NAME = 'STDQ OBS Master';
 const APP_ID = 'cl.sitedijeraque.obsmaster';
@@ -263,6 +268,18 @@ else {
         callback(permission === 'clipboard-sanitized-write');
       });
 
+      // B01-ENG-004 (09D.3): Safely reap any orphaned Electron GPU/Utility/Renderer helpers
+      // left by a crashed previous frontend generation before spawning new helpers.
+      // Never touches the independent Graphics Engine or other user profiles.
+      await reapOrphanedFrontendHelpers({
+        userDataDir: app.getPath('userData'),
+        execPath: process.execPath,
+      }).catch(() => undefined);
+      writeFrontendSession({
+        userDataDir: app.getPath('userData'),
+        execPath: process.execPath,
+      });
+
       // Connect to existing verified Graphics Engine or launch it as a detached independent service.
       const engineScript = path.join(__dirname, 'compiled', 'desktop-app', 'graphicsEngine.js');
       await ensureGraphicsEngine({
@@ -279,17 +296,28 @@ else {
       createWindow();
       createTray();
     } catch (error) {
+      const isDataDirConflict = error && error.code === 'DATA_DIR_CONFLICT';
       dialog.showErrorBox(
-        'No se pudo conectar con el motor gráfico de OBS MASTER',
-        `No fue posible iniciar o verificar el motor gráfico en el puerto ${PORT}.\n\n` +
-        'Comprueba que otro servicio ajeno no esté ocupando el puerto.\n\n' +
-        'Detalle: ' + String(error.message || error),
+        isDataDirConflict
+          ? 'Conflicto de directorio de datos en el puerto del motor gráfico'
+          : 'No se pudo conectar con el motor gráfico de OBS MASTER',
+        isDataDirConflict
+          ? `${String(error.message || error)}\n\nPerfil actual: ${app.getPath('userData')}`
+          : `No fue posible iniciar o verificar el motor gráfico en el puerto ${PORT}.\n\n` +
+            'Comprueba que otro servicio ajeno no esté ocupando el puerto.\n\n' +
+            'Detalle: ' + String(error.message || error),
       );
+      clearFrontendSession(app.getPath('userData'));
       explicitQuit = true;
       app.quit();
     }
   });
-  app.on('before-quit', () => { clearTimeout(resizeTimer); saveBounds(); explicitQuit = true; });
+  app.on('before-quit', () => {
+    clearTimeout(resizeTimer);
+    saveBounds();
+    clearFrontendSession(app.getPath('userData'));
+    explicitQuit = true;
+  });
   app.on('window-all-closed', () => { /* Minimize to tray; keep OBS Browser Sources online. */ });
   // NOTE: On Electron 'quit', we intentionally DO NOT terminate the independent Graphics Engine!
 }
