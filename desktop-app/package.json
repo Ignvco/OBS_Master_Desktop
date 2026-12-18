@@ -1,7 +1,7 @@
 {
   "name": "stdq-obs-master-desktop",
   "productName": "Si Te Dijera Que - OBS MASTER",
-  "version": "4.2.0-rc.2",
+  "version": "4.2.0-rc.3",
   "description": "OBS MASTER Desktop - Fase 1 estabilidad y Fase 2 Content Studio premium",
   "private": true,
   "type": "module",

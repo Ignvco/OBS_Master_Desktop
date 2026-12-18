@@ -198,7 +198,7 @@ export const MissionControlSpace: React.FC<MissionControlSpaceProps> = ({
               <span>{episode.rundown.length} bloques planificados</span>
               <span aria-hidden="true">·</span>
               <span className="text-emerald-400 font-semibold flex items-center gap-1">
-                <CheckCircle2 className="w-3.5 h-3.5" /> Estación V5.0 · 4.2.0-rc.2
+                <CheckCircle2 className="w-3.5 h-3.5" /> Estación V5.0 · 4.2.0-rc.3
               </span>
             </div>
           </div>

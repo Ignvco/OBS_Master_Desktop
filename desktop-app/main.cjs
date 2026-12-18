@@ -96,7 +96,7 @@ function showWindow() {
 
 function createWindow() {
   mainWindow = new BrowserWindow({
-    title: 'SI TE DIJERA QUE? | OBS MASTER',
+    title: 'SI TE DIJERA QUE? — OBS MASTER V5.0',
     width: 1540, height: 940, minWidth: 1024, minHeight: 680,
     ...storedWindowBounds(),
     backgroundColor: '#090A0D', show: false, autoHideMenuBar: true,

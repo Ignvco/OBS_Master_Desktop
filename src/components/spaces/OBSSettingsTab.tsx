@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { OBSStatus, OBSConnectionConfig } from '../../types';
-import { obsService, OBSLogEntry } from '../../services/obsWebSocket';
+import { obsService, OBSLogEntry, type OBSCredentialStatus } from '../../services/obsWebSocket';
+import { deriveHandshakePresentation } from '../../utils/obsHandshakeView';
+import { PRODUCT_IDENTITY } from '../../constants/productIdentity';
 import { 
   Server, 
   Wifi, 
@@ -60,7 +62,16 @@ export const OBSSettingsTab: React.FC<OBSSettingsTabProps> = ({
   // Live handshake logs & log filtering
   const [logs, setLogs] = useState<OBSLogEntry[]>(() => obsService.getLogs());
   const [logFilter, setLogFilter] = useState<'all' | 'info' | 'success' | 'warn' | 'error'>('all');
+  const [credentialStatus, setCredentialStatus] = useState<OBSCredentialStatus | null>(null);
   const logsEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    let active = true;
+    void obsService.getCredentialStatus().then((st) => {
+      if (active) setCredentialStatus(st);
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [obsStatus.connected, obsStatus.connectionGeneration]);
 
   // Sync state if external obsConfig changes
   useEffect(() => {
@@ -131,34 +142,10 @@ export const OBSSettingsTab: React.FC<OBSSettingsTabProps> = ({
     }
   };
 
-  // Handshake step pipeline determination
-  const stage = obsStatus.handshakeStage || (obsStatus.connected ? 'authenticated' : 'idle');
-
-  const getStepStatus = (stepIndex: number) => {
-    // 1: Socket Open, 2: Hello (OpCode 0), 3: Identify (OpCode 1), 4: Identified (OpCode 2), 5: Data Sync
-    if (obsStatus.connected) return 'done';
-    if (stage === 'failed') {
-      if (stepIndex === 1) return 'error';
-      return 'idle';
-    }
-    if (stage === 'opening_socket') {
-      if (stepIndex === 1) return 'active';
-      return 'idle';
-    }
-    if (stage === 'received_hello') {
-      if (stepIndex <= 2) return 'done';
-      return 'idle';
-    }
-    if (stage === 'identifying') {
-      if (stepIndex <= 2) return 'done';
-      if (stepIndex === 3) return 'active';
-      return 'idle';
-    }
-    if (stage === 'authenticated') {
-      return 'done';
-    }
-    return 'idle';
-  };
+  // B01-RC2-004 (09F): Evidence-driven 5-stage handshake pipeline (never marks Step 5 done from connected=true alone)
+  const handshakeView = deriveHandshakePresentation(obsStatus);
+  const liveDiagnostics = obsService.getDiagnostics();
+  const getStepStatus = (stepIndex: number) => handshakeView.steps[stepIndex - 1] ?? 'idle';
 
   // Filter logs
   const filteredLogs = logs.filter((l) => {
@@ -187,22 +174,30 @@ export const OBSSettingsTab: React.FC<OBSSettingsTabProps> = ({
 
             <h1 className="text-2xl lg:text-3xl font-extrabold text-white tracking-tight flex items-center gap-3">
               <span>Ajustes de Conexión OBS Studio</span>
-              {obsStatus.connected ? (
-                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 animate-pulse">
+              <span className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border ${
+                handshakeView.badgeTone === 'emerald'
+                  ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30'
+                  : handshakeView.badgeTone === 'sky'
+                  ? 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+                  : handshakeView.badgeTone === 'amber'
+                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+                  : handshakeView.badgeTone === 'rose'
+                  ? 'bg-rose-500/20 text-rose-300 border-rose-500/30'
+                  : 'bg-slate-800 text-slate-400 border-white/10'
+              }`}>
+                {handshakeView.badgeTone === 'emerald' ? (
                   <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
-                  ENLACE ACTIVO (LIVE)
-                </span>
-              ) : obsStatus.connecting || isTesting ? (
-                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                ) : handshakeView.badgeTone === 'sky' || isTesting ? (
                   <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                  NEGOCIANDO HANDSHAKE...
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-slate-800 text-slate-400 border border-white/10">
+                ) : handshakeView.badgeTone === 'amber' ? (
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                ) : handshakeView.badgeTone === 'rose' ? (
+                  <ShieldAlert className="w-3.5 h-3.5" />
+                ) : (
                   <WifiOff className="w-3.5 h-3.5" />
-                  DESCONECTADO
-                </span>
-              )}
+                )}
+                {handshakeView.badgeLabel}
+              </span>
             </h1>
 
             <p className="text-xs lg:text-sm text-slate-300 max-w-2xl leading-relaxed">
@@ -447,28 +442,34 @@ export const OBSSettingsTab: React.FC<OBSSettingsTabProps> = ({
             );
           })()}
 
-          {/* Step 5: Data Sync & Telemetry */}
+          {/* Step 5: Operational State Reconciliation */}
           {(() => {
             const st = getStepStatus(5);
             return (
               <div className={`p-4 rounded-2xl border transition-all ${
-                st === 'done' 
+                st === 'done'
                   ? 'bg-emerald-950/20 border-emerald-500/40 text-emerald-300'
+                  : st === 'active'
+                  ? 'bg-sky-950/30 border-sky-500/50 text-sky-300 animate-pulse'
+                  : st === 'degraded'
+                  ? 'bg-amber-950/30 border-amber-500/50 text-amber-300'
                   : 'bg-white/[0.02] border-white/5 text-slate-400'
               }`}>
                 <div className="flex items-center justify-between mb-2">
                   <span className="text-[10px] font-bold uppercase tracking-wider font-mono">Paso 5</span>
                   {st === 'done' ? <CheckCircle2 className="w-4 h-4 text-emerald-400" /> :
+                   st === 'active' ? <RefreshCw className="w-4 h-4 text-sky-400 animate-spin" /> :
+                   st === 'degraded' ? <AlertTriangle className="w-4 h-4 text-amber-400" /> :
                    <Layers className="w-4 h-4 text-slate-500" />}
                 </div>
-                <h3 className="text-xs font-bold text-white">Sincronización</h3>
+                <h3 className="text-xs font-bold text-white">Reconciliación Operativa</h3>
                 <p className="text-[11px] text-slate-400 mt-1 leading-snug">
-                  Carga de escenas, fuentes, estado VirtualCam y telemetría a 60 FPS.
+                  Reconciliación de escenas, fuentes, Program/Preview y telemetría operativa en tiempo real.
                 </p>
                 <div className="mt-3 pt-2 border-t border-white/5 flex items-center justify-between text-[10px] font-mono">
-                  <span>RPC & Telemetry</span>
-                  <span className={st === 'done' ? 'text-emerald-400 font-bold' : ''}>
-                    {st === 'done' ? 'Activo' : 'Pendiente'}
+                  <span>{liveDiagnostics.incompleteContainers.length > 0 ? `Falta: ${liveDiagnostics.incompleteContainers[0]}` : 'Estado OBS'}</span>
+                  <span className={st === 'done' ? 'text-emerald-400 font-bold' : st === 'degraded' ? 'text-amber-300 font-bold' : ''}>
+                    {st === 'done' ? 'Verificado' : st === 'active' ? 'Sincronizando' : st === 'degraded' ? 'Degradado' : 'Pendiente'}
                   </span>
                 </div>
               </div>
@@ -622,7 +623,11 @@ export const OBSSettingsTab: React.FC<OBSSettingsTabProps> = ({
                   </label>
                   {password ? (
                     <span className="text-[11px] text-purple-300 flex items-center gap-1 font-semibold">
-                      <Lock className="w-3 h-3" /> Hash SHA-256 habilitado
+                      <Lock className="w-3 h-3" /> Hash SHA-256 listo para guardar
+                    </span>
+                  ) : credentialStatus?.hasPassword ? (
+                    <span className="text-[11px] text-emerald-300 flex items-center gap-1 font-semibold">
+                      <ShieldCheck className="w-3 h-3" /> Credencial segura almacenada ({credentialStatus.backend || credentialStatus.storageMode})
                     </span>
                   ) : (
                     <span className="text-[11px] text-slate-400 flex items-center gap-1">
@@ -797,30 +802,21 @@ export const OBSSettingsTab: React.FC<OBSSettingsTabProps> = ({
             </div>
           </div>
 
-          {/* Download Package Card for Local Machine */}
+          {/* Runtime Identity & Security Posture Card (replaces obsolete v3.0.1 ZIP download — B01-RC2-005) */}
           <div className="rounded-3xl p-6 glass-panel border border-white/10 bg-gradient-to-br from-[#121622] via-[#0E1119] to-[#0A0C10] shadow-xl space-y-3.5">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-bold text-white flex items-center gap-2">
-                <Download className="w-4 h-4 text-sky-400" />
-                <span>Instalar en Máquina Local</span>
+                <ShieldCheck className="w-4 h-4 text-sky-400" />
+                <span>{PRODUCT_IDENTITY.commercialName}</span>
               </h2>
               <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30">
-                v3.0.1 ZIP
+                {PRODUCT_IDENTITY.technicalVersion}
               </span>
             </div>
 
             <p className="text-xs text-slate-300 leading-relaxed">
-              Descarga el paquete completo listo para descomprimir y ejecutar en tu PC. Incluye dependencias resueltas, <code>.npmrc</code> sin conflictos <code>ERESOLVE</code> y conexión real a OBS.
+              {PRODUCT_IDENTITY.edition}. Motor gráfico independiente en <code>127.0.0.1:3000</code>, almacenamiento seguro de credenciales y reconciliación operativa en vivo con OBS WebSocket v5.
             </p>
-
-            <a
-              href="/OBS-Master-v3.0.1.zip"
-              download="OBS-Master-v3.0.1.zip"
-              className="w-full py-2.5 px-4 rounded-xl font-bold text-xs bg-gradient-to-r from-sky-400 to-blue-500 hover:from-sky-300 hover:to-blue-400 text-slate-950 flex items-center justify-center gap-2 transition-all shadow-lg shadow-sky-500/20 active:scale-95"
-            >
-              <Download className="w-4 h-4 text-slate-950" />
-              <span>Descargar OBS-Master-v3.0.1.zip</span>
-            </a>
           </div>
         </div>
       </div>

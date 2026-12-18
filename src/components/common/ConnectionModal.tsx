@@ -14,7 +14,8 @@ import {
   Key,
   ExternalLink
 } from 'lucide-react';
-import { obsService } from '../../services/obsWebSocket';
+import { obsService, type OBSSyncOutcome } from '../../services/obsWebSocket';
+import { deriveHandshakePresentation } from '../../utils/obsHandshakeView';
 import { OBSStatus, OBSConnectionConfig } from '../../types';
 
 interface ConnectionModalProps {
@@ -38,7 +39,10 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
   const [autoConnect, setAutoConnect] = useState(config.autoConnect ?? true);
   const [useSsl, setUseSsl] = useState(config.useSsl ?? false);
   const [isTesting, setIsTesting] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [syncFeedback, setSyncFeedback] = useState<OBSSyncOutcome | null>(null);
   const [logs, setLogs] = useState(obsService.logs);
+  const handshakeView = deriveHandshakePresentation(status);
 
   const isHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
   const computedUrl = (host.startsWith('ws://') || host.startsWith('wss://'))
@@ -72,7 +76,13 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
   };
 
   const handleSyncScenes = async () => {
-    await obsService.syncWithOBS();
+    setIsSyncing(true);
+    try {
+      const outcome = await obsService.syncWithOBS();
+      setSyncFeedback(outcome);
+    } finally {
+      setIsSyncing(false);
+    }
   };
 
   return (
@@ -207,22 +217,48 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
             )}
           </div>
 
-          {/* Connected OBS Telemetry & Scenes Inspection */}
+          {/* Connected OBS Telemetry & Scenes Inspection (B01-RC2-004: distinguishes READY vs SYNCHRONIZING vs DEGRADED) */}
           {status.connected && (
-            <div className="p-4 rounded-xl bg-emerald-950/20 border border-emerald-500/30 space-y-3">
+            <div className={`p-4 rounded-xl border space-y-3 ${
+              handshakeView.liveBannerTone === 'emerald'
+                ? 'bg-emerald-950/20 border-emerald-500/30'
+                : handshakeView.liveBannerTone === 'sky'
+                ? 'bg-sky-950/20 border-sky-500/30'
+                : 'bg-amber-950/20 border-amber-500/30'
+            }`}>
               <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2 text-emerald-400 text-xs font-bold">
-                  <Check className="w-4 h-4" />
-                  <span>OBS Studio Sincronizado en Vivo</span>
+                <div className={`flex items-center gap-2 text-xs font-bold ${
+                  handshakeView.liveBannerTone === 'emerald'
+                    ? 'text-emerald-400'
+                    : handshakeView.liveBannerTone === 'sky'
+                    ? 'text-sky-300'
+                    : 'text-amber-300'
+                }`}>
+                  {handshakeView.liveBannerTone === 'emerald' ? <Check className="w-4 h-4" /> :
+                   handshakeView.liveBannerTone === 'sky' ? <RefreshCw className="w-4 h-4 animate-spin" /> :
+                   <AlertTriangle className="w-4 h-4" />}
+                  <span>{handshakeView.liveBannerLabel}</span>
                 </div>
                 <button
                   onClick={handleSyncScenes}
-                  className="text-[11px] font-bold text-white px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 flex items-center gap-1.5 transition-colors"
+                  disabled={isSyncing}
+                  className="text-[11px] font-bold text-white px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 disabled:opacity-60 border border-emerald-500/40 flex items-center gap-1.5 transition-colors"
                 >
-                  <RefreshCw className="w-3 h-3" />
-                  <span>Sincronizar Escenas</span>
+                  <RefreshCw className={`w-3 h-3 ${isSyncing ? 'animate-spin' : ''}`} />
+                  <span>{isSyncing ? 'Sincronizando...' : 'Sincronizar Escenas'}</span>
                 </button>
               </div>
+              {syncFeedback && (
+                <div className={`text-[11px] font-mono px-2.5 py-1.5 rounded-lg border ${
+                  syncFeedback.ok
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                    : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                }`}>
+                  {syncFeedback.ok
+                    ? `Sync OK (${syncFeedback.durationMs} ms · gen #${syncFeedback.generation} · Program: ${syncFeedback.programScene} · ${syncFeedback.sceneCount} escenas)`
+                    : `Sync ${syncFeedback.connectionState} (${syncFeedback.durationMs} ms · gen #${syncFeedback.generation}): ${syncFeedback.error || syncFeedback.incompleteContainers.join(', ')}`}
+                </div>
+              )}
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
                 <div className="p-2.5 rounded-lg bg-black/40 border border-white/5">
