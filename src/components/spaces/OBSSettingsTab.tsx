@@ -295,21 +295,21 @@ export const OBSSettingsTab: React.FC<OBSSettingsTabProps> = ({
 
           <div className="flex items-center gap-2">
             <span className="text-xs text-slate-400 font-mono">Estado:</span>
-            {obsStatus.connected ? (
-              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 flex items-center gap-1">
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                Handshake Completado
-              </span>
-            ) : stage === 'failed' ? (
-              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-500/20 text-rose-400 border border-rose-500/30 flex items-center gap-1">
-                <AlertTriangle className="w-3.5 h-3.5" />
-                Falló ({obsStatus.lastError || 'Rechazado'})
-              </span>
-            ) : (
-              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-white/10 text-slate-300 border border-white/10">
-                En espera de inicio
-              </span>
-            )}
+            <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border flex items-center gap-1 ${
+              handshakeView.badgeTone === 'emerald'
+                ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30'
+                : handshakeView.badgeTone === 'sky'
+                ? 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+                : handshakeView.badgeTone === 'amber'
+                ? 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+                : handshakeView.badgeTone === 'rose'
+                ? 'bg-rose-500/20 text-rose-400 border-rose-500/30'
+                : 'bg-white/10 text-slate-300 border-white/10'
+            }`}>
+              {handshakeView.badgeTone === 'emerald' ? <CheckCircle2 className="w-3.5 h-3.5" /> :
+               handshakeView.badgeTone === 'rose' || handshakeView.badgeTone === 'amber' ? <AlertTriangle className="w-3.5 h-3.5" /> : null}
+              {handshakeView.badgeLabel}
+            </span>
           </div>
         </div>
 
