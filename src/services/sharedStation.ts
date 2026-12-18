@@ -36,6 +36,29 @@ export class RevisionConflictError extends Error {
   }
 }
 
+export interface ObsVisibilityReportPayload {
+  visibilityState: 'OBS_VISIBILITY_CONFIRMED' | 'OBS_VISIBILITY_UNKNOWN';
+  obsConnected: boolean;
+  clientSessionId?: string;
+  clientSessionStartedAt?: number;
+  connectionGeneration: number;
+  sequence?: number;
+  reason?: string;
+  programScene?: string | null;
+  verifiedSourceCount?: number | null;
+  reconciled?: boolean;
+}
+
+export interface ObsVisibilityReportResult {
+  ok: boolean;
+  httpStatus: number;
+  code?: string;
+  error?: string;
+  superseded?: boolean;
+  attempts: number;
+  state?: Record<string, unknown>;
+}
+
 /**
  * Single local origin is served on 127.0.0.1:3000; OBS Browser Sources receive updates
  * from the independent Graphics Engine, not from isolated localStorage partitions.
@@ -43,6 +66,8 @@ export class RevisionConflictError extends Error {
 export class SharedStation {
   /** Serialize writes: a slow old PATCH must never overwrite a newer edit. */
   private static writeQueue: Promise<unknown> = Promise.resolve();
+  private static visibilityQueue: Promise<unknown> = Promise.resolve();
+  private static latestVisibilityTicket = 0;
   private static lastRevision: number | null = null;
   private static lastEpoch: string | null = null;
   private static hasUnreconciledConflict = false;
@@ -194,25 +219,84 @@ export class SharedStation {
     return operation;
   }
 
-  static async reportObsVisibility(update: {
-    visibilityState: 'OBS_VISIBILITY_CONFIRMED' | 'OBS_VISIBILITY_UNKNOWN';
-    obsConnected: boolean;
-    connectionGeneration: number;
-    reason?: string;
-    programScene?: string | null;
-    verifiedSourceCount?: number | null;
-    reconciled?: boolean;
-  }): Promise<void> {
-    // B01-GRD-001: Dedicated operational visibility endpoint; NEVER mutates published content or lastRevision.
-    const response = await fetch('/api/station/obs-visibility', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(update),
-      keepalive: true,
+  static reportObsVisibility(
+    update: ObsVisibilityReportPayload,
+    options?: { useKeepalive?: boolean; maxAttempts?: number; retryDelaysMs?: number[] },
+  ): Promise<ObsVisibilityReportResult> {
+    // B01-RC2-001 & B01-RC2-003 (09F):
+    // - Never use keepalive:true for normal runtime calls (avoids Chromium's 64 KB keepalive quota).
+    // - Serialize through a latest-wins queue so out-of-order responses or stale retries never overwrite newer state.
+    // - Bounded retries (default 3) for transient engine errors; abort immediately if superseded or rejected (4xx/409).
+    // - Return full structured result (NEVER silently swallow 409 or network errors).
+    const ticket = ++this.latestVisibilityTicket;
+    const useKeepalive = Boolean(options?.useKeepalive);
+    const maxAttempts = Math.max(1, options?.maxAttempts ?? (useKeepalive ? 1 : 3));
+    const retryDelays = options?.retryDelaysMs ?? [150, 350];
+
+    const operation = this.visibilityQueue.then(async (): Promise<ObsVisibilityReportResult> => {
+      if (ticket < this.latestVisibilityTicket) {
+        return { ok: false, httpStatus: 0, code: 'SUPERSEDED', superseded: true, attempts: 0 };
+      }
+
+      let lastResult: ObsVisibilityReportResult = {
+        ok: false,
+        httpStatus: 0,
+        code: 'NETWORK_ERROR',
+        error: 'Sin respuesta del motor gráfico',
+        attempts: 0,
+      };
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        if (ticket < this.latestVisibilityTicket) {
+          return { ok: false, httpStatus: 0, code: 'SUPERSEDED', superseded: true, attempts: attempt - 1 };
+        }
+        try {
+          const response = await fetch('/api/station/obs-visibility', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(update),
+            ...(useKeepalive ? { keepalive: true } : {}),
+          });
+          const body = typeof response.json === 'function' ? await response.json().catch(() => null) : null;
+          if (response.ok) {
+            return {
+              ok: true,
+              httpStatus: response.status,
+              attempts: attempt,
+              state: body ?? undefined,
+            };
+          }
+          lastResult = {
+            ok: false,
+            httpStatus: response.status,
+            code: typeof body?.code === 'string' ? body.code : `HTTP_${response.status}`,
+            error: typeof body?.error === 'string' ? body.error : `Error HTTP ${response.status}`,
+            attempts: attempt,
+          };
+          // Do NOT retry deterministic 4xx rejections (400/403/409); report explicitly to caller
+          if (response.status >= 400 && response.status < 500) {
+            return lastResult;
+          }
+        } catch (err: any) {
+          lastResult = {
+            ok: false,
+            httpStatus: 0,
+            code: 'FETCH_ERROR',
+            error: err instanceof Error ? err.message : String(err),
+            attempts: attempt,
+          };
+        }
+
+        if (attempt < maxAttempts) {
+          const delay = retryDelays[Math.min(attempt - 1, retryDelays.length - 1)] ?? 200;
+          await new Promise((r) => setTimeout(r, delay));
+        }
+      }
+      return lastResult;
     });
-    if (!response.ok && response.status !== 409) {
-      throw new Error(`No se pudo actualizar estado de visibilidad OBS (${response.status})`);
-    }
+
+    this.visibilityQueue = operation.catch(() => undefined);
+    return operation;
   }
 
   static publishGraphic(id: string) {

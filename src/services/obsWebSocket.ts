@@ -61,10 +61,43 @@ export interface OBSCommandDispatchResult<T = any> {
   error?: string;
 }
 
+export interface OBSSyncOutcome {
+  ok: boolean;
+  generation: number;
+  clientSessionId: string;
+  connectionState: OBSConnectionState;
+  graphComplete: boolean;
+  programScene: string;
+  sceneCount: number;
+  incompleteContainers: string[];
+  optionalWarnings: string[];
+  rpcErrorCount: number;
+  durationMs: number;
+  error?: string;
+}
+
+export interface OBSVisibilitySyncRecord {
+  ok: boolean;
+  httpStatus: number;
+  code?: string;
+  error?: string;
+  superseded?: boolean;
+  visibilityState: 'OBS_VISIBILITY_CONFIRMED' | 'OBS_VISIBILITY_UNKNOWN';
+  obsConnected: boolean;
+  clientSessionId: string;
+  generation: number;
+  sequence: number;
+  reason: string;
+  attempts: number;
+  at: string;
+}
+
 export interface OBSCommunicationDiagnostics {
   connectionState: OBSConnectionState;
   connectionGeneration: number;
   connectionId: string | null;
+  clientSessionId: string;
+  clientSessionStartedAt: number;
   protocolVersion: number | null;
   obsVersion: string | null;
   obsWebSocketVersion: string | null;
@@ -74,6 +107,8 @@ export interface OBSCommunicationDiagnostics {
   operationallyReady: boolean;
   connectedAt: string | null;
   lastSuccessfulRequestAt: string | null;
+  lastFullReconciledAt: string | null;
+  lastCriticalStateVerifiedAt: string | null;
   lastEventAt: string | null;
   pendingRequests: number;
   requestLatencyMs: number | null;
@@ -82,10 +117,14 @@ export interface OBSCommunicationDiagnostics {
   stateFreshnessMs: number | null;
   stateRevision: number;
   graphComplete: boolean;
+  incompleteContainers: string[];
+  optionalWarnings: string[];
   transitionInProgress: boolean;
   lastErrorCode: string | null;
   credentialStorageMode: OBSCredentialStatus['storageMode'];
   credentialBackend: string;
+  lastVisibilitySync: OBSVisibilitySyncRecord | null;
+  lastSyncOutcome: OBSSyncOutcome | null;
   lastCommandOutcome: {
     requestType: string;
     outcome: OBSCommandOutcome;
@@ -98,6 +137,8 @@ export interface OBSClientOptions {
   authTimeoutMs?: number;
   requestTimeoutMs?: number;
   statsPollIntervalMs?: number;
+  criticalVerifyIntervalMs?: number;
+  fullResyncIntervalMs?: number;
   reconnectBaseDelayMs?: number;
   reconnectMaxDelayMs?: number;
   circuitBreakerThreshold?: number;
@@ -147,7 +188,10 @@ export class OBSWebSocketService {
   private readonly credentials: OBSCredentialManager;
 
   private ws: WebSocket | null = null;
+  private readonly clientSessionId = generateId('obs-sess');
+  private readonly clientSessionStartedAt = Date.now();
   private activeGeneration = 0;
+  private visibilitySequence = 0;
   private activeConnectionId: string | null = null;
   private connectionState: OBSConnectionState = 'DISCONNECTED';
 
@@ -169,7 +213,7 @@ export class OBSWebSocketService {
 
   // Single-flight guards (prevent overlapping polling & concurrent resync races)
   private statsInFlight = false;
-  private syncInFlight: Promise<void> | null = null;
+  private syncInFlight: Promise<OBSSyncOutcome> | null = null;
   private bufferedEventsDuringSync: Array<{ eventType: string; eventData: any }> = [];
 
   // Reconciled operational graph & diagnostics timestamps
@@ -181,9 +225,13 @@ export class OBSWebSocketService {
   private streamReconnecting = false;
   private connectedAtMs: number | null = null;
   private lastSuccessfulRequestAtMs: number | null = null;
+  private lastFullReconciledAtMs: number | null = null;
+  private lastCriticalVerifyAtMs: number | null = null;
   private lastEventAtMs: number | null = null;
   private lastRequestLatencyMs: number | null = null;
   private lastErrorCode: string | null = null;
+  private lastVisibilitySync: OBSVisibilitySyncRecord | null = null;
+  private lastSyncOutcome: OBSSyncOutcome | null = null;
   private lastCommandOutcome: { requestType: string; outcome: OBSCommandOutcome; at: string } | null = null;
   private uncertainCommands = new Set<string>();
 
@@ -241,6 +289,8 @@ export class OBSWebSocketService {
       authTimeoutMs: options?.authTimeoutMs ?? 5000,
       requestTimeoutMs: options?.requestTimeoutMs ?? 5000,
       statsPollIntervalMs: options?.statsPollIntervalMs ?? 1500,
+      criticalVerifyIntervalMs: options?.criticalVerifyIntervalMs ?? 5000,
+      fullResyncIntervalMs: options?.fullResyncIntervalMs ?? 60_000,
       reconnectBaseDelayMs: options?.reconnectBaseDelayMs ?? 1000,
       reconnectMaxDelayMs: options?.reconnectMaxDelayMs ?? 30000,
       circuitBreakerThreshold: options?.circuitBreakerThreshold ?? 6,
@@ -347,13 +397,40 @@ export class OBSWebSocketService {
     return await this.credentials.clearPassword();
   }
 
+  public getClientSessionIdentity(): { clientSessionId: string; clientSessionStartedAt: number } {
+    return {
+      clientSessionId: this.clientSessionId,
+      clientSessionStartedAt: this.clientSessionStartedAt,
+    };
+  }
+
+  public nextVisibilitySequence(): number {
+    return ++this.visibilitySequence;
+  }
+
+  public recordVisibilitySyncResult(record: OBSVisibilitySyncRecord): void {
+    this.lastVisibilitySync = { ...record };
+    if (!record.ok && !record.superseded) {
+      this.addLog(
+        'warn',
+        `Sincronización de visibilidad con motor rechazada/fallida (gen #${record.generation}, seq #${record.sequence}, HTTP ${record.httpStatus}, ${record.code ?? 'ERROR'}): ${record.error ?? record.reason}`,
+      );
+    }
+  }
+
   public getDiagnostics(): OBSCommunicationDiagnostics {
     const cred = this.credentials.getCachedStatus();
     const now = Date.now();
+    const verifiedAt =
+      this.graph.synchronized && !this.graph.stale && this.graph.graphComplete
+        ? (this.lastCriticalVerifyAtMs ?? this.graph.syncedAt)
+        : null;
     return {
       connectionState: this.connectionState,
       connectionGeneration: this.activeGeneration,
       connectionId: this.activeConnectionId,
+      clientSessionId: this.clientSessionId,
+      clientSessionStartedAt: this.clientSessionStartedAt,
       protocolVersion: this.status.rpcVersion ?? null,
       obsVersion: this.graph.obsVersion ?? this.status.obsVersion ?? null,
       obsWebSocketVersion: this.status.obsWebSocketVersion ?? null,
@@ -363,18 +440,24 @@ export class OBSWebSocketService {
       operationallyReady: Boolean(this.status.operationallyReady),
       connectedAt: this.connectedAtMs ? new Date(this.connectedAtMs).toISOString() : null,
       lastSuccessfulRequestAt: this.lastSuccessfulRequestAtMs ? new Date(this.lastSuccessfulRequestAtMs).toISOString() : null,
+      lastFullReconciledAt: this.lastFullReconciledAtMs ? new Date(this.lastFullReconciledAtMs).toISOString() : null,
+      lastCriticalStateVerifiedAt: this.lastCriticalVerifyAtMs ? new Date(this.lastCriticalVerifyAtMs).toISOString() : null,
       lastEventAt: this.lastEventAtMs ? new Date(this.lastEventAtMs).toISOString() : null,
       pendingRequests: this.pendingRequests.size,
       requestLatencyMs: this.lastRequestLatencyMs,
       reconnectAttempts: this.reconnectAttempts,
       circuitOpenUntil: this.circuitOpenUntilMs ? new Date(this.circuitOpenUntilMs).toISOString() : null,
-      stateFreshnessMs: this.graph.syncedAt !== null ? Math.max(0, now - this.graph.syncedAt) : null,
+      stateFreshnessMs: verifiedAt !== null ? Math.max(0, now - verifiedAt) : null,
       stateRevision: this.graph.revision,
       graphComplete: this.graph.graphComplete,
+      incompleteContainers: [...this.graph.incompleteContainers],
+      optionalWarnings: [...(this.graph.optionalWarnings ?? [])],
       transitionInProgress: this.graph.transitionInProgress,
       lastErrorCode: this.lastErrorCode,
       credentialStorageMode: cred.storageMode,
       credentialBackend: cred.backend,
+      lastVisibilitySync: this.lastVisibilitySync ? { ...this.lastVisibilitySync } : null,
+      lastSyncOutcome: this.lastSyncOutcome ? { ...this.lastSyncOutcome } : null,
       lastCommandOutcome: this.lastCommandOutcome ? { ...this.lastCommandOutcome } : null,
     };
   }
@@ -642,12 +725,16 @@ export class OBSWebSocketService {
 
     this.rejectAllPendingRequests('Conexión OBS reemplazada por nueva sesión.', true);
     this.graph = createEmptyReconciledGraph(generation);
+    this.lastFullReconciledAtMs = null;
+    this.lastCriticalVerifyAtMs = null;
     this.bitrateEngine.reset('Nueva generación WebSocket');
     this.frameHealthEngine.reset();
     this.audioHealthEngine.reset();
     this.streamReconnecting = false;
-    this.notifyGuardianInvalidate('obs_new_connection_generation');
+    // B01-RC2-001 (09F): Transition state FIRST so status.connectionGeneration === generation
+    // BEFORE notifyGuardianInvalidate fires to SharedStation.reportObsVisibility.
     this.transitionState('CONNECTING', null, null);
+    this.notifyGuardianInvalidate('obs_new_connection_generation');
 
     const targetUrl = this.getTargetUrl();
     const isHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
@@ -1320,12 +1407,28 @@ export class OBSWebSocketService {
     return uniqueNames;
   }
 
-  public async syncWithOBS(expectedGeneration?: number): Promise<void> {
+  public async syncWithOBS(expectedGeneration?: number): Promise<OBSSyncOutcome> {
     const generation = expectedGeneration ?? this.activeGeneration;
-    if (generation !== this.activeGeneration) return;
+    if (generation !== this.activeGeneration) {
+      return {
+        ok: false,
+        generation,
+        clientSessionId: this.clientSessionId,
+        connectionState: this.connectionState,
+        graphComplete: false,
+        programScene: this.graph.currentProgramScene,
+        sceneCount: this.graph.scenes.length,
+        incompleteContainers: [...this.graph.incompleteContainers],
+        optionalWarnings: [...(this.graph.optionalWarnings ?? [])],
+        rpcErrorCount: 0,
+        durationMs: 0,
+        error: 'Generación OBS obsoleta',
+      };
+    }
     if (this.syncInFlight) return await this.syncInFlight;
 
-    const task = (async () => {
+    const syncStartMono = nowMonotonicMs();
+    const task: Promise<OBSSyncOutcome> = (async () => {
       if (this.connectionState === 'IDENTIFIED' || this.connectionState === 'READY' || this.connectionState === 'DEGRADED') {
         this.transitionState('SYNCHRONIZING', null, null);
       }
@@ -1349,7 +1452,22 @@ export class OBSWebSocketService {
           () => generation === this.activeGeneration,
         );
 
-        if (generation !== this.activeGeneration) return;
+        if (generation !== this.activeGeneration) {
+          return {
+            ok: false,
+            generation,
+            clientSessionId: this.clientSessionId,
+            connectionState: this.connectionState,
+            graphComplete: false,
+            programScene: '',
+            sceneCount: 0,
+            incompleteContainers: [],
+            optionalWarnings: [],
+            rpcErrorCount: 0,
+            durationMs: Math.max(0, Math.round(nowMonotonicMs() - syncStartMono)),
+            error: 'Sesión OBS reemplazada durante la reconciliación',
+          };
+        }
 
         this.graph = reconciled;
         if (reconciled.obsVersion) this.status.obsVersion = reconciled.obsVersion;
@@ -1366,30 +1484,111 @@ export class OBSWebSocketService {
         // Clear uncertain command flags ONLY after authoritative state reconciliation completes
         this.uncertainCommands.clear();
 
-        await this.queryStats(generation);
-        if (generation !== this.activeGeneration) return;
+        if (reconciled.graphComplete && reconciled.syncedAt !== null) {
+          this.lastFullReconciledAtMs = reconciled.syncedAt;
+          this.lastCriticalVerifyAtMs = reconciled.syncedAt;
+        } else {
+          this.lastCriticalVerifyAtMs = null;
+        }
 
-        this.transitionState(reconciled.graphComplete ? 'READY' : 'DEGRADED', null, reconciled.graphComplete ? null : 'OBS_GRAPH_INCOMPLETE');
+        await this.queryStats(generation);
+        if (generation !== this.activeGeneration) {
+          return {
+            ok: false,
+            generation,
+            clientSessionId: this.clientSessionId,
+            connectionState: this.connectionState,
+            graphComplete: false,
+            programScene: '',
+            sceneCount: 0,
+            incompleteContainers: [],
+            optionalWarnings: [],
+            rpcErrorCount: 0,
+            durationMs: Math.max(0, Math.round(nowMonotonicMs() - syncStartMono)),
+            error: 'Sesión OBS reemplazada tras queryStats',
+          };
+        }
+
+        const durationMs = Math.max(0, Math.round(nowMonotonicMs() - syncStartMono));
+        const outcome: OBSSyncOutcome = {
+          ok: reconciled.graphComplete,
+          generation,
+          clientSessionId: this.clientSessionId,
+          connectionState: reconciled.graphComplete ? 'READY' : 'DEGRADED',
+          graphComplete: reconciled.graphComplete,
+          programScene: reconciled.currentProgramScene,
+          sceneCount: reconciled.scenes.length,
+          incompleteContainers: [...reconciled.incompleteContainers],
+          optionalWarnings: [...(reconciled.optionalWarnings ?? [])],
+          rpcErrorCount: reconciled.rpcErrors?.length ?? 0,
+          durationMs,
+          ...(reconciled.graphComplete ? {} : { error: `Reconciliación incompleta: ${reconciled.incompleteContainers.join(', ') || 'sin escena Program'}` }),
+        };
+        this.lastSyncOutcome = outcome;
+
+        if (reconciled.graphComplete) {
+          const warnNote = outcome.optionalWarnings.length > 0 ? ` (opcionales N/D: ${outcome.optionalWarnings.join(', ')})` : '';
+          this.addLog('success', `Reconciliación OBS completa en ${durationMs} ms (gen #${generation}, Program="${reconciled.currentProgramScene}", ${reconciled.scenes.length} escenas)${warnNote}.`);
+        } else {
+          this.addLog('warn', `Reconciliación OBS incompleta en ${durationMs} ms (gen #${generation}, contenedores pendientes: ${reconciled.incompleteContainers.join(', ') || 'Program vacío'}).`);
+        }
+
+        this.transitionState(reconciled.graphComplete ? 'READY' : 'DEGRADED', outcome.error ?? null, reconciled.graphComplete ? null : 'OBS_GRAPH_INCOMPLETE');
+        return outcome;
       } catch (err: any) {
-        if (generation !== this.activeGeneration) return;
+        const durationMs = Math.max(0, Math.round(nowMonotonicMs() - syncStartMono));
+        const errMsg = err?.message || 'error';
+        if (generation !== this.activeGeneration) {
+          return {
+            ok: false,
+            generation,
+            clientSessionId: this.clientSessionId,
+            connectionState: this.connectionState,
+            graphComplete: false,
+            programScene: '',
+            sceneCount: 0,
+            incompleteContainers: [],
+            optionalWarnings: [],
+            rpcErrorCount: 1,
+            durationMs,
+            error: errMsg,
+          };
+        }
         this.graph.stale = true;
         this.graph.synchronized = false;
-        this.notifyGuardianInvalidate('obs_socket_closed');
-        this.addLog('warn', `Reconciliación OBS incompleta: ${err?.message || 'error'}`);
+        this.lastCriticalVerifyAtMs = null;
+        const outcome: OBSSyncOutcome = {
+          ok: false,
+          generation,
+          clientSessionId: this.clientSessionId,
+          connectionState: this.status.authenticated ? 'DEGRADED' : this.connectionState,
+          graphComplete: false,
+          programScene: this.graph.currentProgramScene,
+          sceneCount: this.graph.scenes.length,
+          incompleteContainers: [...this.graph.incompleteContainers],
+          optionalWarnings: [...(this.graph.optionalWarnings ?? [])],
+          rpcErrorCount: 1,
+          durationMs,
+          error: errMsg,
+        };
+        this.lastSyncOutcome = outcome;
         if (this.status.authenticated) {
-          this.transitionState('DEGRADED', `Sincronización OBS incompleta: ${err?.message || 'error'}`, 'OBS_SYNC_FAILED');
+          this.transitionState('DEGRADED', `Sincronización OBS incompleta: ${errMsg}`, 'OBS_SYNC_FAILED');
         }
+        this.notifyGuardianInvalidate('obs_sync_failed');
+        this.addLog('warn', `Reconciliación OBS fallida en ${durationMs} ms (gen #${generation}): ${errMsg}`);
+        return outcome;
       }
     })();
 
     this.syncInFlight = task;
     try {
-      await task;
+      return await task;
     } finally {
       if (this.syncInFlight === task) {
         this.syncInFlight = null;
       }
-      // 09D.2 — Notify reconciled ONLY when the active generation reached full READY + synchronized + complete graph.
+      // 09D.2 / 09F — Notify reconciled ONLY when the active generation reached full READY + synchronized + complete graph.
       if (
         generation === this.activeGeneration
         && this.connectionState === 'READY'
@@ -1533,6 +1732,41 @@ export class OBSWebSocketService {
             );
           } catch {
             // Optional audio input query error ignored safely
+          }
+        }
+      }
+
+      // B01-RC2-002 (09F): Bounded real-RPC operational freshness verification for stable sessions.
+      // Never fakes syncedAt from TCP/ping alone; verifies GetCurrentProgramScene + valid GetStreamStatus
+      // against the reconciled graph. Any unexpected Program scene drift immediately invalidates & resyncs.
+      const wallNow = Date.now();
+      if (
+        this.connectionState === 'READY'
+        && this.graph.synchronized
+        && !this.graph.stale
+        && this.graph.graphComplete
+        && !this.syncInFlight
+        && streamParsed !== null
+      ) {
+        const lastVerify = this.lastCriticalVerifyAtMs ?? this.graph.syncedAt ?? 0;
+        const lastFull = this.lastFullReconciledAtMs ?? this.graph.syncedAt ?? 0;
+        if (wallNow - lastFull >= this.opts.fullResyncIntervalMs) {
+          // Periodic conservative full graph re-reconciliation over long broadcasts (single-flight)
+          void this.syncWithOBS(generation);
+        } else if (wallNow - lastVerify >= this.opts.criticalVerifyIntervalMs) {
+          try {
+            const progRes = await this.sendRequest<{ currentProgramSceneName?: string }>('GetCurrentProgramScene');
+            if (generation !== this.activeGeneration) return;
+            const liveProgram = typeof progRes?.currentProgramSceneName === 'string' ? progRes.currentProgramSceneName : '';
+            if (liveProgram && liveProgram === this.graph.currentProgramScene) {
+              const verifiedAt = Date.now();
+              this.lastCriticalVerifyAtMs = verifiedAt;
+              this.graph.syncedAt = verifiedAt;
+            } else if (liveProgram && liveProgram !== this.graph.currentProgramScene) {
+              this.invalidateAndScheduleResync(generation, 'ProgramSceneDriftDetected');
+            }
+          } catch {
+            // Verification failed: intentionally do NOT refresh syncedAt so Guardian falls back to STATE_UNKNOWN safely
           }
         }
       }

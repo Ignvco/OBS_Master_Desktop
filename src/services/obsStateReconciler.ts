@@ -45,6 +45,10 @@ export interface ReconciledSceneGraph {
   groupItems: Record<string, ReconciledSceneItem[]>;
   /** Set of scene names whose item fetch failed, forcing UNKNOWN on queries. */
   incompleteContainers: string[];
+  /** Non-critical optional capabilities unavailable on host OBS (e.g., virtualCamStatus without v4l2loopback). */
+  optionalWarnings?: string[];
+  /** Structured RPC failure diagnostics (never contains secrets). */
+  rpcErrors?: Array<{ rpc: string; target?: string; message: string }>;
 }
 
 export interface OBSGraphFetcher {
@@ -86,6 +90,8 @@ export function createEmptyReconciledGraph(generation = 0): ReconciledSceneGraph
     detailedByScene: {},
     groupItems: {},
     incompleteContainers: [],
+    optionalWarnings: [],
+    rpcErrors: [],
   };
 }
 
@@ -100,6 +106,8 @@ export async function reconcileOBSGraph(
   isCurrentGeneration: () => boolean = () => true,
 ): Promise<ReconciledSceneGraph> {
   const incompleteContainers: string[] = [];
+  const optionalWarnings: string[] = [];
+  const rpcErrors: Array<{ rpc: string; target?: string; message: string }> = [];
   const rawSceneItems = new Map<string, any[]>();
   const rawGroupItems = new Map<string, any[]>();
   const inputUrlCache = new Map<string, Promise<string | undefined>>();
@@ -145,8 +153,9 @@ export async function reconcileOBSGraph(
       } else {
         incompleteContainers.push(sceneName);
       }
-    } catch {
+    } catch (err: any) {
       incompleteContainers.push(sceneName);
+      rpcErrors.push({ rpc: 'GetSceneItemList', target: sceneName, message: String(err?.message || 'error') });
     }
   }
 
@@ -182,8 +191,9 @@ export async function reconcileOBSGraph(
       } else {
         incompleteContainers.push(`group:${groupName}`);
       }
-    } catch {
+    } catch (err: any) {
       incompleteContainers.push(`group:${groupName}`);
+      rpcErrors.push({ rpc: 'GetGroupSceneItemList', target: groupName, message: String(err?.message || 'error') });
     }
   }
 
@@ -284,8 +294,9 @@ export async function reconcileOBSGraph(
       const tr = await fetcher.getSceneTransitionList();
       availableTransitions = [...new Set((tr?.transitions || []).map((t) => t.transitionName).filter((n): n is string => typeof n === 'string' && n.length > 0))];
       currentTransitionName = typeof tr?.currentSceneTransitionName === 'string' ? tr.currentSceneTransitionName : null;
-    } catch {
+    } catch (err: any) {
       incompleteContainers.push('transitions');
+      rpcErrors.push({ rpc: 'GetSceneTransitionList', message: String(err?.message || 'error') });
     }
   }
 
@@ -294,8 +305,9 @@ export async function reconcileOBSGraph(
     try {
       const st = await fetcher.getStudioModeEnabled();
       if (typeof st?.studioModeEnabled === 'boolean') studioMode = st.studioModeEnabled;
-    } catch {
+    } catch (err: any) {
       incompleteContainers.push('studioMode');
+      rpcErrors.push({ rpc: 'GetStudioModeEnabled', message: String(err?.message || 'error') });
     }
   }
 
@@ -304,8 +316,9 @@ export async function reconcileOBSGraph(
     try {
       const s = await fetcher.getStreamStatus();
       if (typeof s?.outputActive === 'boolean') streamActive = s.outputActive;
-    } catch {
+    } catch (err: any) {
       incompleteContainers.push('streamStatus');
+      rpcErrors.push({ rpc: 'GetStreamStatus', message: String(err?.message || 'error') });
     }
   }
 
@@ -314,8 +327,10 @@ export async function reconcileOBSGraph(
     try {
       const r = await fetcher.getRecordStatus();
       if (typeof r?.outputActive === 'boolean') recordingActive = r.outputActive;
-    } catch {
-      incompleteContainers.push('recordStatus');
+    } catch (err: any) {
+      // Optional on stations where local recording is disabled; log warning without falsely breaking graphComplete
+      optionalWarnings.push('recordStatus');
+      rpcErrors.push({ rpc: 'GetRecordStatus', message: String(err?.message || 'error') });
     }
   }
 
@@ -324,8 +339,12 @@ export async function reconcileOBSGraph(
     try {
       const v = await fetcher.getVirtualCamStatus();
       if (typeof v?.outputActive === 'boolean') virtualCamActive = v.outputActive;
-    } catch {
-      incompleteContainers.push('virtualCamStatus');
+    } catch (err: any) {
+      // B01-RC2-001 (09F): On Linux OBS 32.2.0 without v4l2loopback, GetVirtualCamStatus can fail
+      // (e.g. ResourceNotFound / 501). Treat virtualCamStatus as optional metadata (null) rather than
+      // poisoning Broadcast Guardian graphComplete into permanent STATE_UNKNOWN.
+      optionalWarnings.push('virtualCamStatus');
+      rpcErrors.push({ rpc: 'GetVirtualCamStatus', message: String(err?.message || 'error') });
     }
   }
 
@@ -354,6 +373,8 @@ export async function reconcileOBSGraph(
     detailedByScene,
     groupItems,
     incompleteContainers,
+    optionalWarnings,
+    rpcErrors,
   };
 }
 

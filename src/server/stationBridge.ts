@@ -74,7 +74,10 @@ let recoveryBusy = false;
 export interface ObsVisibilityRuntimeState {
   visibilityState: ObsVisibilityState;
   obsControlConnected: boolean;
+  clientSessionId: string | null;
+  clientSessionStartedAt: number;
   connectionGeneration: number;
+  sequence: number;
   lastConfirmedAt: string | null;
   lastConfirmedProgramScene: string | null;
   lastConfirmedSourceCount: number | null;
@@ -87,7 +90,10 @@ function createInitialObsVisibilityState(reason = 'engine_cold_start'): ObsVisib
   return {
     visibilityState: 'OBS_VISIBILITY_UNKNOWN',
     obsControlConnected: false,
+    clientSessionId: null,
+    clientSessionStartedAt: 0,
     connectionGeneration: 0,
+    sequence: 0,
     lastConfirmedAt: null,
     lastConfirmedProgramScene: null,
     lastConfirmedSourceCount: null,
@@ -102,7 +108,10 @@ let obsVisibilityRuntime: ObsVisibilityRuntimeState = createInitialObsVisibility
 export function applyObsVisibilityUpdate(input: {
   visibilityState?: unknown;
   obsConnected?: unknown;
+  clientSessionId?: unknown;
+  clientSessionStartedAt?: unknown;
   connectionGeneration?: unknown;
+  sequence?: unknown;
   reason?: unknown;
   programScene?: unknown;
   verifiedSourceCount?: unknown;
@@ -116,14 +125,64 @@ export function applyObsVisibilityUpdate(input: {
   if (!Number.isInteger(gen) || gen < 0) {
     return { ok: false, status: 400, code: 'INVALID_CONNECTION_GENERATION', error: 'connectionGeneration inválido.' };
   }
-  if (gen < obsVisibilityRuntime.connectionGeneration) {
-    return {
-      ok: false,
-      status: 409,
-      code: 'STALE_CONNECTION_GENERATION',
-      error: `Generación de conexión obsoleta (${gen} < ${obsVisibilityRuntime.connectionGeneration}).`,
-    };
+  const incomingSessionId =
+    typeof input.clientSessionId === 'string' && input.clientSessionId.trim().length >= 4
+      ? input.clientSessionId.trim().slice(0, 80)
+      : null;
+  const incomingSessionStartedAt =
+    typeof input.clientSessionStartedAt === 'number' && Number.isFinite(input.clientSessionStartedAt) && input.clientSessionStartedAt >= 0
+      ? Math.floor(input.clientSessionStartedAt)
+      : 0;
+  const incomingSeq =
+    typeof input.sequence === 'number' && Number.isInteger(input.sequence) && input.sequence >= 0
+      ? input.sequence
+      : null;
+
+  // B01-RC2-001 (09F): Session-scoped monotonic generation & sequence validation.
+  // - Same clientSessionId (or legacy callers omitting sessionId): reject strictly older generation or older sequence.
+  // - Different clientSessionId (e.g. renderer reloaded while Graphics Engine survived):
+  //   allow takeover ONLY if the new renderer session is not older than the active session (sessionStartedAt >= current),
+  //   preventing an obsolete renderer instance from overwriting a newer one while allowing clean renderer recovery!
+  const sameSession =
+    incomingSessionId === null
+    || obsVisibilityRuntime.clientSessionId === null
+    || incomingSessionId === obsVisibilityRuntime.clientSessionId;
+
+  if (sameSession) {
+    if (gen < obsVisibilityRuntime.connectionGeneration) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'STALE_CONNECTION_GENERATION',
+        error: `Generación de conexión obsoleta (${gen} < ${obsVisibilityRuntime.connectionGeneration}).`,
+      };
+    }
+    if (
+      incomingSeq !== null
+      && incomingSessionId !== null
+      && incomingSessionId === obsVisibilityRuntime.clientSessionId
+      && gen === obsVisibilityRuntime.connectionGeneration
+      && incomingSeq < obsVisibilityRuntime.sequence
+    ) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'STALE_VISIBILITY_SEQUENCE',
+        error: `Secuencia de visibilidad obsoleta (seq ${incomingSeq} < ${obsVisibilityRuntime.sequence} en gen #${gen}).`,
+      };
+    }
+  } else {
+    // Cross-session handoff: reject strictly older renderer session
+    if (incomingSessionStartedAt < obsVisibilityRuntime.clientSessionStartedAt) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'STALE_CLIENT_SESSION',
+        error: `Sesión de control obsoleta (${incomingSessionId}) rechazada frente a sesión activa (${obsVisibilityRuntime.clientSessionId}).`,
+      };
+    }
   }
+
   const obsConnected = Boolean(input.obsConnected);
   const reconciled = Boolean(input.reconciled);
   if (nextVis === 'OBS_VISIBILITY_CONFIRMED' && (!obsConnected || !reconciled)) {
@@ -136,11 +195,21 @@ export function applyObsVisibilityUpdate(input: {
   }
   const now = new Date().toISOString();
   const reason = typeof input.reason === 'string' && input.reason.trim() ? input.reason.trim().slice(0, 120) : 'unspecified';
+  const effectiveSessionId = incomingSessionId ?? obsVisibilityRuntime.clientSessionId;
+  const effectiveSessionStartedAt =
+    incomingSessionId !== null
+      ? Math.max(incomingSessionStartedAt, sameSession ? obsVisibilityRuntime.clientSessionStartedAt : incomingSessionStartedAt)
+      : obsVisibilityRuntime.clientSessionStartedAt;
+  const effectiveSeq = incomingSeq !== null ? incomingSeq : (sameSession && gen === obsVisibilityRuntime.connectionGeneration ? obsVisibilityRuntime.sequence + 1 : 0);
+
   if (nextVis === 'OBS_VISIBILITY_CONFIRMED') {
     obsVisibilityRuntime = {
       visibilityState: 'OBS_VISIBILITY_CONFIRMED',
       obsControlConnected: true,
+      clientSessionId: effectiveSessionId,
+      clientSessionStartedAt: effectiveSessionStartedAt,
       connectionGeneration: gen,
+      sequence: effectiveSeq,
       lastConfirmedAt: now,
       lastConfirmedProgramScene: typeof input.programScene === 'string' && input.programScene ? input.programScene : obsVisibilityRuntime.lastConfirmedProgramScene,
       lastConfirmedSourceCount: typeof input.verifiedSourceCount === 'number' && Number.isInteger(input.verifiedSourceCount) && input.verifiedSourceCount >= 0
@@ -151,13 +220,16 @@ export function applyObsVisibilityUpdate(input: {
       verificationScope: 'OBS_API_LOGICAL_STATE',
     };
   } else {
-    // B01-GRD-001: Loss of OBS control/certainty invalidates current visibility certainty
+    // B01-GRD-001 / B01-RC2-001: Loss of OBS control/certainty invalidates current visibility certainty
     // while preserving lastConfirmed* as historical evidence and NEVER mutating published graphics.
     obsVisibilityRuntime = {
       ...obsVisibilityRuntime,
       visibilityState: 'OBS_VISIBILITY_UNKNOWN',
       obsControlConnected: obsConnected,
+      clientSessionId: effectiveSessionId,
+      clientSessionStartedAt: effectiveSessionStartedAt,
       connectionGeneration: gen,
+      sequence: effectiveSeq,
       lastChangedAt: now,
       reason,
       verificationScope: 'UNVERIFIED',
@@ -232,10 +304,13 @@ export function getBridgeDiagnostics() {
     visibilityState: obsVisibilityRuntime.visibilityState,
     obsControlConnected: obsVisibilityRuntime.obsControlConnected,
     visibilityEvidence: {
+      clientSessionId: obsVisibilityRuntime.clientSessionId,
+      clientSessionStartedAt: obsVisibilityRuntime.clientSessionStartedAt,
       lastConfirmedAt: obsVisibilityRuntime.lastConfirmedAt,
       lastConfirmedProgramScene: obsVisibilityRuntime.lastConfirmedProgramScene,
       lastConfirmedSourceCount: obsVisibilityRuntime.lastConfirmedSourceCount,
       connectionGeneration: obsVisibilityRuntime.connectionGeneration,
+      sequence: obsVisibilityRuntime.sequence,
       lastChangedAt: obsVisibilityRuntime.lastChangedAt,
       reason: obsVisibilityRuntime.reason,
       verificationScope: obsVisibilityRuntime.verificationScope,

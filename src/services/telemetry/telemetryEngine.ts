@@ -10,6 +10,7 @@
  */
 
 import { obsService, type OBSCommunicationDiagnostics } from '../obsWebSocket.ts';
+import { SharedStation } from '../sharedStation.ts';
 import type { BitrateSnapshot } from './bitrateEngine.ts';
 import type { FrameHealthSnapshot } from './frameHealthEngine.ts';
 import type { AudioHealthSnapshot } from './audioHealthEngine.ts';
@@ -193,6 +194,8 @@ export function buildSyntheticLabSnapshot(scenario: string): MissionControlSnaps
     connectionState: 'READY',
     connectionGeneration: 1,
     connectionId: 'lab-conn-01',
+    clientSessionId: 'lab-sess-01',
+    clientSessionStartedAt: now - 600_000,
     protocolVersion: 1,
     obsVersion: '32.2.0',
     obsWebSocketVersion: '5.6.0',
@@ -202,6 +205,8 @@ export function buildSyntheticLabSnapshot(scenario: string): MissionControlSnaps
     operationallyReady: true,
     connectedAt: new Date(now - 600_000).toISOString(),
     lastSuccessfulRequestAt: new Date(now - 200).toISOString(),
+    lastFullReconciledAt: new Date(now - 200).toISOString(),
+    lastCriticalStateVerifiedAt: new Date(now - 200).toISOString(),
     lastEventAt: new Date(now - 1000).toISOString(),
     pendingRequests: 0,
     requestLatencyMs: 2,
@@ -210,10 +215,14 @@ export function buildSyntheticLabSnapshot(scenario: string): MissionControlSnaps
     stateFreshnessMs: 180,
     stateRevision: 14,
     graphComplete: true,
+    incompleteContainers: [],
+    optionalWarnings: [],
     transitionInProgress: false,
     lastErrorCode: null,
     credentialStorageMode: 'os_keychain',
     credentialBackend: 'gnome_libsecret',
+    lastVisibilitySync: null,
+    lastSyncOutcome: null,
     lastCommandOutcome: null,
   };
 
@@ -744,6 +753,7 @@ export class TelemetryEngine {
   private lastHost: HostTelemetryView = { ...EMPTY_HOST };
   private lastBroadcastState = '';
   private lastCommState = '';
+  private lastVisibilityReconcileKey: string | null = null;
   private syntheticScenario: string | null = null;
   private latestSnapshot: MissionControlSnapshot;
 
@@ -1000,6 +1010,60 @@ export class TelemetryEngine {
         lastSampleWallMs: Date.now(),
         rawPayload: data,
       };
+
+      // B01-RC2-001 (09F): Self-heal engine visibility state if the Graphics Engine restarted
+      // or missed a transient HTTP update while OBS is already READY with fresh verified state.
+      if (status === 'READY') {
+        const obsDiag = obsService.getDiagnostics();
+        const obsFresh =
+          obsDiag.connectionState === 'READY'
+          && obsDiag.operationallyReady
+          && obsDiag.graphComplete
+          && obsDiag.stateFreshnessMs !== null
+          && obsDiag.stateFreshnessMs <= 10_000;
+        const ev = data.visibilityEvidence && typeof data.visibilityEvidence === 'object' ? data.visibilityEvidence : {};
+        const engineOutOfSync =
+          data.visibilityState !== 'OBS_VISIBILITY_CONFIRMED'
+          || data.obsControlConnected !== true
+          || ev.clientSessionId !== obsDiag.clientSessionId
+          || ev.connectionGeneration !== obsDiag.connectionGeneration;
+        const reconcileKey = `${this.lastGraphics.instanceId ?? 'unknown'}:${obsDiag.clientSessionId}:${obsDiag.connectionGeneration}`;
+        if (obsFresh && engineOutOfSync && this.lastVisibilityReconcileKey !== reconcileKey) {
+          this.lastVisibilityReconcileKey = reconcileKey;
+          const st = obsService.getStatus();
+          const verifiedSourceCount = st.scenes.reduce((sum, sc) => sum + sc.sources.length, 0);
+          const seq = obsService.nextVisibilitySequence();
+          void SharedStation.reportObsVisibility({
+            visibilityState: 'OBS_VISIBILITY_CONFIRMED',
+            obsConnected: true,
+            clientSessionId: obsDiag.clientSessionId,
+            clientSessionStartedAt: obsDiag.clientSessionStartedAt,
+            connectionGeneration: obsDiag.connectionGeneration,
+            sequence: seq,
+            reason: 'engine_health_resync',
+            programScene: st.currentProgramScene ?? null,
+            verifiedSourceCount,
+            reconciled: true,
+          }).then((res) => {
+            if (!res.ok) this.lastVisibilityReconcileKey = null;
+            obsService.recordVisibilitySyncResult({
+              ok: res.ok,
+              httpStatus: res.httpStatus,
+              code: res.code,
+              error: res.error,
+              superseded: res.superseded,
+              visibilityState: 'OBS_VISIBILITY_CONFIRMED',
+              obsConnected: true,
+              clientSessionId: obsDiag.clientSessionId,
+              generation: obsDiag.connectionGeneration,
+              sequence: seq,
+              reason: 'engine_health_resync',
+              attempts: res.attempts,
+              at: new Date().toISOString(),
+            });
+          });
+        }
+      }
     } catch {
       this.lastGraphics = {
         ...EMPTY_GRAPHICS,
