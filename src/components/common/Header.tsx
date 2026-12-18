@@ -69,7 +69,7 @@ export const Header: React.FC<HeaderProps> = ({
                 Si Te Dijera Que?
               </span>
               <span className="text-[9px] font-bold px-1.5 py-0.2 bg-[#FF6B00]/20 text-[#FF6B00] border border-[#FF6B00]/30 rounded tracking-wider">
-                V5.0 · 4.2.0-rc.3
+                V5.0 · 4.2.0-rc.4
               </span>
             </div>
             <span className="text-[9px] sm:text-[10px] text-slate-400 font-medium hidden xs:inline whitespace-nowrap">

@@ -5,7 +5,7 @@ export const PRODUCT_IDENTITY = {
   commercialName: 'OBS MASTER V5.0',
   edition: 'Broadcast Production Edition',
   studioName: 'SI TE DIJERA QUE?',
-  technicalVersion: '4.2.0-rc.3',
-  debianVersion: '4.2.0~rc3',
+  technicalVersion: '4.2.0-rc.4',
+  debianVersion: '4.2.0~rc4',
   windowTitle: 'SI TE DIJERA QUE? — OBS MASTER V5.0',
 } as const;

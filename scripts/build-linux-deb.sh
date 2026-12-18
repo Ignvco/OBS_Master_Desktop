@@ -30,7 +30,7 @@ for cand in \
 done
 
 PKG_NAME="obs-master"
-DEB_VERSION="4.2.0~rc3"
+DEB_VERSION="4.2.0~rc4"
 ARCH="amd64"
 DEB_FILE="${OUT_DIR}/${PKG_NAME}_${DEB_VERSION}_${ARCH}.deb"
 

@@ -22,7 +22,7 @@ import {
 
 export const ENGINE_SERVICE_NAME = 'graphics-engine';
 export const ENGINE_PROTOCOL_VERSION = 1;
-export const ENGINE_VERSION = '4.2.0-rc.3';
+export const ENGINE_VERSION = '4.2.0-rc.4';
 export const ENGINE_CONTROL_TOKEN_FILE = '.engine-control.token';
 
 export type EngineLifecycleState =
