@@ -57,15 +57,26 @@ record "architecture" "AVAILABLE" "$(uname -m)"
 
 # 2. CPU / RAM / Available Memory / Swap
 section "CPU_MEMORY"
+CPU_MODEL=""
+CPU_SOURCE=""
 if command -v lscpu >/dev/null 2>&1; then
-  CPU_MODEL="$(lscpu | awk -F: '/Model name/ {gsub(/^ +/, "", $2); print $2; exit}')"
-  CPU_CORES="$(nproc 2>/dev/null || echo unknown)"
-  record "cpu" "AVAILABLE" "${CPU_MODEL} (threads=${CPU_CORES})"
-elif [ -r /proc/cpuinfo ]; then
-  CPU_MODEL="$(awk -F: '/model name/ {gsub(/^ +/, "", $2); print $2; exit}' /proc/cpuinfo)"
-  record "cpu" "AVAILABLE" "${CPU_MODEL}"
+  LSCPU_OUT=""
+  if LSCPU_OUT="$(lscpu 2>/dev/null)"; then
+    CPU_MODEL="$(printf '%s\n' "${LSCPU_OUT}" | awk -F: '/Model name/ {gsub(/^ +/, "", $2); print $2; exit}')"
+    [ -n "${CPU_MODEL}" ] && CPU_SOURCE="lscpu"
+  else
+    echo "lscpu_warning=command present but returned non-zero (e.g. missing /sys/devices/system/cpu/possible); falling back" >> "${DETAILS}"
+  fi
+fi
+if [ -z "${CPU_MODEL}" ] && [ -r /proc/cpuinfo ]; then
+  CPU_MODEL="$(awk -F: '/model name/ {gsub(/^ +/, "", $2); print $2; exit}' /proc/cpuinfo || true)"
+  [ -n "${CPU_MODEL}" ] && CPU_SOURCE="/proc/cpuinfo"
+fi
+if [ -n "${CPU_MODEL}" ]; then
+  CPU_CORES="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo unknown)"
+  record "cpu" "AVAILABLE" "${CPU_MODEL} (threads=${CPU_CORES}, source=${CPU_SOURCE})"
 else
-  record "cpu" "UNSUPPORTED" "no lscpu or /proc/cpuinfo"
+  record "cpu" "UNSUPPORTED" "lscpu failed or unavailable and /proc/cpuinfo unreadable"
 fi
 
 if [ -r /proc/meminfo ]; then

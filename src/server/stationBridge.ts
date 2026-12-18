@@ -58,6 +58,37 @@ const FIELDS = new Set([
 ]);
 const FILE = resolve(DATA_DIRECTORY, 'station.json');
 const MAX_SSE_BACKLOG_BYTES = 512 * 1024;
+/**
+ * 09F-R1 Server-side visibility lease TTL (monotonic clock).
+ * If the control renderer crashes or drops an invalidation POST, the Graphics Engine
+ * stops trusting stale OBS_VISIBILITY_CONFIRMED evidence on its own after this bound
+ * without ever altering published graphics or station.json.
+ */
+export const DEFAULT_VISIBILITY_LEASE_TTL_MS = 15_000;
+const MIN_VISIBILITY_LEASE_TTL_MS = 200;
+const MAX_VISIBILITY_LEASE_TTL_MS = 60_000;
+
+function readInitialVisibilityLeaseTtlMs(): number {
+  const raw = Number(process.env.STDQ_VISIBILITY_TTL_MS);
+  if (Number.isFinite(raw) && raw >= MIN_VISIBILITY_LEASE_TTL_MS && raw <= MAX_VISIBILITY_LEASE_TTL_MS) {
+    return Math.floor(raw);
+  }
+  return DEFAULT_VISIBILITY_LEASE_TTL_MS;
+}
+
+let visibilityLeaseTtlMs = readInitialVisibilityLeaseTtlMs();
+let obsVisibilityConfirmedMonoMs: number | null = null;
+
+export function setVisibilityLeaseTtlMs(ttlMs: number): number {
+  if (Number.isFinite(ttlMs) && ttlMs >= MIN_VISIBILITY_LEASE_TTL_MS && ttlMs <= MAX_VISIBILITY_LEASE_TTL_MS) {
+    visibilityLeaseTtlMs = Math.floor(ttlMs);
+  }
+  return visibilityLeaseTtlMs;
+}
+
+export function getVisibilityLeaseTtlMs(): number {
+  return visibilityLeaseTtlMs;
+}
 
 let cached: StationDocument | null = null;
 let legacyMigrationPending = false;
@@ -84,6 +115,9 @@ export interface ObsVisibilityRuntimeState {
   lastChangedAt: string | null;
   reason: string;
   verificationScope: 'OBS_API_LOGICAL_STATE' | 'UNVERIFIED';
+  leaseTtlMs: number;
+  evidenceAgeMs: number | null;
+  leaseExpired: boolean;
 }
 
 function createInitialObsVisibilityState(reason = 'engine_cold_start'): ObsVisibilityRuntimeState {
@@ -100,10 +134,50 @@ function createInitialObsVisibilityState(reason = 'engine_cold_start'): ObsVisib
     lastChangedAt: null,
     reason,
     verificationScope: 'UNVERIFIED',
+    leaseTtlMs: visibilityLeaseTtlMs,
+    evidenceAgeMs: null,
+    leaseExpired: false,
   };
 }
 
 let obsVisibilityRuntime: ObsVisibilityRuntimeState = createInitialObsVisibilityState();
+
+/**
+ * Computes the authoritative server-side visibility state using a monotonic clock.
+ * When OBS_VISIBILITY_CONFIRMED exceeds `visibilityLeaseTtlMs` without a fresh real-RPC
+ * renewal from the control client, the engine autonomously degrades visibility certainty
+ * to OBS_VISIBILITY_UNKNOWN while preserving historical `lastConfirmed*` evidence and
+ * leaving published graphics / Browser Sources completely untouched.
+ */
+export function getEffectiveObsVisibilityState(nowMonoMs = performance.now()): ObsVisibilityRuntimeState {
+  if (obsVisibilityRuntime.visibilityState === 'OBS_VISIBILITY_CONFIRMED' && obsVisibilityConfirmedMonoMs !== null) {
+    const ageMs = Math.max(0, Math.round(nowMonoMs - obsVisibilityConfirmedMonoMs));
+    if (ageMs > visibilityLeaseTtlMs) {
+      return {
+        ...obsVisibilityRuntime,
+        visibilityState: 'OBS_VISIBILITY_UNKNOWN',
+        obsControlConnected: false,
+        verificationScope: 'UNVERIFIED',
+        reason: 'server_visibility_lease_expired',
+        leaseTtlMs: visibilityLeaseTtlMs,
+        evidenceAgeMs: ageMs,
+        leaseExpired: true,
+      };
+    }
+    return {
+      ...obsVisibilityRuntime,
+      leaseTtlMs: visibilityLeaseTtlMs,
+      evidenceAgeMs: ageMs,
+      leaseExpired: false,
+    };
+  }
+  return {
+    ...obsVisibilityRuntime,
+    leaseTtlMs: visibilityLeaseTtlMs,
+    evidenceAgeMs: obsVisibilityConfirmedMonoMs !== null ? Math.max(0, Math.round(nowMonoMs - obsVisibilityConfirmedMonoMs)) : null,
+    leaseExpired: false,
+  };
+}
 
 export function applyObsVisibilityUpdate(input: {
   visibilityState?: unknown;
@@ -161,19 +235,37 @@ export function applyObsVisibilityUpdate(input: {
       incomingSeq !== null
       && incomingSessionId !== null
       && incomingSessionId === obsVisibilityRuntime.clientSessionId
-      && gen === obsVisibilityRuntime.connectionGeneration
-      && incomingSeq < obsVisibilityRuntime.sequence
     ) {
-      return {
-        ok: false,
-        status: 409,
-        code: 'STALE_VISIBILITY_SEQUENCE',
-        error: `Secuencia de visibilidad obsoleta (seq ${incomingSeq} < ${obsVisibilityRuntime.sequence} en gen #${gen}).`,
-      };
+      // 09F-R1: Within a single clientSessionId, visibilitySequence is strictly monotonic across all generations.
+      // Reject duplicate/older sequences in the same generation AND contradictory older sequences in a newer generation.
+      if (gen === obsVisibilityRuntime.connectionGeneration && incomingSeq <= obsVisibilityRuntime.sequence) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'STALE_VISIBILITY_SEQUENCE',
+          error: `Secuencia de visibilidad obsoleta o duplicada (seq ${incomingSeq} <= ${obsVisibilityRuntime.sequence} en gen #${gen}).`,
+        };
+      }
+      if (gen > obsVisibilityRuntime.connectionGeneration && incomingSeq <= obsVisibilityRuntime.sequence) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'CONTRADICTORY_VISIBILITY_SEQUENCE',
+          error: `Secuencia contradictoria para nueva generación (gen #${gen} con seq ${incomingSeq} <= ${obsVisibilityRuntime.sequence}).`,
+        };
+      }
     }
   } else {
-    // Cross-session handoff: reject strictly older renderer session
-    if (incomingSessionStartedAt < obsVisibilityRuntime.clientSessionStartedAt) {
+    // Cross-session handoff: reject strictly older renderer session (with deterministic tie-breaker on equal timestamp)
+    if (
+      incomingSessionStartedAt < obsVisibilityRuntime.clientSessionStartedAt
+      || (
+        incomingSessionStartedAt === obsVisibilityRuntime.clientSessionStartedAt
+        && incomingSessionId !== null
+        && obsVisibilityRuntime.clientSessionId !== null
+        && incomingSessionId < obsVisibilityRuntime.clientSessionId
+      )
+    ) {
       return {
         ok: false,
         status: 409,
@@ -203,6 +295,7 @@ export function applyObsVisibilityUpdate(input: {
   const effectiveSeq = incomingSeq !== null ? incomingSeq : (sameSession && gen === obsVisibilityRuntime.connectionGeneration ? obsVisibilityRuntime.sequence + 1 : 0);
 
   if (nextVis === 'OBS_VISIBILITY_CONFIRMED') {
+    obsVisibilityConfirmedMonoMs = performance.now();
     obsVisibilityRuntime = {
       visibilityState: 'OBS_VISIBILITY_CONFIRMED',
       obsControlConnected: true,
@@ -218,10 +311,14 @@ export function applyObsVisibilityUpdate(input: {
       lastChangedAt: now,
       reason,
       verificationScope: 'OBS_API_LOGICAL_STATE',
+      leaseTtlMs: visibilityLeaseTtlMs,
+      evidenceAgeMs: 0,
+      leaseExpired: false,
     };
   } else {
     // B01-GRD-001 / B01-RC2-001: Loss of OBS control/certainty invalidates current visibility certainty
     // while preserving lastConfirmed* as historical evidence and NEVER mutating published graphics.
+    obsVisibilityConfirmedMonoMs = null;
     obsVisibilityRuntime = {
       ...obsVisibilityRuntime,
       visibilityState: 'OBS_VISIBILITY_UNKNOWN',
@@ -233,9 +330,12 @@ export function applyObsVisibilityUpdate(input: {
       lastChangedAt: now,
       reason,
       verificationScope: 'UNVERIFIED',
+      leaseTtlMs: visibilityLeaseTtlMs,
+      evidenceAgeMs: null,
+      leaseExpired: false,
     };
   }
-  return { ok: true, state: { ...obsVisibilityRuntime } };
+  return { ok: true, state: getEffectiveObsVisibilityState() };
 }
 
 /**
@@ -277,6 +377,7 @@ export function resetStationCache(): void {
   cached = null;
   legacyMigrationPending = false;
   lastPersistenceError = null;
+  obsVisibilityConfirmedMonoMs = null;
   obsVisibilityRuntime = createInitialObsVisibilityState('cache_reset');
 }
 
@@ -294,6 +395,7 @@ export function getBridgeDiagnostics() {
   if (lastPersistenceError && persistenceStatus === 'OK') {
     persistenceStatus = 'CORRUPT';
   }
+  const effectiveVis = getEffectiveObsVisibilityState();
   return {
     persistenceStatus,
     recoveryStatus: recoveryLockState.blocked ? recoveryLockState.action.toUpperCase() : recoveryLockState.action === 'rolled_back' ? 'RECOVERED' : 'CLEAN',
@@ -301,19 +403,22 @@ export function getBridgeDiagnostics() {
     recoveryReason: recoveryLockState.reason,
     publishedRevision: currentRevision(state),
     epoch: currentEpoch(state),
-    visibilityState: obsVisibilityRuntime.visibilityState,
-    obsControlConnected: obsVisibilityRuntime.obsControlConnected,
+    visibilityState: effectiveVis.visibilityState,
+    obsControlConnected: effectiveVis.obsControlConnected,
     visibilityEvidence: {
-      clientSessionId: obsVisibilityRuntime.clientSessionId,
-      clientSessionStartedAt: obsVisibilityRuntime.clientSessionStartedAt,
-      lastConfirmedAt: obsVisibilityRuntime.lastConfirmedAt,
-      lastConfirmedProgramScene: obsVisibilityRuntime.lastConfirmedProgramScene,
-      lastConfirmedSourceCount: obsVisibilityRuntime.lastConfirmedSourceCount,
-      connectionGeneration: obsVisibilityRuntime.connectionGeneration,
-      sequence: obsVisibilityRuntime.sequence,
-      lastChangedAt: obsVisibilityRuntime.lastChangedAt,
-      reason: obsVisibilityRuntime.reason,
-      verificationScope: obsVisibilityRuntime.verificationScope,
+      clientSessionId: effectiveVis.clientSessionId,
+      clientSessionStartedAt: effectiveVis.clientSessionStartedAt,
+      lastConfirmedAt: effectiveVis.lastConfirmedAt,
+      lastConfirmedProgramScene: effectiveVis.lastConfirmedProgramScene,
+      lastConfirmedSourceCount: effectiveVis.lastConfirmedSourceCount,
+      connectionGeneration: effectiveVis.connectionGeneration,
+      sequence: effectiveVis.sequence,
+      lastChangedAt: effectiveVis.lastChangedAt,
+      reason: effectiveVis.reason,
+      verificationScope: effectiveVis.verificationScope,
+      leaseTtlMs: effectiveVis.leaseTtlMs,
+      evidenceAgeMs: effectiveVis.evidenceAgeMs,
+      leaseExpired: effectiveVis.leaseExpired,
     },
     sseClients: subscribers.size,
     pendingWrites: writeQueue.depth,
@@ -458,6 +563,7 @@ export function reloadStateAfterRestore() {
   legacyMigrationPending = false;
   lastPersistenceError = null;
   recoveryLockState = { blocked: false, action: 'none' };
+  obsVisibilityConfirmedMonoMs = null;
   obsVisibilityRuntime = createInitialObsVisibilityState('backup_restored');
   let state: StationDocument | null = null;
   try {
@@ -638,7 +744,7 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
       return;
     }
     if (req.method === 'GET') {
-      json(res, 200, { ok: true, ...obsVisibilityRuntime });
+      json(res, 200, { ok: true, ...getEffectiveObsVisibilityState() });
       return;
     }
     if (req.method !== 'POST') {
@@ -1280,9 +1386,10 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
           let newState: Record<string, unknown> = { ...(previous || {}), ...cleanPatch };
           // B01-GRD-001 (09D.1): A generic data PATCH MUST NEVER auto-confirm OBS visibility.
           // Live status mirrors ONLY verified runtime OBS visibility state established via /api/station/obs-visibility.
+          const effectiveVis = getEffectiveObsVisibilityState();
           const isVerifiedLive =
-            obsVisibilityRuntime.visibilityState === 'OBS_VISIBILITY_CONFIRMED'
-            && obsVisibilityRuntime.obsControlConnected;
+            effectiveVis.visibilityState === 'OBS_VISIBILITY_CONFIRMED'
+            && effectiveVis.obsControlConnected;
           const liveStatus: LiveStateStatus = isVerifiedLive ? 'OBS_CONFIRMED' : 'UNKNOWN';
           if (isVerifiedLive && (cleanPatch.components || cleanPatch.customComponents)) {
             newState = markVisibilityConfirmed(newState);

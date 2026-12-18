@@ -13,9 +13,13 @@ import { deriveOperationalState } from '../services/guardian/broadcastGuardian.t
 import { evaluatePreflight } from '../services/guardian/preflightEngine.ts';
 import { deriveHandshakePresentation } from '../utils/obsHandshakeView.ts';
 import { SharedStation } from '../services/sharedStation.ts';
-import { applyObsVisibilityUpdate, resetStationCache } from '../server/stationBridge.ts';
 import { PRODUCT_IDENTITY } from '../constants/productIdentity.ts';
 import { stampStationDocument } from '../server/persistenceSchema.ts';
+
+const rc3IsolatedDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'obs-rc3-unit-'));
+process.env.STDQ_DATA_DIR = rc3IsolatedDataDir;
+const { applyObsVisibilityUpdate, resetStationCache } = await import('../server/stationBridge.ts');
+test.after(() => fs.rmSync(rc3IsolatedDataDir, { recursive: true, force: true }));
 
 const ROOT = path.resolve(import.meta.dirname, '..', '..');
 

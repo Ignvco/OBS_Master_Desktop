@@ -29,9 +29,11 @@ import { AlertEngine } from '../services/telemetry/alertEngine.ts';
 import { createBackup } from '../server/recovery.ts';
 import { TEMPLATE } from './fixtures/bannerTemplate.ts';
 
-// Isolate stationBridge storage into an ephemeral temp directory before importing it
+// Isolate stationBridge storage into an ephemeral per-process temp directory before importing it
+// (explicitly setting STDQ_DATA_DIR so parallel runs with an outer STDQ_DATA_DIR never collide).
 const prevCwd = process.cwd();
 const bridgeTempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'obs-master-06-bypass-'));
+process.env.STDQ_DATA_DIR = path.join(bridgeTempDir, '.stdq-runtime');
 process.chdir(bridgeTempDir);
 const { stationBridge, reloadStateAfterRestore } = await import('../server/stationBridge.ts');
 process.chdir(prevCwd);

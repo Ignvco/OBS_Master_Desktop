@@ -3,7 +3,7 @@ import { createReadStream, existsSync, mkdirSync, statSync } from 'node:fs';
 import { open, rename, unlink } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { DATA_DIRECTORY } from './runtimePaths.ts';
-import { syncDirectory } from './atomicStorage.ts';
+import { classifyFsError, syncDirectory } from './atomicStorage.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { MediaAsset } from '../types/index.ts';
 
@@ -65,15 +65,24 @@ export async function uploadMedia(req: IncomingMessage): Promise<MediaAsset> {
   name = name.replace(/[\\/<>\x00-\x1f]/g, '').slice(0, 180).trim() || 'Recurso multimedia';
   mkdirSync(DIRECTORY, { recursive: true });
   const id = randomUUID();
-  const temp = resolve(DIRECTORY, `${id}.partial`);
-  const file = await open(temp, 'wx', 0o600);
+  const temp = resolve(DIRECTORY, `.${id}.partial-${process.pid}-${Date.now()}`);
+  let file: Awaited<ReturnType<typeof open>>;
+  try {
+    file = await open(temp, 'wx', 0o600);
+  } catch (err) {
+    throw classifyFsError(err, `media/${id}`);
+  }
   let size = 0;
   let beginning = Buffer.alloc(0);
+  let validationError: Error | null = null;
   try {
     for await (const piece of req) {
       const chunk = Buffer.isBuffer(piece) ? piece : Buffer.from(piece);
       size += chunk.length;
-      if (size > MAX_MEDIA_BYTES) throw new Error('Máximo 150 MB por archivo.');
+      if (size > MAX_MEDIA_BYTES) {
+        validationError = new Error('Máximo 150 MB por archivo.');
+        throw validationError;
+      }
       if (beginning.length < 16) beginning = Buffer.concat([beginning, chunk.subarray(0, 16 - beginning.length)]);
       let written = 0;
       while (written < chunk.length) {
@@ -82,9 +91,15 @@ export async function uploadMedia(req: IncomingMessage): Promise<MediaAsset> {
         written += result.bytesWritten;
       }
     }
-    if (size === 0) throw new Error('Archivo vacío.');
+    if (size === 0) {
+      validationError = new Error('Archivo vacío.');
+      throw validationError;
+    }
     const realMime = sniffMedia(beginning);
-    if (!realMime || FORMATS[realMime]?.ext !== expected.ext) throw new Error('El contenido no coincide con el formato declarado.');
+    if (!realMime || FORMATS[realMime]?.ext !== expected.ext) {
+      validationError = new Error('El contenido no coincide con el formato declarado.');
+      throw validationError;
+    }
     await file.sync();
     await file.close();
     const filename = `${id}.${expected.ext}`;
@@ -95,7 +110,8 @@ export async function uploadMedia(req: IncomingMessage): Promise<MediaAsset> {
   } catch (err) {
     await file.close().catch(() => undefined);
     await unlink(temp).catch(() => undefined);
-    throw err;
+    if (err === validationError) throw err;
+    throw classifyFsError(err, `media/${id}`);
   }
 }
 

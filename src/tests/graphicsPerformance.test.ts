@@ -22,13 +22,14 @@ import {
   evaluateOverlayUpdate,
   overlayNeedsCountdown,
 } from '../utils/animationLifecycle.ts';
-import { MAX_MEDIA_STAT_CACHE } from '../server/mediaStore.ts';
 import { TEMPLATE } from './fixtures/bannerTemplate.ts';
 
-// Isolate stationBridge storage into an ephemeral temp directory before importing it
+// Isolate stationBridge & mediaStore storage into a per-process temp directory BEFORE importing runtimePaths consumers
 const prevCwd = process.cwd();
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'obs-master-07-perf-'));
+process.env.STDQ_DATA_DIR = path.join(tmpDir, '.stdq-runtime');
 process.chdir(tmpDir);
+const { MAX_MEDIA_STAT_CACHE } = await import('../server/mediaStore.ts');
 const { stationBridge } = await import('../server/stationBridge.ts');
 process.chdir(prevCwd);
 

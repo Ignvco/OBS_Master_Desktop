@@ -183,6 +183,21 @@ export default function App() {
           });
         }
       },
+      onEvidenceRenewed: (generation) => {
+        const st = obsService.getStatus();
+        if (st.operationallyReady && st.connectionState === 'READY' && st.connectionGeneration === generation) {
+          const verifiedSourceCount = st.scenes.reduce((sum, sc) => sum + sc.sources.length, 0);
+          pushVisibility({
+            visibilityState: 'OBS_VISIBILITY_CONFIRMED',
+            obsConnected: true,
+            connectionGeneration: generation,
+            reason: 'obs_evidence_renewed',
+            programScene: st.currentProgramScene ?? null,
+            verifiedSourceCount,
+            reconciled: true,
+          });
+        }
+      },
     });
     const handleBeforeUnload = () => {
       const st = obsService.getStatus();

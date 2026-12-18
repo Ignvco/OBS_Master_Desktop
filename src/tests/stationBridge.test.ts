@@ -6,9 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TEMPLATE } from './fixtures/bannerTemplate.ts';
 
-// Import the bridge under a temporary working dir so tests do not touch user data.
+// Import the bridge under a temporary per-process working dir and STDQ_DATA_DIR so parallel tests never collide.
 const previousCwd = process.cwd();
 const temp = mkdtempSync(join(tmpdir(), 'stdq-state-test-'));
+process.env.STDQ_DATA_DIR = join(temp, '.stdq-runtime');
 process.chdir(temp);
 const { stationBridge } = await import('../server/stationBridge.ts');
 process.chdir(previousCwd);

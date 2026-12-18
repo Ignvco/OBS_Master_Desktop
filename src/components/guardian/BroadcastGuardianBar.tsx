@@ -255,13 +255,14 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
       obsSynchronized: liveDiagnostics.synchronized,
       obsGraph: graph,
       obsStateFreshnessMs: liveDiagnostics.stateFreshnessMs,
-      streamActive: liveDiagnostics.authenticated ? Boolean(obsStatus.streamActive) : null,
+      // 09F-R1: NEVER coerce null stream/record/virtualCam states into false; preserve null as UNKNOWN.
+      streamActive: liveDiagnostics.authenticated && graph.streamActive !== null ? graph.streamActive : null,
       streamReconnecting: Boolean(liveTelemetry.streamReconnecting),
-      recordingActive: liveDiagnostics.authenticated ? Boolean(obsStatus.recordingActive) : null,
-      virtualCamActive: liveDiagnostics.authenticated ? Boolean(obsStatus.virtualCamActive) : null,
-      studioMode: Boolean(obsStatus.studioMode),
+      recordingActive: liveDiagnostics.authenticated && graph.recordingActive !== null ? graph.recordingActive : null,
+      virtualCamActive: liveDiagnostics.authenticated && graph.virtualCamActive !== null ? graph.virtualCamActive : null,
+      studioMode: graph.studioMode === true,
       sceneCollectionName: 'default',
-      sceneCollectionKnown: liveDiagnostics.synchronized,
+      sceneCollectionKnown: liveDiagnostics.synchronized && graph.graphComplete,
       graphicsEngineStatus: liveTelemetry.graphics.status,
       persistenceBlocked: liveTelemetry.graphics.recoveryBlocked,
       publishedMediaUrls: new Set<string>(),
@@ -320,16 +321,47 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
 
   const badge = stateBadgeStyle(operationalState);
 
-  const handleRequestStartStream = () => {
+  const buildFreshGuardianContext = async (): Promise<GuardianContextSnapshot> => {
+    const diagNow = obsService.getDiagnostics();
+    if (
+      diagNow.authenticated
+      && (
+        diagNow.stateFreshnessMs === null
+        || diagNow.stateFreshnessMs > 10_000
+        || (diagNow.programSourcesFreshnessMs !== undefined && (diagNow.programSourcesFreshnessMs === null || diagNow.programSourcesFreshnessMs > 10_000))
+      )
+    ) {
+      await obsService.revalidateCriticalEvidence();
+    }
+    const freshDiag = obsService.getDiagnostics();
+    const freshGraph = obsService.getReconciledGraph();
+    return {
+      ...runtimeContext,
+      obsConnectionState: freshDiag.connectionState,
+      obsConnectionGeneration: freshDiag.connectionGeneration,
+      obsAuthenticated: freshDiag.authenticated,
+      obsSynchronized: freshDiag.synchronized,
+      obsGraph: freshGraph,
+      obsStateFreshnessMs: freshDiag.stateFreshnessMs,
+      streamActive: freshDiag.authenticated && freshGraph.streamActive !== null ? freshGraph.streamActive : null,
+      recordingActive: freshDiag.authenticated && freshGraph.recordingActive !== null ? freshGraph.recordingActive : null,
+      virtualCamActive: freshDiag.authenticated && freshGraph.virtualCamActive !== null ? freshGraph.virtualCamActive : null,
+      studioMode: freshGraph.studioMode === true,
+      sceneCollectionKnown: freshDiag.synchronized && freshGraph.graphComplete,
+    };
+  };
+
+  const handleRequestStartStream = async () => {
     if (labScenario || streamBusy) return;
     broadcastGuardian.setProductionProfile(profileMode);
-    const evaluation = broadcastGuardian.evaluateAction(runtimeContext, {
+    const ctx = await buildFreshGuardianContext();
+    const evaluation = broadcastGuardian.evaluateAction(ctx, {
       actionId: 'START_STREAM',
       targetKey: 'obs_stream_output',
     });
     refreshAudit();
     if (evaluation.decision === 'REQUIRE_CONFIRMATION') {
-      const grant = broadcastGuardian.issueConfirmation(runtimeContext, 'START_STREAM', 'obs_stream_output');
+      const grant = broadcastGuardian.issueConfirmation(ctx, 'START_STREAM', 'obs_stream_output');
       setTypedStopKeyword('');
       setActiveModal({
         kind: 'START_STREAM',
@@ -347,16 +379,17 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
     }
   };
 
-  const handleRequestStopStream = () => {
+  const handleRequestStopStream = async () => {
     if (labScenario || streamBusy) return;
     broadcastGuardian.setProductionProfile(profileMode);
-    const evaluation = broadcastGuardian.evaluateAction(runtimeContext, {
+    const ctx = await buildFreshGuardianContext();
+    const evaluation = broadcastGuardian.evaluateAction(ctx, {
       actionId: 'STOP_STREAM',
       targetKey: 'obs_stream_output',
     });
     refreshAudit();
     if (evaluation.decision === 'REQUIRE_CONFIRMATION') {
-      const grant = broadcastGuardian.issueConfirmation(runtimeContext, 'STOP_STREAM', 'obs_stream_output');
+      const grant = broadcastGuardian.issueConfirmation(ctx, 'STOP_STREAM', 'obs_stream_output');
       setTypedStopKeyword('');
       setActiveModal({
         kind: 'STOP_STREAM',

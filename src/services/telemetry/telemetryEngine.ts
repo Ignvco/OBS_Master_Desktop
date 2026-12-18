@@ -754,6 +754,7 @@ export class TelemetryEngine {
   private lastBroadcastState = '';
   private lastCommState = '';
   private lastVisibilityReconcileKey: string | null = null;
+  private visibilityReconcileAttempts = new Map<string, number>();
   private syntheticScenario: string | null = null;
   private latestSnapshot: MissionControlSnapshot;
 
@@ -879,7 +880,9 @@ export class TelemetryEngine {
       const nowMonoMs = nowMonotonicMs();
       const obsDiag = obsService.getDiagnostics();
       const obsStatus = obsService.getStatus();
+      const obsGraph = obsService.getReconciledGraph();
       const obsTel = obsService.getTelemetrySnapshot();
+      const verifiedStreamActive = obsDiag.authenticated && obsGraph.streamActive === true;
 
       const maxWindowLoss = Math.max(
         obsTel.frames.renderingLag.windowLossPercent ?? 0,
@@ -892,7 +895,7 @@ export class TelemetryEngine {
         obsTel.frames.streamOutputDrops.windowLossPercent,
       ].some((v) => v !== null);
 
-      const mutedWhileOnAir = obsStatus.streamActive
+      const mutedWhileOnAir = verifiedStreamActive
         ? obsTel.audio.sources.filter((s) => s.existsInObs && s.muted === true).map((s) => s.sourceName)
         : [];
       const silenceSources = obsTel.audio.sources.filter((s) => s.prolongedSilenceDetected).map((s) => s.sourceName);
@@ -902,7 +905,7 @@ export class TelemetryEngine {
         nowMonoMs,
         nowWallMs,
         obsConnectionState: obsDiag.connectionState,
-        streamActive: Boolean(obsStatus.streamActive),
+        streamActive: verifiedStreamActive,
         streamReconnecting: obsTel.streamReconnecting,
         streamCongestion: obsTel.streamCongestion,
         bitrateKbps: obsTel.bitrate.instantKbps,
@@ -1030,6 +1033,12 @@ export class TelemetryEngine {
         const reconcileKey = `${this.lastGraphics.instanceId ?? 'unknown'}:${obsDiag.clientSessionId}:${obsDiag.connectionGeneration}`;
         if (obsFresh && engineOutOfSync && this.lastVisibilityReconcileKey !== reconcileKey) {
           this.lastVisibilityReconcileKey = reconcileKey;
+          const prevAttempts = this.visibilityReconcileAttempts.get(reconcileKey) ?? 0;
+          this.visibilityReconcileAttempts.set(reconcileKey, prevAttempts + 1);
+          if (this.visibilityReconcileAttempts.size > 16) {
+            const oldestKey = this.visibilityReconcileAttempts.keys().next().value;
+            if (oldestKey) this.visibilityReconcileAttempts.delete(oldestKey);
+          }
           const st = obsService.getStatus();
           const verifiedSourceCount = st.scenes.reduce((sum, sc) => sum + sc.sources.length, 0);
           const seq = obsService.nextVisibilitySequence();
@@ -1045,7 +1054,21 @@ export class TelemetryEngine {
             verifiedSourceCount,
             reconciled: true,
           }).then((res) => {
-            if (!res.ok) this.lastVisibilityReconcileKey = null;
+            if (!res.ok && !res.superseded) {
+              const definitiveClientRejection = res.httpStatus >= 400 && res.httpStatus < 500;
+              if (definitiveClientRejection) {
+                // 09F-R1: NEVER retry per telemetry cycle on a definitive 409/4xx rejection
+                // (e.g. STALE_CLIENT_SESSION / STALE_CONNECTION_GENERATION / STALE_VISIBILITY_SEQUENCE).
+                this.historyStore.recordIncident(
+                  'STATE_CHANGE',
+                  'WARNING',
+                  `Visibilidad rechazada definitivamente por el motor (HTTP ${res.httpStatus}, ${res.code ?? 'REJECTED'}); sin reintentos automáticos hasta cambio de sesión/generación.`,
+                );
+              } else if ((this.visibilityReconcileAttempts.get(reconcileKey) ?? 0) < 3) {
+                // Bounded retry only for transient network/5xx faults
+                this.lastVisibilityReconcileKey = null;
+              }
+            }
             obsService.recordVisibilitySyncResult({
               ok: res.ok,
               httpStatus: res.httpStatus,
@@ -1120,9 +1143,11 @@ export class TelemetryEngine {
   private buildLiveSnapshot(nowWallMs = Date.now()): MissionControlSnapshot {
     const comm = obsService.getDiagnostics();
     const obsStatus = obsService.getStatus();
+    const obsGraph = obsService.getReconciledGraph();
     const obsTel = obsService.getTelemetrySnapshot();
     const activeAlerts = this.alertEngine.getActiveAlerts();
-    const streamActive = comm.authenticated ? Boolean(obsStatus.streamActive) : null;
+    // 09F-R1: NEVER coerce null streamActive to false; preserve null as UNKNOWN when not confirmed by OBS.
+    const streamActive = comm.authenticated && obsGraph.streamActive !== null ? obsGraph.streamActive : null;
 
     const health = aggregateOperationalHealth({
       obsConnectionState: comm.connectionState,

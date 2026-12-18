@@ -28,6 +28,8 @@ export interface ReconciledSceneGraph {
   transitionInProgress: boolean;
   stale: boolean;
   syncedAt: number | null;
+  /** Timestamp of the most recent read-only verification of Program's direct/group/nested sources (NEVER extended by Program/Stream alone). */
+  programSourcesVerifiedAt?: number | null;
   obsVersion: string | null;
   currentProgramScene: string;
   currentPreviewScene: string;
@@ -77,6 +79,7 @@ export function createEmptyReconciledGraph(generation = 0): ReconciledSceneGraph
     transitionInProgress: false,
     stale: true,
     syncedAt: null,
+    programSourcesVerifiedAt: null,
     obsVersion: null,
     currentProgramScene: '',
     currentPreviewScene: '',
@@ -304,7 +307,12 @@ export async function reconcileOBSGraph(
   if (fetcher.getStudioModeEnabled) {
     try {
       const st = await fetcher.getStudioModeEnabled();
-      if (typeof st?.studioModeEnabled === 'boolean') studioMode = st.studioModeEnabled;
+      if (typeof st?.studioModeEnabled === 'boolean') {
+        studioMode = st.studioModeEnabled;
+      } else {
+        incompleteContainers.push('studioMode');
+        rpcErrors.push({ rpc: 'GetStudioModeEnabled', message: 'studioModeEnabled missing or invalid' });
+      }
     } catch (err: any) {
       incompleteContainers.push('studioMode');
       rpcErrors.push({ rpc: 'GetStudioModeEnabled', message: String(err?.message || 'error') });
@@ -361,6 +369,7 @@ export async function reconcileOBSGraph(
   }
   const graphComplete = incompleteContainers.length === 0;
 
+  const syncedAt = Date.now();
   return {
     revision: previousRevision + 1,
     generation,
@@ -368,7 +377,8 @@ export async function reconcileOBSGraph(
     graphComplete,
     transitionInProgress: false,
     stale: false,
-    syncedAt: Date.now(),
+    syncedAt,
+    programSourcesVerifiedAt: graphComplete ? syncedAt : null,
     obsVersion,
     currentProgramScene,
     currentPreviewScene,
@@ -384,6 +394,224 @@ export async function reconcileOBSGraph(
     incompleteContainers,
     optionalWarnings,
     rpcErrors,
+  };
+}
+
+/**
+ * Bounded read-only verification of ONLY the active Program scene subtree:
+ * top-level items, OBS groups (GetGroupSceneItemList, including nested groups),
+ * and nested scenes (GetSceneItemList with cycle protection).
+ *
+ * Intentionally does NOT refresh full-collection `graph.syncedAt`; updates only
+ * Program-subtree visibility evidence (`programSourcesVerifiedAt`) so linked graphics
+ * remain genuinely verified between full 60 s inventory reconciliations without
+ * faking full-inventory freshness or widening the 10 s Guardian TTL.
+ */
+export interface ProgramSceneTreeVerification {
+  complete: boolean;
+  sceneName: string;
+  items: ReconciledSceneItem[];
+  flatSources: OBSSceneSource[];
+  groupItems: Record<string, ReconciledSceneItem[]>;
+  incompleteContainers: string[];
+  rpcErrors: Array<{ rpc: string; target?: string; message: string }>;
+  verifiedAt: number;
+}
+
+export async function reconcileProgramSceneTree(
+  fetcher: Pick<OBSGraphFetcher, 'getSceneItemList' | 'getGroupSceneItemList' | 'getInputSettings'>,
+  programSceneName: string,
+  knownSceneNames: ReadonlySet<string>,
+  isCurrentGeneration: () => boolean = () => true,
+): Promise<ProgramSceneTreeVerification> {
+  const incompleteContainers: string[] = [];
+  const rpcErrors: Array<{ rpc: string; target?: string; message: string }> = [];
+  const rawSceneItems = new Map<string, any[]>();
+  const rawGroupItems = new Map<string, any[]>();
+  const inputUrlCache = new Map<string, Promise<string | undefined>>();
+
+  if (!programSceneName || !knownSceneNames.has(programSceneName)) {
+    return {
+      complete: false,
+      sceneName: programSceneName,
+      items: [],
+      flatSources: [],
+      groupItems: {},
+      incompleteContainers: ['programScene'],
+      rpcErrors: [{ rpc: 'GetSceneItemList', target: programSceneName, message: 'Program not in scene inventory' }],
+      verifiedAt: Date.now(),
+    };
+  }
+
+  const resolveBrowserUrl = (inputName: string): Promise<string | undefined> => {
+    if (!fetcher.getInputSettings) return Promise.resolve(undefined);
+    let cached = inputUrlCache.get(inputName);
+    if (!cached) {
+      cached = fetcher.getInputSettings(inputName)
+        .then((res) => (typeof res?.inputSettings?.url === 'string' && res.inputSettings.url ? res.inputSettings.url : undefined))
+        .catch(() => undefined);
+      inputUrlCache.set(inputName, cached);
+    }
+    return cached;
+  };
+
+  const sceneQueue: string[] = [programSceneName];
+  const seenScenes = new Set<string>([programSceneName]);
+  const groupQueue: string[] = [];
+  const seenGroups = new Set<string>();
+
+  const discoverNested = (items: any[]) => {
+    for (const item of items) {
+      const name = typeof item?.sourceName === 'string' ? item.sourceName : '';
+      if (!name) continue;
+      if (item?.isGroup === true) {
+        if (!seenGroups.has(name)) {
+          seenGroups.add(name);
+          groupQueue.push(name);
+        }
+      } else if (item?.sourceType === 'OBS_SOURCE_TYPE_SCENE' && knownSceneNames.has(name)) {
+        if (!seenScenes.has(name)) {
+          seenScenes.add(name);
+          sceneQueue.push(name);
+        }
+      }
+    }
+  };
+
+  while (sceneQueue.length > 0 || groupQueue.length > 0) {
+    if (!isCurrentGeneration()) {
+      return {
+        complete: false,
+        sceneName: programSceneName,
+        items: [],
+        flatSources: [],
+        groupItems: {},
+        incompleteContainers: ['generation_changed'],
+        rpcErrors,
+        verifiedAt: Date.now(),
+      };
+    }
+
+    if (sceneQueue.length > 0) {
+      const targetScene = sceneQueue.shift()!;
+      try {
+        const res = await fetcher.getSceneItemList(targetScene);
+        if (Array.isArray(res?.sceneItems)) {
+          rawSceneItems.set(targetScene, res.sceneItems);
+          discoverNested(res.sceneItems);
+        } else {
+          incompleteContainers.push(targetScene);
+          rpcErrors.push({ rpc: 'GetSceneItemList', target: targetScene, message: 'sceneItems missing or invalid' });
+        }
+      } catch (err: any) {
+        incompleteContainers.push(targetScene);
+        rpcErrors.push({ rpc: 'GetSceneItemList', target: targetScene, message: String(err?.message || 'error') });
+      }
+      continue;
+    }
+
+    const groupName = groupQueue.shift()!;
+    if (!fetcher.getGroupSceneItemList) {
+      incompleteContainers.push(`group:${groupName}`);
+      rpcErrors.push({ rpc: 'GetGroupSceneItemList', target: groupName, message: 'fetcher unavailable' });
+      continue;
+    }
+    try {
+      const res = await fetcher.getGroupSceneItemList(groupName);
+      if (Array.isArray(res?.sceneItems)) {
+        rawGroupItems.set(groupName, res.sceneItems);
+        discoverNested(res.sceneItems);
+      } else {
+        incompleteContainers.push(`group:${groupName}`);
+        rpcErrors.push({ rpc: 'GetGroupSceneItemList', target: groupName, message: 'sceneItems missing or invalid' });
+      }
+    } catch (err: any) {
+      incompleteContainers.push(`group:${groupName}`);
+      rpcErrors.push({ rpc: 'GetGroupSceneItemList', target: groupName, message: String(err?.message || 'error') });
+    }
+  }
+
+  const expandContainer = async (
+    items: any[],
+    parentPath: string[],
+    parentEnabled: boolean,
+    visitedScenes: Set<string>,
+  ): Promise<ReconciledSceneItem[]> => {
+    const results: ReconciledSceneItem[] = [];
+    for (const item of items) {
+      const itemEnabled = Boolean(item?.sceneItemEnabled);
+      const effectiveEnabled = parentEnabled && itemEnabled;
+      const isGroup = Boolean(item?.isGroup);
+      const sourceType = String(item?.sourceType || (isGroup ? 'OBS_SOURCE_TYPE_SCENE' : 'OBS_SOURCE_TYPE_INPUT'));
+      const type = String(item?.inputKind || item?.sourceType || 'source');
+      const name = String(item?.sourceName || '');
+      const sceneItemId = Number(item?.sceneItemId);
+
+      let browserUrl: string | undefined;
+      if (type === 'browser_source' && name) {
+        browserUrl = await resolveBrowserUrl(name);
+      }
+
+      results.push({
+        id: String(item?.sceneItemId ?? ''),
+        sceneItemId,
+        name,
+        type,
+        sourceType,
+        isGroup,
+        enabled: itemEnabled,
+        locked: Boolean(item?.sceneItemLocked),
+        browserUrl,
+        containerPath: [...parentPath],
+        effectiveEnabled,
+      });
+
+      if (isGroup && name) {
+        const gItems = rawGroupItems.get(name);
+        if (gItems) {
+          const children = await expandContainer(gItems, [...parentPath, name], effectiveEnabled, visitedScenes);
+          results.push(...children);
+        }
+      } else if (!isGroup && sourceType === 'OBS_SOURCE_TYPE_SCENE' && name && knownSceneNames.has(name)) {
+        if (!visitedScenes.has(name)) {
+          const nextVisited = new Set(visitedScenes);
+          nextVisited.add(name);
+          const nestedItems = rawSceneItems.get(name);
+          if (nestedItems) {
+            const children = await expandContainer(nestedItems, [...parentPath, name], effectiveEnabled, nextVisited);
+            results.push(...children);
+          } else {
+            incompleteContainers.push(`nested:${name}`);
+          }
+        }
+      }
+    }
+    return results;
+  };
+
+  const rootItems = rawSceneItems.get(programSceneName) || [];
+  const expanded = await expandContainer(rootItems, [programSceneName], true, new Set([programSceneName]));
+  const groupItems: Record<string, ReconciledSceneItem[]> = {};
+  for (const [groupName, gItems] of rawGroupItems.entries()) {
+    groupItems[groupName] = await expandContainer(gItems, [groupName], true, new Set());
+  }
+
+  return {
+    complete: incompleteContainers.length === 0,
+    sceneName: programSceneName,
+    items: expanded,
+    flatSources: expanded.map((it) => ({
+      id: it.id,
+      name: it.name,
+      type: it.type,
+      enabled: it.effectiveEnabled,
+      locked: it.locked,
+      ...(it.browserUrl ? { browserUrl: it.browserUrl } : {}),
+    })),
+    groupItems,
+    incompleteContainers,
+    rpcErrors,
+    verifiedAt: Date.now(),
   };
 }
 
@@ -405,10 +633,17 @@ export function evaluateSourceVisibilityInProgram(
   if (!graph.synchronized || graph.stale || !graph.graphComplete || graph.transitionInProgress || !graph.currentProgramScene) {
     return 'UNKNOWN';
   }
-  if (options?.maxFreshnessMs && graph.syncedAt !== null) {
-    const now = options.nowMs ?? Date.now();
-    if (now - graph.syncedAt > options.maxFreshnessMs) {
-      return 'UNKNOWN';
+  if (options?.maxFreshnessMs !== undefined) {
+    const hasWallTimestamp = typeof graph.programSourcesVerifiedAt === 'number' || typeof graph.syncedAt === 'number';
+    if (hasWallTimestamp) {
+      const verifiedAt = graph.programSourcesVerifiedAt !== undefined ? graph.programSourcesVerifiedAt : graph.syncedAt;
+      if (verifiedAt === null) {
+        return 'UNKNOWN';
+      }
+      const now = options.nowMs ?? Date.now();
+      if (now - verifiedAt > options.maxFreshnessMs) {
+        return 'UNKNOWN';
+      }
     }
   }
   const programItems = graph.detailedByScene[graph.currentProgramScene];
