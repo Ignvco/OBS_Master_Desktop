@@ -315,7 +315,12 @@ export async function reconcileOBSGraph(
   if (fetcher.getStreamStatus) {
     try {
       const s = await fetcher.getStreamStatus();
-      if (typeof s?.outputActive === 'boolean') streamActive = s.outputActive;
+      if (typeof s?.outputActive === 'boolean') {
+        streamActive = s.outputActive;
+      } else {
+        incompleteContainers.push('streamStatus');
+        rpcErrors.push({ rpc: 'GetStreamStatus', message: 'outputActive missing or invalid' });
+      }
     } catch (err: any) {
       incompleteContainers.push('streamStatus');
       rpcErrors.push({ rpc: 'GetStreamStatus', message: String(err?.message || 'error') });
@@ -350,7 +355,11 @@ export async function reconcileOBSGraph(
 
   const currentProgramScene = typeof sceneList?.currentProgramSceneName === 'string' ? sceneList.currentProgramSceneName : '';
   const currentPreviewScene = typeof sceneList?.currentPreviewSceneName === 'string' ? sceneList.currentPreviewSceneName : '';
-  const graphComplete = incompleteContainers.length === 0 && Boolean(currentProgramScene);
+  if (!currentProgramScene || !sceneNameSet.has(currentProgramScene)) {
+    incompleteContainers.push('programScene');
+    rpcErrors.push({ rpc: 'GetSceneList', message: 'Program not in scene inventory' });
+  }
+  const graphComplete = incompleteContainers.length === 0;
 
   return {
     revision: previousRevision + 1,

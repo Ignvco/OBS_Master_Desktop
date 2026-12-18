@@ -181,6 +181,9 @@ function generateId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+// Same upper bound as Broadcast Guardian. Do not extend upon TCP / GetStats alone.
+const OBS_EVIDENCE_TTL_MS = 10_000;
+
 export class OBSWebSocketService {
   private static instance: OBSWebSocketService;
 
@@ -203,6 +206,9 @@ export class OBSWebSocketService {
   private authTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
+  private evidenceTimer: ReturnType<typeof setTimeout> | null = null;
+  private recoveryTimer: ReturnType<typeof setTimeout> | null = null;
+  private recoveryDelayMs = 5000;
   private resyncDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
   private handshake: { generation: number; resolve: (ok: boolean) => void; timer: ReturnType<typeof setTimeout> } | null = null;
@@ -598,7 +604,49 @@ export class OBSWebSocketService {
     this.notify();
   }
 
+  private cancelEvidenceTimers() {
+    if (this.evidenceTimer !== null) clearTimeout(this.evidenceTimer);
+    if (this.recoveryTimer !== null) clearTimeout(this.recoveryTimer);
+    this.evidenceTimer = null;
+    this.recoveryTimer = null;
+  }
+
+  private hasActiveControl(generation: number): boolean {
+    return generation === this.activeGeneration && !this.manualDisconnect
+      && this.ws?.readyState === WebSocket.OPEN && this.status.protocolAuthenticated === true;
+  }
+
+  // Retry only read-only reconciliation. No reauthentication, user commands or publications.
+  private scheduleGraphRecovery(generation: number) {
+    if (!this.hasActiveControl(generation) || this.recoveryTimer !== null) return;
+    this.recoveryTimer = setTimeout(() => {
+      this.recoveryTimer = null;
+      if (!this.hasActiveControl(generation) || this.connectionState !== 'DEGRADED') return;
+      void this.syncWithOBS(generation);
+    }, this.recoveryDelayMs);
+    this.recoveryDelayMs = Math.min(this.recoveryDelayMs * 2, 30_000);
+  }
+
+  private armEvidenceExpiry(generation: number, verifiedAt: number) {
+    this.cancelEvidenceTimers();
+    this.recoveryDelayMs = 5000;
+    this.evidenceTimer = setTimeout(() => {
+      this.evidenceTimer = null;
+      if (!this.hasActiveControl(generation) || this.lastCriticalVerifyAtMs !== verifiedAt) return;
+      this.lastCriticalVerifyAtMs = null;
+      this.notifyGuardianInvalidate('obs_evidence_expired');
+      // A newer full reconciliation is responsible for its own outcome.
+      if (this.connectionState !== 'READY') return;
+      this.graph.stale = true;
+      this.graph.synchronized = false;
+      this.transitionState('DEGRADED', 'Verificación de OBS vencida', 'OBS_EVIDENCE_EXPIRED');
+      this.scheduleGraphRecovery(generation);
+    }, Math.max(1, verifiedAt + OBS_EVIDENCE_TTL_MS + 1 - Date.now()));
+  }
+
   private clearSessionTimers() {
+    this.cancelEvidenceTimers();
+    this.recoveryDelayMs = 5000;
     if (this.connectTimer) {
       clearTimeout(this.connectTimer);
       this.connectTimer = null;
@@ -1427,6 +1475,8 @@ export class OBSWebSocketService {
     }
     if (this.syncInFlight) return await this.syncInFlight;
 
+    const controlSocket = this.ws;
+    const stillCurrent = () => this.ws === controlSocket && this.hasActiveControl(generation);
     const syncStartMono = nowMonotonicMs();
     const task: Promise<OBSSyncOutcome> = (async () => {
       if (this.connectionState === 'IDENTIFIED' || this.connectionState === 'READY' || this.connectionState === 'DEGRADED') {
@@ -1449,10 +1499,10 @@ export class OBSWebSocketService {
           },
           generation,
           this.graph.revision,
-          () => generation === this.activeGeneration,
+          stillCurrent,
         );
 
-        if (generation !== this.activeGeneration) {
+        if (!stillCurrent()) {
           return {
             ok: false,
             generation,
@@ -1481,18 +1531,8 @@ export class OBSWebSocketService {
         if (reconciled.recordingActive !== null) this.status.recordingActive = reconciled.recordingActive;
         if (reconciled.virtualCamActive !== null) this.status.virtualCamActive = reconciled.virtualCamActive;
 
-        // Clear uncertain command flags ONLY after authoritative state reconciliation completes
-        this.uncertainCommands.clear();
-
-        if (reconciled.graphComplete && reconciled.syncedAt !== null) {
-          this.lastFullReconciledAtMs = reconciled.syncedAt;
-          this.lastCriticalVerifyAtMs = reconciled.syncedAt;
-        } else {
-          this.lastCriticalVerifyAtMs = null;
-        }
-
         await this.queryStats(generation);
-        if (generation !== this.activeGeneration) {
+        if (!stillCurrent()) {
           return {
             ok: false,
             generation,
@@ -1510,6 +1550,21 @@ export class OBSWebSocketService {
         }
 
         const durationMs = Math.max(0, Math.round(nowMonotonicMs() - syncStartMono));
+        const stamp = reconciled.syncedAt;
+        if (reconciled.graphComplete && (stamp === null || Date.now() - stamp > OBS_EVIDENCE_TTL_MS)) {
+          reconciled.graphComplete = false;
+          reconciled.incompleteContainers.push('expired');
+        }
+        if (reconciled.graphComplete && stamp !== null) {
+          this.uncertainCommands.clear();
+          this.lastFullReconciledAtMs = stamp;
+          this.lastCriticalVerifyAtMs = stamp;
+          this.armEvidenceExpiry(generation, stamp);
+        } else {
+          this.lastCriticalVerifyAtMs = null;
+          reconciled.synchronized = false;
+          reconciled.stale = true;
+        }
         const outcome: OBSSyncOutcome = {
           ok: reconciled.graphComplete,
           generation,
@@ -1534,11 +1589,16 @@ export class OBSWebSocketService {
         }
 
         this.transitionState(reconciled.graphComplete ? 'READY' : 'DEGRADED', outcome.error ?? null, reconciled.graphComplete ? null : 'OBS_GRAPH_INCOMPLETE');
+        if (!reconciled.graphComplete) {
+          this.cancelEvidenceTimers();
+          this.notifyGuardianInvalidate('obs_graph_incomplete');
+          this.scheduleGraphRecovery(generation);
+        }
         return outcome;
       } catch (err: any) {
         const durationMs = Math.max(0, Math.round(nowMonotonicMs() - syncStartMono));
         const errMsg = err?.message || 'error';
-        if (generation !== this.activeGeneration) {
+        if (!stillCurrent()) {
           return {
             ok: false,
             generation,
@@ -1575,7 +1635,9 @@ export class OBSWebSocketService {
         if (this.status.authenticated) {
           this.transitionState('DEGRADED', `Sincronización OBS incompleta: ${errMsg}`, 'OBS_SYNC_FAILED');
         }
+        this.cancelEvidenceTimers();
         this.notifyGuardianInvalidate('obs_sync_failed');
+        this.scheduleGraphRecovery(generation);
         this.addLog('warn', `Reconciliación OBS fallida en ${durationMs} ms (gen #${generation}): ${errMsg}`);
         return outcome;
       }
@@ -1755,13 +1817,16 @@ export class OBSWebSocketService {
           void this.syncWithOBS(generation);
         } else if (wallNow - lastVerify >= this.opts.criticalVerifyIntervalMs) {
           try {
+            const checkedGraph = this.graph;
             const progRes = await this.sendRequest<{ currentProgramSceneName?: string }>('GetCurrentProgramScene');
-            if (generation !== this.activeGeneration) return;
+            if (!this.hasActiveControl(generation) || this.graph !== checkedGraph
+              || this.connectionState !== 'READY' || this.syncInFlight || this.graph.stale
+              || !this.graph.synchronized || !this.graph.graphComplete) return;
             const liveProgram = typeof progRes?.currentProgramSceneName === 'string' ? progRes.currentProgramSceneName : '';
             if (liveProgram && liveProgram === this.graph.currentProgramScene) {
               const verifiedAt = Date.now();
               this.lastCriticalVerifyAtMs = verifiedAt;
-              this.graph.syncedAt = verifiedAt;
+              this.armEvidenceExpiry(generation, verifiedAt);
             } else if (liveProgram && liveProgram !== this.graph.currentProgramScene) {
               this.invalidateAndScheduleResync(generation, 'ProgramSceneDriftDetected');
             }
