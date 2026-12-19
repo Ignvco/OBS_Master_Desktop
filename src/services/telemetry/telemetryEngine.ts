@@ -332,7 +332,7 @@ export function buildSyntheticLabSnapshot(scenario: string): MissionControlSnaps
     status: 'READY',
     instanceId: 'lab-eng-91a4b2c0',
     protocolVersion: 1,
-    version: '4.2.0-rc.5',
+    version: '4.2.0-rc.6',
     uptimeSeconds: 1842,
     httpLatencyMs: 1.4,
     sseClients: 3,
@@ -984,7 +984,7 @@ export class TelemetryEngine {
   public async exportSanitizedIncident(): Promise<SanitizedIncidentBundle> {
     const snap = this.getSnapshot();
     return await buildSanitizedIncidentBundle({
-      appVersion: '4.2.0-rc.5',
+      appVersion: '4.2.0-rc.6',
       health: snap.health,
       rawSamples: snap.rawHistory,
       aggregatedBuckets: this.historyStore.getAggregatedBuckets(),

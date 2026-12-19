@@ -90,9 +90,9 @@ test('09D.1 B01-GRD-001 visibility invalidates on WS loss without mutating publi
   const baseUrl = `http://127.0.0.1:${engine.port}`;
 
   try {
-    // 1. Cold start: health is valid JSON, version 4.2.0-rc.5, visibilityState OBS_VISIBILITY_UNKNOWN
+    // 1. Cold start: health is valid JSON, version 4.2.0-rc.6, visibilityState OBS_VISIBILITY_UNKNOWN
     const h0 = await (await fetch(`${baseUrl}/api/station/health`)).json();
-    assert.equal(h0.version, '4.2.0-rc.5');
+    assert.equal(h0.version, '4.2.0-rc.6');
     assert.equal(h0.visibilityState, 'OBS_VISIBILITY_UNKNOWN');
     assert.equal(h0.obsControlConnected, false);
 
@@ -491,24 +491,24 @@ test('09D.7 / 09D.8 version 4.2.0-rc.2 / 4.2.0~rc2 consistency, obsolete V3.0 re
   const rootLock = JSON.parse(fs.readFileSync(path.join(ROOT, 'package-lock.json'), 'utf8'));
   const deskLock = JSON.parse(fs.readFileSync(path.join(ROOT, 'desktop-app', 'package-lock.json'), 'utf8'));
 
-  assert.equal(rootPkg.version, '4.2.0-rc.5');
-  assert.equal(deskPkg.version, '4.2.0-rc.5');
-  assert.equal(rootLock.version, '4.2.0-rc.5');
-  assert.equal(deskLock.version, '4.2.0-rc.5');
-  assert.equal(ENGINE_VERSION, '4.2.0-rc.5');
+  assert.equal(rootPkg.version, '4.2.0-rc.6');
+  assert.equal(deskPkg.version, '4.2.0-rc.6');
+  assert.equal(rootLock.version, '4.2.0-rc.6');
+  assert.equal(deskLock.version, '4.2.0-rc.6');
+  assert.equal(ENGINE_VERSION, '4.2.0-rc.6');
 
   // Obsolete V3.0 badges removed from Header & MissionControlSpace
   const headerSrc = fs.readFileSync(path.join(ROOT, 'src', 'components', 'common', 'Header.tsx'), 'utf8');
   const mcSrc = fs.readFileSync(path.join(ROOT, 'src', 'components', 'spaces', 'MissionControlSpace.tsx'), 'utf8');
   assert.doesNotMatch(headerSrc, /V3\.0/);
   assert.doesNotMatch(mcSrc, /V3\.0/);
-  assert.match(headerSrc, /4\.2\.0-rc\.5/);
+  assert.match(headerSrc, /4\.2\.0-rc\.6/);
 
-  // Debian R1 (0755 root) & R2 (Categories=AudioVideo;Video;) + 4.2.0~rc5
+  // Debian R1 (0755 root) & R2 (Categories=AudioVideo;Video;) + 4.2.0~rc6
   const debPath = path.join(ROOT, 'scripts', 'build-linux-deb.sh');
   execFileSync('bash', ['-n', debPath]);
   const debSrc = fs.readFileSync(debPath, 'utf8');
-  assert.match(debSrc, /DEB_VERSION="4\.2\.0~rc5"/);
+  assert.match(debSrc, /DEB_VERSION="4\.2\.0~rc6"/);
   assert.match(debSrc, /chmod 0755 "\$\{STAGE_DIR\}"/);
   assert.match(debSrc, /chmod 0644 "\$\{STAGE_DIR\}\/opt\/\$\{PKG_NAME\}\/resources\/app\.asar"/);
   assert.match(debSrc, /Categories=AudioVideo;Video;$/m);

@@ -1,7 +1,7 @@
 {
   "name": "stdq-obs-master",
   "private": true,
-  "version": "4.2.0-rc.5",
+  "version": "4.2.0-rc.6",
   "type": "module",
   "scripts": {
     "dev": "vite --host localhost --port 3000",

@@ -11,7 +11,7 @@ const DESKTOP = join(ROOT, 'desktop-app');
 
 test('01C packaging manifest pins @electron/packager 20.3.1 and electron 45.8.1 with zero runtime deps', () => {
   const pkg = JSON.parse(readFileSync(join(DESKTOP, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '4.2.0-rc.5');
+  assert.equal(pkg.version, '4.2.0-rc.6');
   assert.equal(pkg.dependencies, undefined);
   assert.equal(pkg.devDependencies.electron, '45.8.1');
   assert.equal(pkg.devDependencies['@electron/packager'], '20.3.1');
@@ -60,7 +60,7 @@ test('01C native Linux .deb script enforces /opt/obs-master, chrome-sandbox 4755
   const debSrc = readFileSync(join(ROOT, 'scripts/build-linux-deb.sh'), 'utf8');
   const activeLines = debSrc.split('\n').filter(line => !line.trim().startsWith('#')).join('\n');
   assert.match(activeLines, /PKG_NAME="obs-master"/);
-  assert.match(activeLines, /DEB_VERSION="4\.2\.0~rc5"/);
+  assert.match(activeLines, /DEB_VERSION="4\.2\.0~rc6"/);
   assert.match(activeLines, /chmod 0755 "\$\{STAGE_DIR\}"/);
   assert.match(activeLines, /Categories=AudioVideo;Video;$/m);
   assert.doesNotMatch(activeLines, /Categories=.*Broadcasting/);
