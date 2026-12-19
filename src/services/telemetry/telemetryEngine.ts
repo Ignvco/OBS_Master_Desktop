@@ -26,9 +26,22 @@ import {
 import { broadcastGuardian } from '../guardian/broadcastGuardian.ts';
 import { nowMonotonicMs } from './telemetryContract.ts';
 
+/**
+ * 09H Monotonic freshness bound for Graphics Engine health probes:
+ * Background polling cadence (4,000 ms) × 2 cycles + 1,500 ms HTTP timeout + 500 ms scheduling jitter = 10,000 ms.
+ * Matches OBS evidence TTL (10,000 ms); a cached READY older than this bound NEVER authorizes actions.
+ */
+export const GRAPHICS_HEALTH_MAX_FRESHNESS_MS = 10_000;
+export const GRAPHICS_SUSPEND_CLOCK_DRIFT_MS = 5_000;
+export const EXPECTED_GRAPHICS_SERVICE_NAME = 'graphics-engine';
+export const EXPECTED_GRAPHICS_PROTOCOL_VERSION = 1;
+
 export interface GraphicsEngineHealthView {
   reachable: boolean;
   status: 'READY' | 'DEGRADED' | 'OFFLINE' | 'UNKNOWN';
+  service?: string | null;
+  liveness?: boolean | null;
+  readiness?: boolean | null;
   instanceId: string | null;
   protocolVersion: number | null;
   version: string | null;
@@ -42,7 +55,80 @@ export interface GraphicsEngineHealthView {
   recoveryAction: string;
   pendingWrites: number | null;
   lastSampleWallMs: number | null;
+  lastSampleMonoMs?: number | null;
+  freshnessMs?: number | null;
+  stale?: boolean;
+  statusReason?: string;
+  instanceChanged?: boolean;
   rawPayload: Record<string, unknown> | null;
+}
+
+export interface GraphicsHealthEvaluation {
+  effectiveStatus: GraphicsEngineHealthView['status'];
+  stale: boolean;
+  freshnessMs: number | null;
+  reason: string;
+}
+
+/**
+ * Pure monotonic freshness & suspend detector for Graphics Engine health (Fase 09H).
+ * Guarantees a cached READY cannot authorize operations once expired or after OS suspend/clock jump.
+ */
+export function evaluateGraphicsHealthFreshness(
+  graphics: GraphicsEngineHealthView,
+  nowMonoMs = nowMonotonicMs(),
+  nowWallMs = Date.now(),
+  maxFreshnessMs = GRAPHICS_HEALTH_MAX_FRESHNESS_MS,
+): GraphicsHealthEvaluation {
+  const sampleMono = graphics.lastSampleMonoMs;
+  const sampleWall = graphics.lastSampleWallMs;
+  const monoAge =
+    typeof sampleMono === 'number' && Number.isFinite(sampleMono)
+      ? Math.round(nowMonoMs - sampleMono)
+      : null;
+
+  if (graphics.status === 'READY') {
+    if (monoAge === null || !Number.isFinite(monoAge) || monoAge < 0) {
+      return {
+        effectiveStatus: 'UNKNOWN',
+        stale: true,
+        freshnessMs: null,
+        reason: monoAge === null ? 'NEVER_SAMPLED' : 'INVALID_SAMPLE_CLOCK',
+      };
+    }
+    if (typeof sampleWall === 'number' && Number.isFinite(sampleWall)) {
+      const wallDelta = nowWallMs - sampleWall;
+      if (Math.abs(wallDelta - monoAge) > GRAPHICS_SUSPEND_CLOCK_DRIFT_MS) {
+        return {
+          effectiveStatus: 'UNKNOWN',
+          stale: true,
+          freshnessMs: monoAge,
+          reason: 'SUSPEND_OR_CLOCK_JUMP',
+        };
+      }
+    }
+    if (monoAge > maxFreshnessMs) {
+      return {
+        effectiveStatus: 'UNKNOWN',
+        stale: true,
+        freshnessMs: monoAge,
+        reason: 'HEALTH_EXPIRED',
+      };
+    }
+    return {
+      effectiveStatus: 'READY',
+      stale: false,
+      freshnessMs: monoAge,
+      reason: graphics.statusReason || 'OK',
+    };
+  }
+
+  return {
+    effectiveStatus: graphics.status,
+    stale: monoAge === null || monoAge < 0 || monoAge > maxFreshnessMs,
+    freshnessMs: monoAge !== null && monoAge >= 0 ? monoAge : null,
+    reason: graphics.statusReason || (graphics.status === 'UNKNOWN' ? 'NEVER_SAMPLED' : graphics.status),
+  };
 }
 
 export interface HostTelemetryView {
@@ -128,6 +214,9 @@ export type TelemetryListener = (snapshot: MissionControlSnapshot) => void;
 const EMPTY_GRAPHICS: GraphicsEngineHealthView = {
   reachable: false,
   status: 'UNKNOWN',
+  service: null,
+  liveness: null,
+  readiness: null,
   instanceId: null,
   protocolVersion: null,
   version: null,
@@ -141,6 +230,11 @@ const EMPTY_GRAPHICS: GraphicsEngineHealthView = {
   recoveryAction: 'none',
   pendingWrites: null,
   lastSampleWallMs: null,
+  lastSampleMonoMs: null,
+  freshnessMs: null,
+  stale: true,
+  statusReason: 'NEVER_SAMPLED',
+  instanceChanged: false,
   rawPayload: null,
 };
 
@@ -747,10 +841,13 @@ export class TelemetryEngine {
 
   private timer: ReturnType<typeof setInterval> | null = null;
   private sampleInFlight = false;
-  private missionControlVisible = true;
+  private graphicsPollInFlight: Promise<GraphicsEngineHealthView> | null = null;
+  private healthPollSeq = 0;
+  private missionControlVisible = false;
   private tickCount = 0;
   private lastGraphics: GraphicsEngineHealthView = { ...EMPTY_GRAPHICS };
   private lastHost: HostTelemetryView = { ...EMPTY_HOST };
+  private lastHostSampleMonoMs: number | null = null;
   private lastBroadcastState = '';
   private lastCommState = '';
   private lastVisibilityReconcileKey: string | null = null;
@@ -782,6 +879,31 @@ export class TelemetryEngine {
     this.missionControlVisible = visible;
   }
 
+  public getDebugLifecycleStats() {
+    return {
+      listenerCount: this.listeners.size,
+      timerActive: this.timer !== null,
+      missionControlVisible: this.missionControlVisible,
+      sampleInFlight: this.sampleInFlight,
+      healthPollSeq: this.healthPollSeq,
+    };
+  }
+
+  /**
+   * Forces an immediate, single-flight fresh health validation of the Graphics Engine
+   * (used by Broadcast Guardian before requesting and before confirming START_STREAM).
+   */
+  public async revalidateGraphicsEngineNow(): Promise<GraphicsEngineHealthView> {
+    if (this.syntheticScenario) return this.getSnapshot().graphics;
+    if (this.graphicsPollInFlight) {
+      await this.graphicsPollInFlight;
+    }
+    const fresh = await this.pollGraphicsEngineHealth();
+    this.latestSnapshot = this.buildLiveSnapshot(Date.now());
+    this.emit();
+    return fresh;
+  }
+
   public subscribe(listener: TelemetryListener): () => void {
     this.listeners.add(listener);
     listener(this.getSnapshot());
@@ -801,7 +923,7 @@ export class TelemetryEngine {
     void this.collectOnce();
     this.timer = setInterval(() => {
       this.tickCount += 1;
-      // When Mission Control UI is hidden, halve sampling frequency while preserving alert monitoring
+      // When Mission Control UI is hidden, halve sampling frequency (4 s) while preserving background health & alerts
       if (!this.missionControlVisible && this.tickCount % 2 !== 0) return;
       void this.collectOnce();
     }, 2000);
@@ -818,6 +940,25 @@ export class TelemetryEngine {
     if (typeof __OBS_MASTER_ALLOW_LAB_SIMULATIONS__ !== 'undefined' && __OBS_MASTER_ALLOW_LAB_SIMULATIONS__ && this.syntheticScenario) {
       const synthetic = buildSyntheticLabSnapshot(this.syntheticScenario);
       if (synthetic) return synthetic;
+    }
+    // 09H: Always re-evaluate monotonic freshness on read so an expired cached READY immediately surfaces as UNKNOWN!
+    const evalGfx = evaluateGraphicsHealthFreshness(this.lastGraphics, nowMonotonicMs(), Date.now());
+    const effectiveGraphics: GraphicsEngineHealthView = {
+      ...this.lastGraphics,
+      status: evalGfx.effectiveStatus,
+      stale: evalGfx.stale,
+      freshnessMs: evalGfx.freshnessMs,
+      statusReason: evalGfx.reason,
+    };
+    if (
+      effectiveGraphics.status !== this.latestSnapshot.graphics.status
+      || effectiveGraphics.stale !== this.latestSnapshot.graphics.stale
+      || effectiveGraphics.freshnessMs !== this.latestSnapshot.graphics.freshnessMs
+    ) {
+      return {
+        ...this.latestSnapshot,
+        graphics: effectiveGraphics,
+      };
     }
     return this.latestSnapshot;
   }
@@ -910,10 +1051,11 @@ export class TelemetryEngine {
         streamCongestion: obsTel.streamCongestion,
         bitrateKbps: obsTel.bitrate.instantKbps,
         bitrateQuality: obsTel.bitrate.quality,
+        targetFps: obsTel.frames.targetFps,
         activeFps: obsTel.frames.activeFps,
         averageRenderTimeMs: obsTel.frames.averageRenderTimeMs,
         windowFrameLossPercent: hasWindowLoss ? maxWindowLoss : null,
-        graphicsEngineStatus: this.lastGraphics.status,
+        graphicsEngineStatus: evaluateGraphicsHealthFreshness(this.lastGraphics, nowMonoMs, nowWallMs).effectiveStatus,
         persistenceBlocked: this.lastGraphics.recoveryBlocked,
         cpuTempC: this.lastHost.cpuPackageTempC,
         availableMemoryGib: this.lastHost.memoryAvailableGib,
@@ -978,123 +1120,257 @@ export class TelemetryEngine {
     }
   }
 
-  private async pollGraphicsEngineHealth(): Promise<void> {
-    if (typeof fetch !== 'function') return;
-    const t0 = nowMonotonicMs();
-    try {
-      const res = await fetch('/api/station/health', { cache: 'no-store', signal: AbortSignal.timeout(1500) });
-      const latencyMs = Number((nowMonotonicMs() - t0).toFixed(2));
-      if (!res.ok) {
-        this.lastGraphics = { ...EMPTY_GRAPHICS, reachable: false, status: 'DEGRADED', httpLatencyMs: latencyMs, lastSampleWallMs: Date.now() };
-        return;
-      }
-      const data = await res.json() as Record<string, any>;
-      const statusRaw = String(data.status || 'UNKNOWN');
-      const status: GraphicsEngineHealthView['status'] =
-        statusRaw === 'READY' ? 'READY'
-          : statusRaw === 'DEGRADED' ? 'DEGRADED'
-            : 'UNKNOWN';
-      const rec = data.recoveryStatus && typeof data.recoveryStatus === 'object' ? data.recoveryStatus : {};
-      this.lastGraphics = {
-        reachable: true,
-        status,
-        instanceId: typeof data.instanceId === 'string' ? data.instanceId : null,
-        protocolVersion: typeof data.protocolVersion === 'number' ? data.protocolVersion : null,
-        version: typeof data.version === 'string' ? data.version : null,
-        uptimeSeconds: typeof data.uptime === 'number' ? data.uptime : null,
-        httpLatencyMs: latencyMs,
-        sseClients: typeof data.sseClients === 'number' ? data.sseClients : null,
-        activeClients: typeof data.activeClients === 'number' ? data.activeClients : null,
-        publishedRevision: typeof data.publishedRevision === 'number' ? data.publishedRevision : null,
-        persistenceStatus: String(data.persistenceStatus || 'UNKNOWN'),
-        recoveryBlocked: Boolean(rec.blocked),
-        recoveryAction: String(rec.action || 'none'),
-        pendingWrites: typeof data.pendingWrites === 'number' ? data.pendingWrites : null,
-        lastSampleWallMs: Date.now(),
-        rawPayload: data,
+  private pollGraphicsEngineHealth(): Promise<GraphicsEngineHealthView> {
+    if (this.graphicsPollInFlight) return this.graphicsPollInFlight;
+    const seq = ++this.healthPollSeq;
+    const task = (async (): Promise<GraphicsEngineHealthView> => {
+      if (typeof fetch !== 'function') return this.lastGraphics;
+      const t0 = nowMonotonicMs();
+      const prevStatus = this.lastGraphics.status;
+      const prevInstanceId = this.lastGraphics.instanceId;
+
+      const commitGraphics = (next: GraphicsEngineHealthView): GraphicsEngineHealthView => {
+        // Out-of-order late response guard: discard stale HTTP responses superseded by a newer poll
+        if (seq !== this.healthPollSeq) return this.lastGraphics;
+        if (prevStatus === 'READY' && next.status !== 'READY') {
+          broadcastGuardian.invalidateAllConfirmations();
+        }
+        this.lastGraphics = next;
+        return next;
       };
 
-      // B01-RC2-001 (09F): Self-heal engine visibility state if the Graphics Engine restarted
-      // or missed a transient HTTP update while OBS is already READY with fresh verified state.
-      if (status === 'READY') {
-        const obsDiag = obsService.getDiagnostics();
-        const obsFresh =
-          obsDiag.connectionState === 'READY'
-          && obsDiag.operationallyReady
-          && obsDiag.graphComplete
-          && obsDiag.stateFreshnessMs !== null
-          && obsDiag.stateFreshnessMs <= 10_000;
-        const ev = data.visibilityEvidence && typeof data.visibilityEvidence === 'object' ? data.visibilityEvidence : {};
-        const engineOutOfSync =
-          data.visibilityState !== 'OBS_VISIBILITY_CONFIRMED'
-          || data.obsControlConnected !== true
-          || ev.clientSessionId !== obsDiag.clientSessionId
-          || ev.connectionGeneration !== obsDiag.connectionGeneration;
-        const reconcileKey = `${this.lastGraphics.instanceId ?? 'unknown'}:${obsDiag.clientSessionId}:${obsDiag.connectionGeneration}`;
-        if (obsFresh && engineOutOfSync && this.lastVisibilityReconcileKey !== reconcileKey) {
-          this.lastVisibilityReconcileKey = reconcileKey;
-          const prevAttempts = this.visibilityReconcileAttempts.get(reconcileKey) ?? 0;
-          this.visibilityReconcileAttempts.set(reconcileKey, prevAttempts + 1);
-          if (this.visibilityReconcileAttempts.size > 16) {
-            const oldestKey = this.visibilityReconcileAttempts.keys().next().value;
-            if (oldestKey) this.visibilityReconcileAttempts.delete(oldestKey);
+      try {
+        const res = await fetch('/api/station/health', { cache: 'no-store', signal: AbortSignal.timeout(1500) });
+        const nowMono = nowMonotonicMs();
+        const nowWall = Date.now();
+        const latencyMs = Number((nowMono - t0).toFixed(2));
+        if (!res.ok) {
+          return commitGraphics({
+            ...EMPTY_GRAPHICS,
+            reachable: true,
+            status: 'DEGRADED',
+            httpLatencyMs: latencyMs,
+            lastSampleWallMs: nowWall,
+            lastSampleMonoMs: nowMono,
+            freshnessMs: 0,
+            stale: false,
+            statusReason: `HTTP_ERROR_${res.status}`,
+          });
+        }
+
+        let data: Record<string, any>;
+        try {
+          const parsed = await res.json();
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error('non-object');
           }
-          const st = obsService.getStatus();
-          const verifiedSourceCount = st.scenes.reduce((sum, sc) => sum + sc.sources.length, 0);
-          const seq = obsService.nextVisibilitySequence();
-          void SharedStation.reportObsVisibility({
-            visibilityState: 'OBS_VISIBILITY_CONFIRMED',
-            obsConnected: true,
-            clientSessionId: obsDiag.clientSessionId,
-            clientSessionStartedAt: obsDiag.clientSessionStartedAt,
-            connectionGeneration: obsDiag.connectionGeneration,
-            sequence: seq,
-            reason: 'engine_health_resync',
-            programScene: st.currentProgramScene ?? null,
-            verifiedSourceCount,
-            reconciled: true,
-          }).then((res) => {
-            if (!res.ok && !res.superseded) {
-              const definitiveClientRejection = res.httpStatus >= 400 && res.httpStatus < 500;
-              if (definitiveClientRejection) {
-                // 09F-R1: NEVER retry per telemetry cycle on a definitive 409/4xx rejection
-                // (e.g. STALE_CLIENT_SESSION / STALE_CONNECTION_GENERATION / STALE_VISIBILITY_SEQUENCE).
-                this.historyStore.recordIncident(
-                  'STATE_CHANGE',
-                  'WARNING',
-                  `Visibilidad rechazada definitivamente por el motor (HTTP ${res.httpStatus}, ${res.code ?? 'REJECTED'}); sin reintentos automáticos hasta cambio de sesión/generación.`,
-                );
-              } else if ((this.visibilityReconcileAttempts.get(reconcileKey) ?? 0) < 3) {
-                // Bounded retry only for transient network/5xx faults
-                this.lastVisibilityReconcileKey = null;
-              }
+          data = parsed as Record<string, any>;
+        } catch {
+          return commitGraphics({
+            ...EMPTY_GRAPHICS,
+            reachable: true,
+            status: 'UNKNOWN',
+            httpLatencyMs: latencyMs,
+            lastSampleWallMs: nowWall,
+            lastSampleMonoMs: nowMono,
+            freshnessMs: 0,
+            stale: false,
+            statusReason: 'MALFORMED_PAYLOAD',
+          });
+        }
+
+        const service = typeof data.service === 'string' ? data.service : null;
+        const protocolVersion = typeof data.protocolVersion === 'number' && Number.isInteger(data.protocolVersion) ? data.protocolVersion : null;
+        const instanceId = typeof data.instanceId === 'string' && data.instanceId.trim() ? data.instanceId.trim() : null;
+        const version = data.version === undefined ? null : (typeof data.version === 'string' && data.version.trim() ? data.version.trim() : '__INVALID__');
+        const liveness = typeof data.liveness === 'boolean' ? data.liveness : null;
+        const readiness = typeof data.readiness === 'boolean' ? data.readiness : null;
+        const uptimeValid = data.uptime === undefined || (typeof data.uptime === 'number' && Number.isFinite(data.uptime) && data.uptime >= 0);
+        const startedAtValid = data.startedAt === undefined || (typeof data.startedAt === 'string' && Number.isFinite(Date.parse(data.startedAt)));
+
+        const persistenceStatus = typeof data.persistenceStatus === 'string' ? data.persistenceStatus : 'UNKNOWN';
+        const recObj = data.recoveryStatus && typeof data.recoveryStatus === 'object' ? data.recoveryStatus : null;
+        const recStr = typeof data.recoveryStatus === 'string' ? data.recoveryStatus : null;
+        const recoveryBlocked =
+          Boolean(data.recoveryBlocked)
+          || Boolean(recObj?.blocked)
+          || (recStr !== null && !['CLEAN', 'RECOVERED', 'NONE'].includes(recStr.toUpperCase()));
+        const recoveryAction = recObj ? String(recObj.action || 'none') : (recStr || 'none');
+
+        const statusRaw = typeof data.status === 'string' ? data.status : 'UNKNOWN';
+        let status: GraphicsEngineHealthView['status'] = 'UNKNOWN';
+        let statusReason = 'OK';
+
+        if (service !== EXPECTED_GRAPHICS_SERVICE_NAME) {
+          status = 'UNKNOWN';
+          statusReason = 'SERVICE_IDENTITY_MISMATCH';
+        } else if (protocolVersion !== EXPECTED_GRAPHICS_PROTOCOL_VERSION) {
+          status = 'UNKNOWN';
+          statusReason = 'PROTOCOL_INCOMPATIBLE';
+        } else if (!instanceId) {
+          status = 'UNKNOWN';
+          statusReason = 'INSTANCE_ID_MISSING';
+        } else if (version === '__INVALID__' || (version !== null && !/^4\./.test(version))) {
+          status = 'UNKNOWN';
+          statusReason = 'VERSION_INCOMPATIBLE';
+        } else if (!uptimeValid || !startedAtValid) {
+          status = 'UNKNOWN';
+          statusReason = 'INVALID_HEALTH_TIMESTAMPS';
+        } else if (recoveryBlocked || persistenceStatus !== 'OK') {
+          status = 'DEGRADED';
+          statusReason = recoveryBlocked ? `RECOVERY_BLOCKED_${recoveryAction}` : `PERSISTENCE_${persistenceStatus}`;
+        } else if (statusRaw === 'DEGRADED' || liveness !== true || readiness !== true || data.ok === false) {
+          status = statusRaw === 'OFFLINE' ? 'OFFLINE' : 'DEGRADED';
+          statusReason = statusRaw === 'DEGRADED' ? 'ENGINE_REPORTED_DEGRADED' : 'NOT_READY_OR_LIVENESS_FALSE';
+        } else if (statusRaw === 'READY') {
+          status = 'READY';
+          statusReason = 'OK';
+        } else {
+          status = 'UNKNOWN';
+          statusReason = `UNEXPECTED_STATUS_${statusRaw}`;
+        }
+
+        const instanceChanged = Boolean(prevInstanceId && instanceId && prevInstanceId !== instanceId);
+        if (instanceChanged) {
+          broadcastGuardian.invalidateAllConfirmations();
+          this.lastVisibilityReconcileKey = null;
+          this.historyStore.recordIncident(
+            'STATE_CHANGE',
+            'WARNING',
+            `Instancia de Graphics Engine cambiada (${prevInstanceId} -> ${instanceId}); confirmaciones invalidadas y visibilidad en revalidación.`,
+            nowWall,
+          );
+        }
+
+        const committed = commitGraphics({
+          reachable: true,
+          status,
+          service,
+          liveness,
+          readiness,
+          instanceId,
+          protocolVersion,
+          version: version === '__INVALID__' ? null : version,
+          uptimeSeconds: typeof data.uptime === 'number' && Number.isFinite(data.uptime) ? data.uptime : null,
+          httpLatencyMs: latencyMs,
+          sseClients: typeof data.sseClients === 'number' ? data.sseClients : null,
+          activeClients: typeof data.activeClients === 'number' ? data.activeClients : null,
+          publishedRevision: typeof data.publishedRevision === 'number' ? data.publishedRevision : null,
+          persistenceStatus,
+          recoveryBlocked,
+          recoveryAction,
+          pendingWrites: typeof data.pendingWrites === 'number' ? data.pendingWrites : null,
+          lastSampleWallMs: nowWall,
+          lastSampleMonoMs: nowMono,
+          freshnessMs: 0,
+          stale: false,
+          statusReason,
+          instanceChanged,
+          rawPayload: data,
+        });
+
+        // B01-RC2-001 / 09H: Self-heal engine visibility state ONLY when engine genuinely drifted or changed instance,
+        // avoiding duplicate POSTs racing right after App.tsx's own obs_graph_reconciled / obs_evidence_renewed report.
+        if (committed.status === 'READY' && seq === this.healthPollSeq) {
+          const obsDiag = obsService.getDiagnostics();
+          const obsFresh =
+            obsDiag.connectionState === 'READY'
+            && obsDiag.operationallyReady
+            && obsDiag.graphComplete
+            && obsDiag.stateFreshnessMs !== null
+            && obsDiag.stateFreshnessMs <= 10_000;
+          const ev = data.visibilityEvidence && typeof data.visibilityEvidence === 'object' ? data.visibilityEvidence : {};
+          const engineOutOfSync =
+            data.visibilityState !== 'OBS_VISIBILITY_CONFIRMED'
+            || data.obsControlConnected !== true
+            || ev.clientSessionId !== obsDiag.clientSessionId
+            || ev.connectionGeneration !== obsDiag.connectionGeneration;
+          const recentAppSync =
+            obsDiag.lastVisibilitySync !== null
+            && obsDiag.lastVisibilitySync.clientSessionId === obsDiag.clientSessionId
+            && obsDiag.lastVisibilitySync.generation === obsDiag.connectionGeneration
+            && obsDiag.lastVisibilitySync.visibilityState === 'OBS_VISIBILITY_CONFIRMED'
+            && Number.isFinite(Date.parse(obsDiag.lastVisibilitySync.at))
+            && (nowWall - Date.parse(obsDiag.lastVisibilitySync.at)) < 2500;
+          const reconcileKey = `${committed.instanceId ?? 'unknown'}:${obsDiag.clientSessionId}:${obsDiag.connectionGeneration}`;
+          if (obsFresh && engineOutOfSync && (instanceChanged || !recentAppSync) && this.lastVisibilityReconcileKey !== reconcileKey) {
+            this.lastVisibilityReconcileKey = reconcileKey;
+            const prevAttempts = this.visibilityReconcileAttempts.get(reconcileKey) ?? 0;
+            this.visibilityReconcileAttempts.set(reconcileKey, prevAttempts + 1);
+            if (this.visibilityReconcileAttempts.size > 16) {
+              const oldestKey = this.visibilityReconcileAttempts.keys().next().value;
+              if (oldestKey) this.visibilityReconcileAttempts.delete(oldestKey);
             }
-            obsService.recordVisibilitySyncResult({
-              ok: res.ok,
-              httpStatus: res.httpStatus,
-              code: res.code,
-              error: res.error,
-              superseded: res.superseded,
+            const st = obsService.getStatus();
+            const verifiedSourceCount = st.scenes.reduce((sum, sc) => sum + sc.sources.length, 0);
+            const visSeq = obsService.nextVisibilitySequence();
+            void SharedStation.reportObsVisibility({
               visibilityState: 'OBS_VISIBILITY_CONFIRMED',
               obsConnected: true,
               clientSessionId: obsDiag.clientSessionId,
-              generation: obsDiag.connectionGeneration,
-              sequence: seq,
+              clientSessionStartedAt: obsDiag.clientSessionStartedAt,
+              connectionGeneration: obsDiag.connectionGeneration,
+              sequence: visSeq,
               reason: 'engine_health_resync',
-              attempts: res.attempts,
-              at: new Date().toISOString(),
+              programScene: st.currentProgramScene ?? null,
+              verifiedSourceCount,
+              reconciled: true,
+            }).then((syncRes) => {
+              if (!syncRes.ok && !syncRes.superseded) {
+                const definitiveClientRejection = syncRes.httpStatus >= 400 && syncRes.httpStatus < 500;
+                if (definitiveClientRejection) {
+                  this.historyStore.recordIncident(
+                    'STATE_CHANGE',
+                    'WARNING',
+                    `Visibilidad rechazada definitivamente por el motor (HTTP ${syncRes.httpStatus}, ${syncRes.code ?? 'REJECTED'}); sin reintentos automáticos hasta cambio de sesión/generación.`,
+                  );
+                } else if ((this.visibilityReconcileAttempts.get(reconcileKey) ?? 0) < 3) {
+                  this.lastVisibilityReconcileKey = null;
+                }
+              }
+              obsService.recordVisibilitySyncResult({
+                ok: syncRes.ok,
+                httpStatus: syncRes.httpStatus,
+                code: syncRes.code,
+                error: syncRes.error,
+                superseded: syncRes.superseded,
+                visibilityState: 'OBS_VISIBILITY_CONFIRMED',
+                obsConnected: true,
+                clientSessionId: obsDiag.clientSessionId,
+                generation: obsDiag.connectionGeneration,
+                sequence: visSeq,
+                reason: 'engine_health_resync',
+                attempts: syncRes.attempts,
+                at: new Date().toISOString(),
+              });
             });
-          });
+          }
         }
+        return committed;
+      } catch (err: any) {
+        const nowMono = nowMonotonicMs();
+        const nowWall = Date.now();
+        const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+        return commitGraphics({
+          ...EMPTY_GRAPHICS,
+          reachable: false,
+          status: 'OFFLINE',
+          httpLatencyMs: Number((nowMono - t0).toFixed(2)),
+          lastSampleWallMs: nowWall,
+          lastSampleMonoMs: nowMono,
+          freshnessMs: 0,
+          stale: false,
+          statusReason: isTimeout ? 'HEALTH_TIMEOUT' : 'FETCH_OFFLINE',
+        });
       }
-    } catch {
-      this.lastGraphics = {
-        ...EMPTY_GRAPHICS,
-        reachable: false,
-        status: 'OFFLINE',
-        lastSampleWallMs: Date.now(),
-      };
-    }
+    })();
+    this.graphicsPollInFlight = task;
+    void task.finally(() => {
+      if (this.graphicsPollInFlight === task) {
+        this.graphicsPollInFlight = null;
+      }
+    });
+    return task;
   }
 
   private async pollHostTelemetry(): Promise<void> {
@@ -1149,6 +1425,15 @@ export class TelemetryEngine {
     // 09F-R1: NEVER coerce null streamActive to false; preserve null as UNKNOWN when not confirmed by OBS.
     const streamActive = comm.authenticated && obsGraph.streamActive !== null ? obsGraph.streamActive : null;
 
+    const evalGfx = evaluateGraphicsHealthFreshness(this.lastGraphics, nowMonotonicMs(), nowWallMs);
+    const effectiveGraphics: GraphicsEngineHealthView = {
+      ...this.lastGraphics,
+      status: evalGfx.effectiveStatus,
+      stale: evalGfx.stale,
+      freshnessMs: evalGfx.freshnessMs,
+      statusReason: evalGfx.reason,
+    };
+
     const health = aggregateOperationalHealth({
       obsConnectionState: comm.connectionState,
       obsSynchronized: comm.synchronized,
@@ -1157,8 +1442,8 @@ export class TelemetryEngine {
       streamCongestion: obsTel.streamCongestion,
       bitrate: obsTel.bitrate,
       frames: obsTel.frames,
-      graphicsEngineStatus: this.lastGraphics.status,
-      persistenceBlocked: this.lastGraphics.recoveryBlocked,
+      graphicsEngineStatus: effectiveGraphics.status,
+      persistenceBlocked: effectiveGraphics.recoveryBlocked,
       audio: obsTel.audio,
       hostAvailableMemoryGib: this.lastHost.memoryAvailableGib,
       hostCpuTempC: this.lastHost.cpuPackageTempC,
@@ -1175,7 +1460,7 @@ export class TelemetryEngine {
       bitrate: obsTel.bitrate,
       frames: obsTel.frames,
       audio: obsTel.audio,
-      graphics: { ...this.lastGraphics },
+      graphics: effectiveGraphics,
       host: { ...this.lastHost },
       streamActive,
       streamReconnecting: obsTel.streamReconnecting,

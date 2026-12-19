@@ -51,6 +51,11 @@ export interface PreflightInput {
   recordingActive: boolean | null;
   virtualCamActive: boolean | null;
   graphicsEngineStatus: 'READY' | 'DEGRADED' | 'OFFLINE' | 'UNKNOWN';
+  /** Monotonic age in ms of the last validated Graphics Engine health sample (Fase 09H). */
+  graphicsEngineFreshnessMs?: number | null;
+  maxGraphicsFreshnessMs?: number;
+  graphicsEngineStale?: boolean;
+  graphicsEngineStatusReason?: string;
   persistenceBlocked: boolean;
   managedGraphicsBoundCount: number;
   audioSources: Array<{
@@ -59,9 +64,12 @@ export interface PreflightInput {
     muted: boolean | null;
     signalActive: boolean | null;
   }>;
+  /** Optional verified OBS target FPS from GetVideoSettings (used to derive FPS threshold dynamically). */
+  targetFps?: number | null;
   activeFps: number | null;
   hostAvailableMemoryGib: number | null;
   hostCpuTempC: number | null;
+  hostTelemetryStale?: boolean;
   gpuUtilizationSupported: boolean;
   activeAlertCount: number;
   criticalAlertCount: number;
@@ -125,15 +133,32 @@ export function evaluatePreflight(input: PreflightInput): PreflightReport {
         : 'Estado de transmisión desconocido.',
   });
 
-  // 5. Independent Graphics Engine Ready (REQUIRED)
-  const gfxOk = input.graphicsEngineStatus === 'READY';
+  // 5. Independent Graphics Engine Ready & Fresh (REQUIRED — Fase 09H monotonic freshness)
+  const maxGfxFreshnessMs = input.maxGraphicsFreshnessMs ?? 10_000;
+  const gfxAge = input.graphicsEngineFreshnessMs;
+  const gfxFresh =
+    gfxAge === undefined
+      ? !input.graphicsEngineStale
+      : (gfxAge !== null && Number.isFinite(gfxAge) && gfxAge >= 0 && gfxAge <= maxGfxFreshnessMs && !input.graphicsEngineStale);
+  const gfxOk = input.graphicsEngineStatus === 'READY' && gfxFresh;
+  const gfxStatus: PreflightCheckStatus = gfxOk
+    ? 'PASS'
+    : (input.graphicsEngineStatus === 'UNKNOWN' || (input.graphicsEngineStatus === 'READY' && !gfxFresh))
+      ? 'UNKNOWN'
+      : 'FAIL';
+  const gfxReason = input.graphicsEngineStatusReason || (!gfxFresh ? 'HEALTH_EXPIRED' : input.graphicsEngineStatus);
+  const gfxAgeLabel = gfxAge !== undefined && gfxAge !== null && Number.isFinite(gfxAge) ? `${Math.round(gfxAge)} ms` : 'N/D';
   checks.push({
     checkId: 'graphics_engine_ready',
     label: 'Graphics Engine independiente READY',
     severity: 'REQUIRED',
-    status: gfxOk ? 'PASS' : 'FAIL',
+    status: gfxStatus,
     blocking: !gfxOk,
-    detail: gfxOk ? 'Servidor HTTP/SSE local READY.' : `Graphics Engine en estado ${input.graphicsEngineStatus}.`,
+    detail: gfxOk
+      ? (gfxAge !== undefined && gfxAge !== null
+          ? `Servidor HTTP/SSE local READY (edad ${gfxAgeLabel} <= ${maxGfxFreshnessMs} ms).`
+          : 'Servidor HTTP/SSE local READY.')
+      : `Graphics Engine no vigente (${input.graphicsEngineStatus} · motivo=${gfxReason} · edad=${gfxAgeLabel}).`,
   });
 
   // 6. Persistence Clean (REQUIRED)
@@ -191,34 +216,106 @@ export function evaluatePreflight(input: PreflightInput): PreflightReport {
       : 'Sin Browser Sources de OBS MASTER detectadas en Program (informativo/advertencia).',
   });
 
-  // 10. Audio Sources Configured (WARNING — NEVER requires pre-stream live signal!)
+  // 10. Audio Sources Configured (WARNING — NEVER requires pre-stream live signal! Fase 09H)
+  // Explicitly distinguishes: unavailable telemetry (UNKNOWN), absent sources (WARN),
+  // muted sources (WARN), unverified mute state (UNKNOWN), and configured unmuted sources (PASS),
+  // preserving primary route AUDIO — LEXICON ALPHA and contingency AUDIO — SONOBUS.
+  const audioRole = (name: string) =>
+    name === 'AUDIO — LEXICON ALPHA' ? `${name} (principal)`
+      : name === 'AUDIO — SONOBUS' ? `${name} (contingencia)`
+        : name;
+  const hasAnyAudioTelemetry = input.audioSources.length > 0 && input.audioSources.some((s) => s.existsInObs !== null);
   const existingAudio = input.audioSources.filter((s) => s.existsInObs === true);
   const mutedAudio = existingAudio.filter((s) => s.muted === true);
+  const unmutedAudio = existingAudio.filter((s) => s.muted === false);
+  const muteUnknownAudio = existingAudio.filter((s) => s.muted === null);
+
+  let audioStatus: PreflightCheckStatus;
+  let audioDetail: string;
+  if (!hasAnyAudioTelemetry) {
+    audioStatus = 'UNKNOWN';
+    audioDetail = 'Telemetría de audio OBS no disponible o sin verificar (AUDIO — LEXICON ALPHA [principal] / AUDIO — SONOBUS [contingencia]).';
+  } else if (existingAudio.length === 0) {
+    audioStatus = 'WARN';
+    audioDetail = 'Fuentes ausentes en OBS: no se detectaron AUDIO — LEXICON ALPHA (principal) ni AUDIO — SONOBUS (contingencia).';
+  } else if (mutedAudio.length > 0) {
+    audioStatus = 'WARN';
+    audioDetail = `Entrada(s) silenciada(s) (mute): ${mutedAudio.map((m) => audioRole(m.sourceName)).join(', ')}.`;
+  } else if (unmutedAudio.length === 0 && muteUnknownAudio.length > 0) {
+    audioStatus = 'UNKNOWN';
+    audioDetail = `Entrada(s) detectada(s) sin lectura confirmada de mute: ${muteUnknownAudio.map((m) => audioRole(m.sourceName)).join(', ')}.`;
+  } else {
+    audioStatus = 'PASS';
+    const signalNotes = unmutedAudio.map((s) => {
+      const sig = s.signalActive === true
+        ? 'con señal'
+        : s.signalActive === false
+          ? 'sin señal previa (no requerida)'
+          : 'nivel sin lectura';
+      return `${audioRole(s.sourceName)} [${sig}]`;
+    });
+    audioDetail = `Audio listo sin mute: ${signalNotes.join('; ')}.`;
+  }
   checks.push({
     checkId: 'audio_sources_configured',
     label: 'Entradas de audio OBS configuradas (no exige señal previa)',
     severity: 'WARNING',
-    status: existingAudio.length === 0 ? 'WARN' : mutedAudio.length > 0 ? 'WARN' : 'PASS',
+    status: audioStatus,
     blocking: false,
-    detail: existingAudio.length === 0
-      ? 'No se detectaron entradas AUDIO — SONOBUS ni AUDIO — LEXICON ALPHA en escena.'
-      : mutedAudio.length > 0
-        ? `Entrada(s) en mute: ${mutedAudio.map((m) => m.sourceName).join(', ')}.`
-        : `${existingAudio.length} entrada(s) de audio configuradas y sin mute.`,
+    detail: audioDetail,
   });
 
-  // 11. FPS & Host Resources (WARNING)
-  const hostWarn =
-    (input.hostAvailableMemoryGib !== null && input.hostAvailableMemoryGib <= 4)
-    || (input.hostCpuTempC !== null && input.hostCpuTempC >= 80)
-    || (input.activeFps !== null && input.activeFps < 29);
+  // 11. FPS & Host Resources (WARNING — Fase 09H: NEVER misleading PASS on missing/partial/non-finite/invalid/stale data!)
+  const fpsValid = typeof input.activeFps === 'number' && Number.isFinite(input.activeFps) && input.activeFps >= 0 && input.activeFps <= 500;
+  const ramValid = typeof input.hostAvailableMemoryGib === 'number' && Number.isFinite(input.hostAvailableMemoryGib) && input.hostAvailableMemoryGib >= 0;
+  const tempValid = typeof input.hostCpuTempC === 'number' && Number.isFinite(input.hostCpuTempC) && input.hostCpuTempC > -40 && input.hostCpuTempC < 150;
+  const targetFpsValid = typeof input.targetFps === 'number' && Number.isFinite(input.targetFps) && input.targetFps > 0;
+  const fpsWarnThreshold = targetFpsValid ? input.targetFps! * (29 / 30) : 29;
+
+  const fpsLow = fpsValid && input.activeFps! < fpsWarnThreshold;
+  const ramLow = ramValid && input.hostAvailableMemoryGib! <= 4;
+  const tempHigh = tempValid && input.hostCpuTempC! >= 80;
+  const hasAnyInvalidProvided =
+    (input.activeFps !== null && !fpsValid)
+    || (input.hostAvailableMemoryGib !== null && !ramValid)
+    || (input.hostCpuTempC !== null && !tempValid);
+  const validCount = (fpsValid ? 1 : 0) + (ramValid ? 1 : 0) + (tempValid ? 1 : 0);
+
+  let resourceStatus: PreflightCheckStatus;
+  const missingLabels: string[] = [];
+  if (!fpsValid) missingLabels.push('FPS');
+  if (!ramValid) missingLabels.push('RAM');
+  if (!tempValid) missingLabels.push('Temp CPU');
+
+  if (fpsLow || ramLow || tempHigh) {
+    resourceStatus = 'WARN';
+  } else if (input.hostTelemetryStale || hasAnyInvalidProvided || validCount === 0 || !fpsValid) {
+    resourceStatus = 'UNKNOWN';
+  } else if (validCount < 3) {
+    // Partial optional host telemetry: explicitly NOT a full PASS
+    resourceStatus = 'INFO';
+  } else {
+    resourceStatus = 'PASS';
+  }
+
+  const fpsLabel = fpsValid ? String(input.activeFps) : 'N/D';
+  const ramLabel = ramValid ? `${input.hostAvailableMemoryGib} GiB` : 'N/D';
+  const tempLabel = tempValid ? `${input.hostCpuTempC} °C` : 'N/D';
+  const suffix = input.hostTelemetryStale
+    ? ' · telemetría vencida'
+    : hasAnyInvalidProvided
+      ? ' · valores no finitos/inválidos'
+      : missingLabels.length > 0
+        ? ` · parcial/sin lectura (${missingLabels.join(', ')})`
+        : '';
+
   checks.push({
     checkId: 'host_and_obs_resources',
     label: 'Recursos del sistema y FPS OBS',
     severity: 'WARNING',
-    status: hostWarn ? 'WARN' : 'PASS',
+    status: resourceStatus,
     blocking: false,
-    detail: `FPS=${input.activeFps ?? 'N/D'} · RAM disp=${input.hostAvailableMemoryGib ?? 'N/D'} GiB · Temp=${input.hostCpuTempC ?? 'N/D'} °C.`,
+    detail: `FPS=${fpsLabel} · RAM disp=${ramLabel} · Temp=${tempLabel}${suffix}.`,
   });
 
   // 12. Active Mission Control Alerts (WARNING — alerts inform, never auto-start/stop)

@@ -30,6 +30,8 @@ import {
 } from 'lucide-react';
 import { formatTime } from '../../utils/animationEngine';
 import { BroadcastGuardianBar } from '../guardian/BroadcastGuardianBar';
+import { obsService } from '../../services/obsWebSocket';
+import { formatObsVideoSettingsBadge } from '../../utils/obsVideoFormat';
 
 interface BroadcastControlSpaceProps {
   episode: EpisodeData;
@@ -323,10 +325,28 @@ export const BroadcastControlSpace: React.FC<BroadcastControlSpaceProps> = ({
                 ))}
             </div>
 
-            {/* Corner Badge */}
-            <div className="absolute bottom-3 right-3 px-2 py-1 rounded bg-black/80 border border-rose-500/30 text-[10px] text-rose-400 font-mono font-bold">
-              FORMATO NO VERIFICADO
-            </div>
+            {/* Corner Badge — Real read-only OBS GetVideoSettings evidence (Fase 09H) */}
+            {(() => {
+              const videoBadge = formatObsVideoSettingsBadge(obsStatus, obsService.getDiagnostics());
+              const toneCls =
+                videoBadge.tone === 'emerald'
+                  ? 'border-emerald-500/40 text-emerald-300'
+                  : videoBadge.tone === 'amber'
+                    ? 'border-amber-500/40 text-amber-300'
+                    : videoBadge.tone === 'rose'
+                      ? 'border-rose-500/40 text-rose-300'
+                      : 'border-slate-500/40 text-slate-300';
+              return (
+                <div
+                  className={`absolute bottom-3 right-3 px-2 py-1 rounded bg-black/85 border text-[10px] font-mono font-bold ${toneCls}`}
+                  title={videoBadge.detail}
+                  data-obs-video-verified={String(videoBadge.verified)}
+                  data-obs-video-reason={videoBadge.reason}
+                >
+                  {videoBadge.label}
+                </div>
+              );
+            })()}
           </div>
 
           {/* Program Footer */}

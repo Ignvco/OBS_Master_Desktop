@@ -43,6 +43,8 @@ export interface AlertEvaluationInput {
   bitrateQuality: string;
   expectedBitrateMinKbps?: number;
   expectedBitrateMaxKbps?: number;
+  /** Target FPS from OBS GetVideoSettings (null = unverified; undefined = legacy 30 FPS baseline). */
+  targetFps?: number | null;
   activeFps: number | null;
   averageRenderTimeMs: number | null;
   windowFrameLossPercent: number | null;
@@ -76,6 +78,14 @@ interface AlertRuleDefinition {
  * - Render time @30fps: warning >= 16 ms (recover <= 13 ms), critical >= 28 ms (recover <= 24 ms)
  * - FPS @30fps: warning < 29 (recover >= 29.5), critical < 27 (recover >= 28.5)
  */
+function resolveAlertTargetFps(i: AlertEvaluationInput): number | null {
+  if (i.targetFps === null) return null;
+  if (typeof i.targetFps === 'number') {
+    return Number.isFinite(i.targetFps) && i.targetFps > 0 ? i.targetFps : null;
+  }
+  return 30;
+}
+
 const DEFAULT_RULES: AlertRuleDefinition[] = [
   {
     ruleId: 'OBS_AUTH_FAILED',
@@ -153,39 +163,87 @@ const DEFAULT_RULES: AlertRuleDefinition[] = [
     ruleId: 'OBS_FPS_CRITICAL',
     domain: 'FRAME',
     severity: 'CRITICAL',
-    title: 'FPS OBS por debajo del umbral crítico (<27 FPS)',
+    title: 'FPS OBS por debajo del umbral crítico',
     sustainMs: 3000,
-    checkTrigger: (i) => i.activeFps !== null && i.activeFps < 27 ? `FPS observado: ${i.activeFps.toFixed(1)} FPS.` : null,
-    checkRecover: (i) => i.activeFps !== null && i.activeFps >= 28.5,
+    checkTrigger: (i) => {
+      const target = resolveAlertTargetFps(i);
+      if (target === null || i.activeFps === null || !Number.isFinite(i.activeFps)) return null;
+      const crit = target * (27 / 30);
+      return i.activeFps < crit
+        ? `FPS medido: ${i.activeFps.toFixed(1)} FPS (objetivo ${Number(target.toFixed(2))} FPS, crítico <${crit.toFixed(1)}).`
+        : null;
+    },
+    checkRecover: (i) => {
+      const target = resolveAlertTargetFps(i);
+      if (target === null) return true;
+      return i.activeFps !== null && Number.isFinite(i.activeFps) && i.activeFps >= target * (28.5 / 30);
+    },
   },
   {
     ruleId: 'OBS_FPS_WARNING',
     domain: 'FRAME',
     severity: 'WARNING',
-    title: 'FPS OBS inferior al objetivo (<29 FPS)',
+    title: 'FPS OBS inferior al objetivo',
     sustainMs: 4000,
-    checkTrigger: (i) => i.activeFps !== null && i.activeFps < 29 && i.activeFps >= 27 ? `FPS observado: ${i.activeFps.toFixed(1)} FPS.` : null,
-    checkRecover: (i) => i.activeFps !== null && i.activeFps >= 29.5,
+    checkTrigger: (i) => {
+      const target = resolveAlertTargetFps(i);
+      if (target === null || i.activeFps === null || !Number.isFinite(i.activeFps)) return null;
+      const warn = target * (29 / 30);
+      const crit = target * (27 / 30);
+      return i.activeFps < warn && i.activeFps >= crit
+        ? `FPS medido: ${i.activeFps.toFixed(1)} FPS (objetivo ${Number(target.toFixed(2))} FPS, aviso <${warn.toFixed(1)}).`
+        : null;
+    },
+    checkRecover: (i) => {
+      const target = resolveAlertTargetFps(i);
+      if (target === null) return true;
+      return i.activeFps !== null && Number.isFinite(i.activeFps) && i.activeFps >= target * (29.5 / 30);
+    },
   },
   {
     ruleId: 'OBS_RENDER_TIME_CRITICAL',
     domain: 'FRAME',
     severity: 'CRITICAL',
-    title: 'Tiempo medio de renderización crítico (>=28 ms @30fps)',
+    title: 'Tiempo medio de renderización crítico',
     sustainMs: 3000,
-    checkTrigger: (i) => i.averageRenderTimeMs !== null && i.averageRenderTimeMs >= 28 ? `Render time: ${i.averageRenderTimeMs.toFixed(1)} ms / 33.3 ms.` : null,
-    checkRecover: (i) => i.averageRenderTimeMs !== null && i.averageRenderTimeMs <= 24,
+    checkTrigger: (i) => {
+      const target = resolveAlertTargetFps(i);
+      if (target === null || i.averageRenderTimeMs === null || !Number.isFinite(i.averageRenderTimeMs)) return null;
+      const budget = 1000 / target;
+      const critMs = budget * 0.84;
+      return i.averageRenderTimeMs >= critMs
+        ? `Render time: ${i.averageRenderTimeMs.toFixed(1)} ms / ${budget.toFixed(1)} ms (${Number(target.toFixed(2))} FPS).`
+        : null;
+    },
+    checkRecover: (i) => {
+      const target = resolveAlertTargetFps(i);
+      if (target === null) return true;
+      const budget = 1000 / target;
+      return i.averageRenderTimeMs !== null && Number.isFinite(i.averageRenderTimeMs) && i.averageRenderTimeMs <= budget * 0.72;
+    },
   },
   {
     ruleId: 'OBS_RENDER_TIME_WARNING',
     domain: 'FRAME',
     severity: 'WARNING',
-    title: 'Tiempo medio de renderización elevado (>=16 ms @30fps)',
+    title: 'Tiempo medio de renderización elevado',
     sustainMs: 4000,
-    checkTrigger: (i) => i.averageRenderTimeMs !== null && i.averageRenderTimeMs >= 16 && i.averageRenderTimeMs < 28
-      ? `Render time: ${i.averageRenderTimeMs.toFixed(1)} ms / 33.3 ms.`
-      : null,
-    checkRecover: (i) => i.averageRenderTimeMs !== null && i.averageRenderTimeMs <= 13,
+    checkTrigger: (i) => {
+      const target = resolveAlertTargetFps(i);
+      if (target === null || i.averageRenderTimeMs === null || !Number.isFinite(i.averageRenderTimeMs)) return null;
+      const budget = 1000 / target;
+      const warnMs = budget * 0.48;
+      const critMs = budget * 0.84;
+      return i.averageRenderTimeMs >= warnMs && i.averageRenderTimeMs < critMs
+        ? `Render time: ${i.averageRenderTimeMs.toFixed(1)} ms / ${budget.toFixed(1)} ms (${Number(target.toFixed(2))} FPS).`
+        : null;
+    },
+    checkRecover: (i) => {
+      const target = resolveAlertTargetFps(i);
+      if (target === null) return true;
+      const budget = 1000 / target;
+      return i.averageRenderTimeMs !== null && Number.isFinite(i.averageRenderTimeMs) && i.averageRenderTimeMs <= budget * 0.39;
+    },
   },
   {
     ruleId: 'OBS_FRAME_DROPS_INCREASING',

@@ -49,7 +49,11 @@ import {
 import type { GuardianLabScenarioState } from '../../services/guardian/guardianLabScenarios';
 import { createEmptyReconciledGraph } from '../../services/obsStateReconciler';
 import { obsService } from '../../services/obsWebSocket';
-import { telemetryEngine } from '../../services/telemetry/telemetryEngine';
+import {
+  telemetryEngine,
+  GRAPHICS_HEALTH_MAX_FRESHNESS_MS,
+  type MissionControlSnapshot,
+} from '../../services/telemetry/telemetryEngine';
 
 /**
  * Pure keyboard safety guard (F06-35):
@@ -206,8 +210,17 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeModal, labScenario]);
 
+  // 09H: Reactive subscription to TelemetryEngine so Guardian & Preflight update in real time
+  // whenever Graphics Engine, Host, Audio, or Alerts change—even when obsStatus does not change.
+  const [liveTelemetry, setLiveTelemetry] = useState<MissionControlSnapshot>(() => telemetryEngine.getSnapshot());
+  useEffect(() => {
+    if (labScenario) return;
+    return telemetryEngine.subscribe((next) => {
+      setLiveTelemetry(next);
+    });
+  }, [labScenario]);
+
   const liveDiagnostics = obsService.getDiagnostics();
-  const liveTelemetry = telemetryEngine.getSnapshot();
 
   const runtimeContext: GuardianContextSnapshot = useMemo(() => {
     if (labScenario) {
@@ -264,6 +277,10 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
       sceneCollectionName: 'default',
       sceneCollectionKnown: liveDiagnostics.synchronized && graph.graphComplete,
       graphicsEngineStatus: liveTelemetry.graphics.status,
+      graphicsEngineFreshnessMs: liveTelemetry.graphics.freshnessMs ?? null,
+      graphicsEngineStale: Boolean(liveTelemetry.graphics.stale),
+      graphicsEngineStatusReason: liveTelemetry.graphics.statusReason,
+      graphicsEngineInstanceId: liveTelemetry.graphics.instanceId,
       persistenceBlocked: liveTelemetry.graphics.recoveryBlocked,
       publishedMediaUrls: new Set<string>(),
       publishedGraphicStates: {},
@@ -274,6 +291,7 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
         muted: src.muted,
         signalActive: src.signalActive,
       })),
+      targetFps: liveTelemetry.frames.targetFps ?? graph.videoSettings?.fps ?? null,
       activeFps: liveTelemetry.frames.activeFps,
       hostAvailableMemoryGib: liveTelemetry.host.memoryAvailableGib,
       hostCpuTempC: liveTelemetry.host.cpuPackageTempC,
@@ -301,9 +319,14 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
       recordingActive: runtimeContext.recordingActive,
       virtualCamActive: runtimeContext.virtualCamActive,
       graphicsEngineStatus: runtimeContext.graphicsEngineStatus,
+      graphicsEngineFreshnessMs: runtimeContext.graphicsEngineFreshnessMs,
+      maxGraphicsFreshnessMs: GRAPHICS_HEALTH_MAX_FRESHNESS_MS,
+      graphicsEngineStale: runtimeContext.graphicsEngineStale,
+      graphicsEngineStatusReason: runtimeContext.graphicsEngineStatusReason,
       persistenceBlocked: runtimeContext.persistenceBlocked,
       managedGraphicsBoundCount: linkedBrowserSourcesCount,
       audioSources: runtimeContext.audioSources,
+      targetFps: runtimeContext.targetFps,
       activeFps: runtimeContext.activeFps,
       hostAvailableMemoryGib: runtimeContext.hostAvailableMemoryGib,
       hostCpuTempC: runtimeContext.hostCpuTempC,
@@ -321,22 +344,34 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
 
   const badge = stateBadgeStyle(operationalState);
 
-  const buildFreshGuardianContext = async (): Promise<GuardianContextSnapshot> => {
+  const buildFreshGuardianContext = async (options?: {
+    requireEngineRevalidation?: boolean;
+    forceObsRevalidation?: boolean;
+  }): Promise<GuardianContextSnapshot> => {
+    const requireEngine = options?.requireEngineRevalidation !== false;
     const diagNow = obsService.getDiagnostics();
-    if (
-      diagNow.authenticated
-      && (
-        diagNow.stateFreshnessMs === null
-        || diagNow.stateFreshnessMs > 10_000
-        || (diagNow.programSourcesFreshnessMs !== undefined && (diagNow.programSourcesFreshnessMs === null || diagNow.programSourcesFreshnessMs > 10_000))
-      )
-    ) {
-      await obsService.revalidateCriticalEvidence();
-    }
+    const needsObsRevalidate =
+      Boolean(options?.forceObsRevalidation)
+      || (
+        diagNow.authenticated
+        && (
+          diagNow.stateFreshnessMs === null
+          || diagNow.stateFreshnessMs > 10_000
+          || (diagNow.programSourcesFreshnessMs !== undefined && (diagNow.programSourcesFreshnessMs === null || diagNow.programSourcesFreshnessMs > 10_000))
+        )
+      );
+
+    await Promise.all([
+      requireEngine ? telemetryEngine.revalidateGraphicsEngineNow() : Promise.resolve(null),
+      needsObsRevalidate && diagNow.authenticated ? obsService.revalidateCriticalEvidence() : Promise.resolve(false),
+    ]);
+
     const freshDiag = obsService.getDiagnostics();
     const freshGraph = obsService.getReconciledGraph();
+    const freshTel = telemetryEngine.getSnapshot();
+    setLiveTelemetry(freshTel);
+
     return {
-      ...runtimeContext,
       obsConnectionState: freshDiag.connectionState,
       obsConnectionGeneration: freshDiag.connectionGeneration,
       obsAuthenticated: freshDiag.authenticated,
@@ -344,17 +379,40 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
       obsGraph: freshGraph,
       obsStateFreshnessMs: freshDiag.stateFreshnessMs,
       streamActive: freshDiag.authenticated && freshGraph.streamActive !== null ? freshGraph.streamActive : null,
+      streamReconnecting: Boolean(freshTel.streamReconnecting),
       recordingActive: freshDiag.authenticated && freshGraph.recordingActive !== null ? freshGraph.recordingActive : null,
       virtualCamActive: freshDiag.authenticated && freshGraph.virtualCamActive !== null ? freshGraph.virtualCamActive : null,
       studioMode: freshGraph.studioMode === true,
+      sceneCollectionName: 'default',
       sceneCollectionKnown: freshDiag.synchronized && freshGraph.graphComplete,
+      graphicsEngineStatus: freshTel.graphics.status,
+      graphicsEngineFreshnessMs: freshTel.graphics.freshnessMs ?? null,
+      graphicsEngineStale: Boolean(freshTel.graphics.stale),
+      graphicsEngineStatusReason: freshTel.graphics.statusReason,
+      graphicsEngineInstanceId: freshTel.graphics.instanceId,
+      persistenceBlocked: freshTel.graphics.recoveryBlocked,
+      publishedMediaUrls: new Set<string>(),
+      publishedGraphicStates: {},
+      stationRevision: freshTel.graphics.publishedRevision ?? 0,
+      audioSources: freshTel.audio.sources.map((src) => ({
+        sourceName: src.sourceName,
+        existsInObs: src.existsInObs,
+        muted: src.muted,
+        signalActive: src.signalActive,
+      })),
+      targetFps: freshTel.frames.targetFps ?? freshGraph.videoSettings?.fps ?? null,
+      activeFps: freshTel.frames.activeFps,
+      hostAvailableMemoryGib: freshTel.host.memoryAvailableGib,
+      hostCpuTempC: freshTel.host.cpuPackageTempC,
+      activeAlertCount: freshTel.activeAlerts.length,
+      criticalAlertCount: freshTel.activeAlerts.filter((a) => a.severity === 'CRITICAL').length,
     };
   };
 
   const handleRequestStartStream = async () => {
     if (labScenario || streamBusy) return;
     broadcastGuardian.setProductionProfile(profileMode);
-    const ctx = await buildFreshGuardianContext();
+    const ctx = await buildFreshGuardianContext({ requireEngineRevalidation: true });
     const evaluation = broadcastGuardian.evaluateAction(ctx, {
       actionId: 'START_STREAM',
       targetKey: 'obs_stream_output',
@@ -366,11 +424,11 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
       setActiveModal({
         kind: 'START_STREAM',
         title: 'Confirmar Inicio de Transmisión (OBS Studio → YouTube)',
-        subtitle: `Operación Clase D vinculada a OBS Gen #${grant.requiredConnectionGeneration} · Rev #${grant.requiredStateRevision}. Expira en 15s.`,
+        subtitle: `Operación Clase D vinculada a OBS Gen #${grant.requiredConnectionGeneration} · OBS Rev #${grant.requiredStateRevision}. Expira en 15s.`,
         actionLabel: 'Confirmar StartStream en OBS',
         tone: 'amber',
         extraNotice:
-          'OBS MASTER enviará StartStream explícito (nunca ToggleStream). La recepción en YouTube Studio debe confirmarse externamente (estado: UNKNOWN).',
+          'OBS MASTER revalidará Graphics Engine y OBS al confirmar y enviará StartStream explícito (nunca ToggleStream). La recepción en YouTube Studio debe confirmarse externamente (estado: UNKNOWN).',
         grant,
       });
     } else {
@@ -382,7 +440,8 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
   const handleRequestStopStream = async () => {
     if (labScenario || streamBusy) return;
     broadcastGuardian.setProductionProfile(profileMode);
-    const ctx = await buildFreshGuardianContext();
+    // 09H: Never block STOP_STREAM because of a START_STREAM-only Graphics Engine health issue.
+    const ctx = await buildFreshGuardianContext({ requireEngineRevalidation: false });
     const evaluation = broadcastGuardian.evaluateAction(ctx, {
       actionId: 'STOP_STREAM',
       targetKey: 'obs_stream_output',
@@ -394,7 +453,7 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
       setActiveModal({
         kind: 'STOP_STREAM',
         title: 'Confirmar Detención de Transmisión EN VIVO',
-        subtitle: `Operación Clase D vinculada a OBS Gen #${grant.requiredConnectionGeneration} · Rev #${grant.requiredStateRevision}. Escribe DETENER para continuar.`,
+        subtitle: `Operación Clase D vinculada a OBS Gen #${grant.requiredConnectionGeneration} · OBS Rev #${grant.requiredStateRevision}. Escribe DETENER para continuar.`,
         actionLabel: 'Confirmar StopStream en OBS',
         tone: 'rose',
         requireTypedKeyword: 'DETENER',
@@ -417,8 +476,13 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
     setStreamBusy(true);
     try {
       const actionId = modal.kind === 'START_STREAM' ? 'START_STREAM' : 'STOP_STREAM';
+      // 09H: Revalidate fresh Graphics Engine & OBS evidence at confirm time; NEVER reuse modal-captured runtimeContext!
+      const freshConfirmCtx = await buildFreshGuardianContext({
+        requireEngineRevalidation: actionId === 'START_STREAM',
+        forceObsRevalidation: true,
+      });
       const outcome = await broadcastGuardian.dispatchProtected(
-        () => runtimeContext,
+        () => freshConfirmCtx,
         {
           actionId,
           targetKey: 'obs_stream_output',
@@ -618,7 +682,8 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
           <span>ENCODER: <strong className="text-slate-200">{profile.videoEncoderOwner}</strong></span>
           <span>V-CAM REQUERIDA: <strong className="text-slate-200">{profile.virtualCameraRequired ? 'SÍ' : 'NO'}</strong></span>
           <span>OBS GEN: <strong className="text-slate-200">#{runtimeContext.obsConnectionGeneration}</strong></span>
-          <span>REV: <strong className="text-slate-200">#{runtimeContext.obsGraph.revision}</strong></span>
+          <span>OBS REV: <strong className="text-slate-200">#{runtimeContext.obsGraph.revision}</strong></span>
+          <span>PUB REV: <strong className="text-slate-200">#{runtimeContext.stationRevision}</strong></span>
         </div>
         <span className="text-[11px] text-slate-400">
           Guardian protege acciones desde OBS MASTER · Acciones directas en OBS Studio son externas.

@@ -7,6 +7,7 @@
  */
 
 import type { OBSScene, OBSSceneSource } from '../types/index.ts';
+import { parseVideoSettingsV5, type OBSVideoSettingsV5 } from './obsProtocol.ts';
 
 export type OperationalVisibilityState = 'CONFIRMED_VISIBLE' | 'CONFIRMED_NOT_VISIBLE' | 'UNKNOWN';
 
@@ -31,6 +32,10 @@ export interface ReconciledSceneGraph {
   /** Timestamp of the most recent read-only verification of Program's direct/group/nested sources (NEVER extended by Program/Stream alone). */
   programSourcesVerifiedAt?: number | null;
   obsVersion: string | null;
+  /** Read-only OBS GetVideoSettings evidence (null when unavailable/invalid/stale). */
+  videoSettings?: OBSVideoSettingsV5 | null;
+  videoSettingsStatus?: 'VERIFIED' | 'UNVERIFIED' | 'INVALID';
+  videoSettingsReason?: string | null;
   currentProgramScene: string;
   currentPreviewScene: string;
   studioMode: boolean | null;
@@ -68,6 +73,7 @@ export interface OBSGraphFetcher {
   getStreamStatus?: () => Promise<Record<string, any>>;
   getRecordStatus?: () => Promise<{ outputActive?: boolean }>;
   getVirtualCamStatus?: () => Promise<{ outputActive?: boolean }>;
+  getVideoSettings?: () => Promise<Record<string, any>>;
 }
 
 export function createEmptyReconciledGraph(generation = 0): ReconciledSceneGraph {
@@ -81,6 +87,9 @@ export function createEmptyReconciledGraph(generation = 0): ReconciledSceneGraph
     syncedAt: null,
     programSourcesVerifiedAt: null,
     obsVersion: null,
+    videoSettings: null,
+    videoSettingsStatus: 'UNVERIFIED',
+    videoSettingsReason: 'Sin reconciliación OBS vigente',
     currentProgramScene: '',
     currentPreviewScene: '',
     studioMode: null,
@@ -361,6 +370,31 @@ export async function reconcileOBSGraph(
     }
   }
 
+  let videoSettings: OBSVideoSettingsV5 | null = null;
+  let videoSettingsStatus: 'VERIFIED' | 'UNVERIFIED' | 'INVALID' = 'UNVERIFIED';
+  let videoSettingsReason: string | null = 'GetVideoSettings no consultado';
+  if (fetcher.getVideoSettings) {
+    try {
+      const rawVs = await fetcher.getVideoSettings();
+      const parsedVs = parseVideoSettingsV5(rawVs);
+      if (parsedVs.ok) {
+        videoSettings = parsedVs.settings;
+        videoSettingsStatus = 'VERIFIED';
+        videoSettingsReason = null;
+      } else {
+        const isEmpty = !rawVs || (typeof rawVs === 'object' && Object.keys(rawVs).length === 0);
+        videoSettingsStatus = isEmpty ? 'UNVERIFIED' : 'INVALID';
+        videoSettingsReason = parsedVs.reason;
+        optionalWarnings.push('videoSettings');
+      }
+    } catch (err: any) {
+      videoSettingsStatus = 'UNVERIFIED';
+      videoSettingsReason = `Error GetVideoSettings: ${String(err?.message || 'error')}`;
+      optionalWarnings.push('videoSettings');
+      rpcErrors.push({ rpc: 'GetVideoSettings', message: String(err?.message || 'error') });
+    }
+  }
+
   const currentProgramScene = typeof sceneList?.currentProgramSceneName === 'string' ? sceneList.currentProgramSceneName : '';
   const currentPreviewScene = typeof sceneList?.currentPreviewSceneName === 'string' ? sceneList.currentPreviewSceneName : '';
   if (!currentProgramScene || !sceneNameSet.has(currentProgramScene)) {
@@ -380,6 +414,9 @@ export async function reconcileOBSGraph(
     syncedAt,
     programSourcesVerifiedAt: graphComplete ? syncedAt : null,
     obsVersion,
+    videoSettings: graphComplete ? videoSettings : null,
+    videoSettingsStatus: graphComplete ? videoSettingsStatus : 'UNVERIFIED',
+    videoSettingsReason: graphComplete ? videoSettingsReason : 'Grafo OBS incompleto',
     currentProgramScene,
     currentPreviewScene,
     studioMode,

@@ -19,6 +19,7 @@ import { Header } from './components/common/Header';
 import { ConnectionModal } from './components/common/ConnectionModal';
 import { NotificationToast, ToastMessage } from './components/common/NotificationToast';
 import { broadcastGuardian } from './services/guardian/broadcastGuardian';
+import { telemetryEngine } from './services/telemetry/telemetryEngine';
 import { INITIAL_COMPONENTS } from './constants/initialData';
 
 // 07.5 / 07.19 — Lazy-load heavy workspace spaces so cold startup parses ONLY the active route
@@ -116,6 +117,16 @@ export default function App() {
     if (saveTimer.current) clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(() => { saveTimer.current = null; void flushComponentChanges(); }, delayMs);
   };
+
+  // 09H: Control-station-wide telemetry collector lifecycle (STRICTLY outside overlay/Browser Source routes).
+  // Maintains a single deduplicated background collector across all spaces without requiring visits to Rendimiento OBS,
+  // and cleans up cleanly on unmount / React StrictMode remounts.
+  useEffect(() => {
+    const unsubscribeTelemetry = telemetryEngine.subscribe(() => {});
+    return () => {
+      unsubscribeTelemetry();
+    };
+  }, []);
 
   // Subscribe to OBS WebSocket status updates and keep Broadcast Guardian + Graphics Engine synchronized (09F)
   useEffect(() => {

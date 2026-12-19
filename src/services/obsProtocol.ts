@@ -237,6 +237,79 @@ export function validateHelloPayload(d: Record<string, any>): { ok: true; hello:
   };
 }
 
+export interface OBSVideoSettingsV5 {
+  baseWidth: number;
+  baseHeight: number;
+  outputWidth: number;
+  outputHeight: number;
+  fpsNumerator: number;
+  fpsDenominator: number;
+  /** Rational target FPS (fpsNumerator / fpsDenominator), rounded to 4 decimals for calculations. */
+  fps: number;
+  /** Human-readable target FPS label (e.g. "30", "29.97", "59.94", "60"). */
+  fpsLabel: string;
+  /** True when OBS base canvas resolution differs from scaled output resolution. */
+  scaled: boolean;
+  /** Strictly reflects OBS video configuration; NEVER confirms encoder, pixels, or YouTube ingest. */
+  verificationScope: 'OBS_VIDEO_SETTINGS_ONLY';
+}
+
+export function formatRationalFps(numerator: number, denominator: number): string {
+  const fps = numerator / denominator;
+  if (Number.isInteger(fps)) return String(fps);
+  // Common NTSC broadcast fractions (29.97, 59.94, 23.976 -> 23.98)
+  return Number(fps.toFixed(2)).toString();
+}
+
+/**
+ * Strictly validates official OBS WebSocket v5 GetVideoSettings response (read-only).
+ * Rejects missing, non-integer, non-positive, non-finite, or out-of-range dimensions/FPS.
+ */
+export function parseVideoSettingsV5(
+  raw: Record<string, any> | null | undefined,
+): { ok: true; settings: OBSVideoSettingsV5 } | { ok: false; reason: string } {
+  if (!raw || typeof raw !== 'object' || Object.keys(raw).length === 0) {
+    return { ok: false, reason: 'Sin respuesta GetVideoSettings de OBS' };
+  }
+  const { baseWidth, baseHeight, outputWidth, outputHeight, fpsNumerator, fpsDenominator } = raw;
+  const dims = [
+    ['baseWidth', baseWidth],
+    ['baseHeight', baseHeight],
+    ['outputWidth', outputWidth],
+    ['outputHeight', outputHeight],
+  ] as const;
+  for (const [field, val] of dims) {
+    if (typeof val !== 'number' || !Number.isInteger(val) || val < 64 || val > 16384) {
+      return { ok: false, reason: `GetVideoSettings inválido (${field}=${String(val)})` };
+    }
+  }
+  if (typeof fpsNumerator !== 'number' || !Number.isInteger(fpsNumerator) || fpsNumerator <= 0) {
+    return { ok: false, reason: `GetVideoSettings inválido (fpsNumerator=${String(fpsNumerator)})` };
+  }
+  if (typeof fpsDenominator !== 'number' || !Number.isInteger(fpsDenominator) || fpsDenominator <= 0) {
+    return { ok: false, reason: `GetVideoSettings inválido (fpsDenominator=${String(fpsDenominator)})` };
+  }
+  const exactFps = fpsNumerator / fpsDenominator;
+  if (!Number.isFinite(exactFps) || exactFps < 1 || exactFps > 240) {
+    return { ok: false, reason: `GetVideoSettings fuera de rango (${fpsNumerator}/${fpsDenominator})` };
+  }
+  return {
+    ok: true,
+    settings: {
+      baseWidth,
+      baseHeight,
+      outputWidth,
+      outputHeight,
+      fpsNumerator,
+      fpsDenominator,
+      fps: Number(exactFps.toFixed(4)),
+      fpsLabel: formatRationalFps(fpsNumerator, fpsDenominator),
+      scaled: baseWidth !== outputWidth || baseHeight !== outputHeight,
+      verificationScope: 'OBS_VIDEO_SETTINGS_ONLY',
+    },
+  };
+}
+
 /**
  * Parses official OBS WebSocket v5 GetStreamStatus response without fabricating `outputKbitsPerSec`.
  */

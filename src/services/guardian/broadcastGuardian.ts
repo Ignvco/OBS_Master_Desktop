@@ -53,11 +53,16 @@ export interface GuardianContextSnapshot {
   sceneCollectionName: string;
   sceneCollectionKnown: boolean;
   graphicsEngineStatus: 'READY' | 'DEGRADED' | 'OFFLINE' | 'UNKNOWN';
+  graphicsEngineFreshnessMs?: number | null;
+  graphicsEngineStale?: boolean;
+  graphicsEngineStatusReason?: string;
+  graphicsEngineInstanceId?: string | null;
   persistenceBlocked: boolean;
   publishedMediaUrls: Set<string>;
   publishedGraphicStates: Record<string, { visibleInOBS?: boolean; obsVisibilityState?: string; linkedSourceName?: string }>;
   stationRevision: number;
   audioSources: PreflightInput['audioSources'];
+  targetFps?: number | null;
   activeFps: number | null;
   hostAvailableMemoryGib: number | null;
   hostCpuTempC: number | null;
@@ -270,9 +275,13 @@ export class BroadcastGuardian {
       recordingActive: ctx.recordingActive,
       virtualCamActive: ctx.virtualCamActive,
       graphicsEngineStatus: ctx.graphicsEngineStatus,
+      graphicsEngineFreshnessMs: ctx.graphicsEngineFreshnessMs,
+      graphicsEngineStale: ctx.graphicsEngineStale,
+      graphicsEngineStatusReason: ctx.graphicsEngineStatusReason,
       persistenceBlocked: ctx.persistenceBlocked,
       managedGraphicsBoundCount: boundCount,
       audioSources: ctx.audioSources,
+      targetFps: ctx.targetFps ?? ctx.obsGraph.videoSettings?.fps ?? null,
       activeFps: ctx.activeFps,
       hostAvailableMemoryGib: ctx.hostAvailableMemoryGib,
       hostCpuTempC: ctx.hostCpuTempC,
@@ -774,6 +783,11 @@ export class BroadcastGuardian {
       || grant.requiredCollection !== ctx.sceneCollectionName
       || (grant.requiredContentHash !== undefined && grant.requiredContentHash !== params.contentHash)
       || (grant.requiredStationRevision !== undefined && grant.requiredStationRevision !== ctx.stationRevision)
+      || (
+        params.actionId !== 'STOP_STREAM'
+        && grant.requiredGraphicsInstanceId !== undefined
+        && grant.requiredGraphicsInstanceId !== (ctx.graphicsEngineInstanceId ?? null)
+      )
     ) {
       return {
         decision: 'DENY',
@@ -817,6 +831,9 @@ export class BroadcastGuardian {
       requiredCollection: ctx.sceneCollectionName,
       ...(binding?.contentHash !== undefined ? { requiredContentHash: binding.contentHash } : {}),
       ...(binding?.stationRevision !== undefined ? { requiredStationRevision: binding.stationRevision } : {}),
+      ...(actionId !== 'STOP_STREAM' && ctx.graphicsEngineInstanceId !== undefined
+        ? { requiredGraphicsInstanceId: ctx.graphicsEngineInstanceId }
+        : {}),
       issuedAtMonoMs: nowMono,
       expiresAtMonoMs: nowMono + this.confirmationTtlMs,
       used: false,

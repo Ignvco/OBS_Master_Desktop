@@ -25,8 +25,10 @@ export interface FrameSubsystemHealth {
 }
 
 export interface FrameHealthSnapshot {
-  targetFps: number;
-  frameBudgetMs: number;
+  /** Target FPS from OBS GetVideoSettings (null when unverified; never silently guessed). */
+  targetFps: number | null;
+  targetFpsVerified?: boolean;
+  frameBudgetMs: number | null;
   activeFps: number | null;
   activeFpsQuality: MetricQuality;
   averageRenderTimeMs: number | null;
@@ -41,7 +43,7 @@ export interface FrameHealthSnapshot {
 
 export interface FrameStatsInput {
   sessionId: string;
-  targetFps?: number;
+  targetFps?: number | null;
   activeFps?: number | null;
   averageFrameRenderTimeMs?: number | null;
   renderSkippedFrames?: number | null;
@@ -86,10 +88,12 @@ export class FrameHealthEngine {
     this.latest = this.createEmptySnapshot(defaultTargetFps, '');
   }
 
-  private createEmptySnapshot(targetFps: number, sessionId: string): FrameHealthSnapshot {
+  private createEmptySnapshot(targetFps: number | null, sessionId: string, verified = false): FrameHealthSnapshot {
+    const validTarget = typeof targetFps === 'number' && Number.isFinite(targetFps) && targetFps > 0 ? targetFps : null;
     return {
-      targetFps,
-      frameBudgetMs: Number((1000 / targetFps).toFixed(2)),
+      targetFps: validTarget,
+      targetFpsVerified: validTarget !== null && verified,
+      frameBudgetMs: validTarget !== null ? Number((1000 / validTarget).toFixed(2)) : null,
       activeFps: null,
       activeFpsQuality: 'UNKNOWN',
       averageRenderTimeMs: null,
@@ -204,8 +208,15 @@ export class FrameHealthEngine {
   }
 
   public ingest(input: FrameStatsInput): FrameHealthSnapshot {
-    const targetFps = input.targetFps && input.targetFps > 0 ? input.targetFps : this.defaultTargetFps;
-    const frameBudgetMs = Number((1000 / targetFps).toFixed(2));
+    const explicitNull = input.targetFps === null;
+    const validInputTarget = typeof input.targetFps === 'number' && Number.isFinite(input.targetFps) && input.targetFps > 0;
+    const targetFps: number | null = explicitNull
+      ? null
+      : validInputTarget
+        ? input.targetFps!
+        : this.defaultTargetFps;
+    const targetFpsVerified = validInputTarget;
+    const frameBudgetMs = targetFps !== null ? Number((1000 / targetFps).toFixed(2)) : null;
 
     const rEval = this.evaluateSubsystem('rendering', input.sessionId, input.renderSkippedFrames, input.renderTotalFrames, this.prevRender, true);
     this.prevRender = rEval.nextBaseline;
@@ -229,11 +240,15 @@ export class FrameHealthEngine {
 
     this.latest = {
       targetFps,
+      targetFpsVerified,
       frameBudgetMs,
       activeFps: activeFpsValid ? Number(input.activeFps!.toFixed(1)) : null,
       activeFpsQuality: activeFpsValid ? 'VALID' : 'UNKNOWN',
       averageRenderTimeMs: avgRenderMs,
-      renderBudgetUtilizationPercent: avgRenderMs !== null ? Number(((avgRenderMs / frameBudgetMs) * 100).toFixed(1)) : null,
+      renderBudgetUtilizationPercent:
+        avgRenderMs !== null && frameBudgetMs !== null && frameBudgetMs > 0
+          ? Number(((avgRenderMs / frameBudgetMs) * 100).toFixed(1))
+          : null,
       renderTimeQuality: renderTimeValid ? 'VALID' : 'UNKNOWN',
       renderingLag: rEval.health,
       encodingLag: eEval.health,

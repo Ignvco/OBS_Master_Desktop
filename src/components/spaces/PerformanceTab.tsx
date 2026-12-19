@@ -263,9 +263,11 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = React.memo(({ obsSt
           <div className="grid grid-cols-2 gap-3">
             <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/5 flex items-center justify-between">
               <div>
-                <div className="text-[10px] uppercase text-slate-400 font-semibold">FPS Observado / Objetivo</div>
+                <div className="text-[10px] uppercase text-slate-400 font-semibold">FPS Medido / Objetivo OBS</div>
                 <div className="text-lg font-mono font-extrabold text-white tabular-nums">
-                  {frames.activeFpsQuality === 'VALID' && frames.activeFps !== null ? `${frames.activeFps.toFixed(1)} / ${frames.targetFps} FPS` : frames.activeFpsQuality}
+                  {frames.activeFpsQuality === 'VALID' && frames.activeFps !== null
+                    ? `${frames.activeFps.toFixed(1)} / ${frames.targetFps !== null ? Number(frames.targetFps.toFixed(2)) : 'N/D'} FPS`
+                    : frames.activeFpsQuality}
                 </div>
               </div>
               <QualityPill label={frames.activeFpsQuality} />
@@ -273,10 +275,10 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = React.memo(({ obsSt
 
             <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/5 flex items-center justify-between">
               <div>
-                <div className="text-[10px] uppercase text-slate-400 font-semibold">Render Time / Budget ({frames.frameBudgetMs} ms)</div>
+                <div className="text-[10px] uppercase text-slate-400 font-semibold">Render Time / Budget ({frames.frameBudgetMs !== null ? `${frames.frameBudgetMs} ms` : 'N/D'})</div>
                 <div className="text-lg font-mono font-extrabold text-white tabular-nums">
                   {frames.renderTimeQuality === 'VALID' && frames.averageRenderTimeMs !== null
-                    ? `${frames.averageRenderTimeMs.toFixed(1)} ms (${frames.renderBudgetUtilizationPercent}%)`
+                    ? `${frames.averageRenderTimeMs.toFixed(1)} ms (${frames.renderBudgetUtilizationPercent !== null ? `${frames.renderBudgetUtilizationPercent}%` : 'N/D'})`
                     : frames.renderTimeQuality}
                 </div>
               </div>

@@ -698,6 +698,12 @@ export class OBSWebSocketService {
       if (this.connectionState === 'READY') {
         this.graph.stale = true;
         this.graph.synchronized = false;
+        this.graph.videoSettings = null;
+        this.graph.videoSettingsStatus = 'UNVERIFIED';
+        this.graph.videoSettingsReason = 'Evidencia OBS vencida';
+        this.status.videoSettings = null;
+        this.status.videoSettingsStatus = 'UNVERIFIED';
+        this.status.videoSettingsReason = 'Evidencia OBS vencida';
         this.transitionState('DEGRADED', 'Verificación de OBS vencida', 'OBS_EVIDENCE_EXPIRED');
         this.notifyGuardianInvalidate('obs_evidence_expired');
         this.scheduleGraphRecovery(generation);
@@ -845,6 +851,9 @@ export class OBSWebSocketService {
     }
 
     this.rejectAllPendingRequests('Conexión OBS reemplazada por nueva sesión.', true);
+    this.status.videoSettings = null;
+    this.status.videoSettingsStatus = 'UNVERIFIED';
+    this.status.videoSettingsReason = 'Nueva sesión OBS en curso';
     this.graph = createEmptyReconciledGraph(generation);
     this.lastFullReconciledAtMs = null;
     this.lastCriticalVerifyAtMs = null;
@@ -1332,6 +1341,7 @@ export class OBSWebSocketService {
       // Structural invalidations: immediately mark state UNKNOWN/stale and resync (read-only)
       case 'CurrentSceneCollectionChanged':
       case 'CurrentProfileChanged':
+      case 'VideoSettingsChanged':
       case 'SceneListChanged':
       case 'SceneNameChanged':
       case 'SceneItemCreated':
@@ -1340,6 +1350,14 @@ export class OBSWebSocketService {
       case 'InputNameChanged':
       case 'InputRemoved':
       case 'InputSettingsChanged':
+        if (eventType === 'CurrentProfileChanged' || eventType === 'VideoSettingsChanged' || eventType === 'CurrentSceneCollectionChanged') {
+          this.graph.videoSettings = null;
+          this.graph.videoSettingsStatus = 'UNVERIFIED';
+          this.graph.videoSettingsReason = `Invalidado por ${eventType}; releyendo GetVideoSettings`;
+          this.status.videoSettings = null;
+          this.status.videoSettingsStatus = 'UNVERIFIED';
+          this.status.videoSettingsReason = this.graph.videoSettingsReason;
+        }
         if (eventType === 'InputRemoved' && typeof eventData.inputName === 'string') {
           this.audioHealthEngine.handleInputRemoved(eventData.inputName, nowMonotonicMs());
         }
@@ -1590,6 +1608,7 @@ export class OBSWebSocketService {
             getStreamStatus: () => this.sendRequest('GetStreamStatus'),
             getRecordStatus: () => this.sendRequest('GetRecordStatus'),
             getVirtualCamStatus: () => this.sendRequest('GetVirtualCamStatus'),
+            getVideoSettings: () => this.sendRequest('GetVideoSettings'),
           },
           generation,
           this.graph.revision,
@@ -1615,6 +1634,9 @@ export class OBSWebSocketService {
 
         this.graph = reconciled;
         if (reconciled.obsVersion) this.status.obsVersion = reconciled.obsVersion;
+        this.status.videoSettings = reconciled.videoSettings ?? null;
+        this.status.videoSettingsStatus = reconciled.videoSettingsStatus ?? 'UNVERIFIED';
+        this.status.videoSettingsReason = reconciled.videoSettingsReason ?? null;
         if (reconciled.currentProgramScene) this.status.currentProgramScene = reconciled.currentProgramScene;
         if (reconciled.currentPreviewScene) this.status.currentPreviewScene = reconciled.currentPreviewScene;
         if (reconciled.scenes.length > 0) this.status.scenes = reconciled.scenes;
@@ -1852,10 +1874,10 @@ export class OBSWebSocketService {
         // Stream status unavailable; keep existing known/unknown markers without inventing data
       }
 
-      // Phase 05: Separate Rendering Lag, Encoding Lag, and Stream Output Drops
+      // Phase 05 / 09H: Separate Rendering Lag, Encoding Lag, and Stream Output Drops using verified OBS targetFps (never hardcoded 30)
       this.frameHealthEngine.ingest({
         sessionId: this.activeConnectionId || `gen-${generation}`,
-        targetFps: 30,
+        targetFps: this.graph.videoSettings?.fps ?? null,
         activeFps: typeof stats?.activeFps === 'number' ? stats.activeFps : null,
         averageFrameRenderTimeMs: typeof stats?.averageFrameRenderTime === 'number' ? stats.averageFrameRenderTime : null,
         renderSkippedFrames: typeof stats?.renderSkippedFrames === 'number' ? stats.renderSkippedFrames : null,
@@ -2092,6 +2114,9 @@ export class OBSWebSocketService {
 
     this.rejectAllPendingRequests('Desconectado manualmente', false);
     this.graph = createEmptyReconciledGraph(this.activeGeneration);
+    this.status.videoSettings = null;
+    this.status.videoSettingsStatus = 'UNVERIFIED';
+    this.status.videoSettingsReason = 'OBS desconectado manualmente';
     this.bitrateEngine.reset('Desconectado manualmente');
     this.frameHealthEngine.reset();
     this.audioHealthEngine.reset();

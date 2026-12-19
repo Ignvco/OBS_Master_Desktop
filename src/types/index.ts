@@ -279,6 +279,21 @@ export interface OBSStatus {
   obsVersion?: string;
   obsWebSocketVersion?: string;
   rpcVersion?: number;
+  /** Verified read-only OBS GetVideoSettings snapshot (null when unverified/stale/disconnected). */
+  videoSettings?: {
+    baseWidth: number;
+    baseHeight: number;
+    outputWidth: number;
+    outputHeight: number;
+    fpsNumerator: number;
+    fpsDenominator: number;
+    fps: number;
+    fpsLabel: string;
+    scaled: boolean;
+    verificationScope: 'OBS_VIDEO_SETTINGS_ONLY';
+  } | null;
+  videoSettingsStatus?: 'VERIFIED' | 'UNVERIFIED' | 'INVALID';
+  videoSettingsReason?: string | null;
   currentProgramScene: string;
   currentPreviewScene: string;
   studioMode: boolean;
