@@ -43,6 +43,8 @@ export interface ReconciledSceneGraph {
   recordingActive: boolean | null;
   virtualCamActive: boolean | null;
   currentTransitionName: string | null;
+  currentTransitionDurationMs?: number | null;
+  sceneCollectionName?: string | null;
   availableTransitions: string[];
   /** Flat scenes list compatible with legacy OBSScene UI components (includes nested/group items). */
   scenes: OBSScene[];
@@ -72,6 +74,8 @@ export interface OBSGraphFetcher {
     inputKind?: string;
   }>;
   getSceneTransitionList?: () => Promise<{ transitions?: Array<{ transitionName: string }>; currentSceneTransitionName?: string }>;
+  getCurrentSceneTransition?: () => Promise<{ transitionName?: string; transitionDuration?: number | null }>;
+  getSceneCollectionList?: () => Promise<{ currentSceneCollectionName?: string }>;
   getStudioModeEnabled?: () => Promise<{ studioModeEnabled?: boolean }>;
   getStreamStatus?: () => Promise<Record<string, any>>;
   getRecordStatus?: () => Promise<{ outputActive?: boolean }>;
@@ -100,6 +104,8 @@ export function createEmptyReconciledGraph(generation = 0): ReconciledSceneGraph
     recordingActive: null,
     virtualCamActive: null,
     currentTransitionName: null,
+    currentTransitionDurationMs: null,
+    sceneCollectionName: null,
     availableTransitions: [],
     scenes: [],
     detailedByScene: {},
@@ -320,6 +326,7 @@ export async function reconcileOBSGraph(
 
   let availableTransitions: string[] = [];
   let currentTransitionName: string | null = null;
+  let currentTransitionDurationMs: number | null = null;
   if (fetcher.getSceneTransitionList) {
     try {
       const tr = await fetcher.getSceneTransitionList();
@@ -328,6 +335,31 @@ export async function reconcileOBSGraph(
     } catch (err: any) {
       incompleteContainers.push('transitions');
       rpcErrors.push({ rpc: 'GetSceneTransitionList', message: String(err?.message || 'error') });
+    }
+  }
+  if (fetcher.getCurrentSceneTransition) {
+    try {
+      const curTr = await fetcher.getCurrentSceneTransition();
+      if (typeof curTr?.transitionDuration === 'number' && Number.isFinite(curTr.transitionDuration) && curTr.transitionDuration >= 0) {
+        currentTransitionDurationMs = Math.round(curTr.transitionDuration);
+      }
+      if (!currentTransitionName && typeof curTr?.transitionName === 'string' && curTr.transitionName) {
+        currentTransitionName = curTr.transitionName;
+      }
+    } catch {
+      /* Optional in minimal/legacy mocks; never blocks graphComplete */
+    }
+  }
+
+  let sceneCollectionName: string | null = null;
+  if (fetcher.getSceneCollectionList) {
+    try {
+      const col = await fetcher.getSceneCollectionList();
+      if (typeof col?.currentSceneCollectionName === 'string' && col.currentSceneCollectionName.trim()) {
+        sceneCollectionName = col.currentSceneCollectionName.trim();
+      }
+    } catch {
+      /* Optional in minimal mocks; never blocks graphComplete */
     }
   }
 
@@ -443,6 +475,8 @@ export async function reconcileOBSGraph(
     recordingActive,
     virtualCamActive,
     currentTransitionName,
+    currentTransitionDurationMs,
+    sceneCollectionName,
     availableTransitions,
     scenes,
     detailedByScene,

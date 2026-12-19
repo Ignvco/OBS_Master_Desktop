@@ -18,6 +18,7 @@ import {
   classifyManagedBrowserSourceSettings,
   type EmergencyClearAdapter,
   type EmergencyClearInputSettings,
+  type ProtectedTransitionAdapter,
 } from './guardian/broadcastGuardian.ts';
 import {
   OBS_WS_OP,
@@ -1253,6 +1254,15 @@ export class OBSWebSocketService {
         if (typeof eventData.transitionName === 'string') {
           this.status.currentTransitionName = eventData.transitionName;
           this.graph.currentTransitionName = eventData.transitionName;
+          this.graph.revision += 1;
+          this.notify();
+        }
+        break;
+
+      case 'CurrentSceneTransitionDurationChanged':
+        if (typeof eventData.transitionDuration === 'number' && Number.isFinite(eventData.transitionDuration)) {
+          this.graph.currentTransitionDurationMs = Math.round(eventData.transitionDuration);
+          this.graph.revision += 1;
           this.notify();
         }
         break;
@@ -1308,6 +1318,7 @@ export class OBSWebSocketService {
         if (typeof eventData.studioModeEnabled === 'boolean') {
           this.status.studioMode = eventData.studioModeEnabled;
           this.graph.studioMode = eventData.studioModeEnabled;
+          this.graph.revision += 1;
           this.addLog('info', `Modo Estudio de OBS: ${this.status.studioMode ? 'ACTIVADO' : 'DESACTIVADO'}`);
           this.notify();
         } else {
@@ -1618,6 +1629,8 @@ export class OBSWebSocketService {
             getGroupSceneItemList: (sceneName) => this.sendRequest('GetGroupSceneItemList', { sceneName }),
             getInputSettings: (inputName) => this.sendRequest('GetInputSettings', { inputName }),
             getSceneTransitionList: () => this.sendRequest('GetSceneTransitionList'),
+            getCurrentSceneTransition: () => this.sendRequest('GetCurrentSceneTransition'),
+            getSceneCollectionList: () => this.sendRequest('GetSceneCollectionList'),
             getStudioModeEnabled: () => this.sendRequest('GetStudioModeEnabled'),
             getStreamStatus: () => this.sendRequest('GetStreamStatus'),
             getRecordStatus: () => this.sendRequest('GetRecordStatus'),
@@ -2239,6 +2252,204 @@ export class OBSWebSocketService {
     }
     await this.sendRequest('TriggerStudioModeTransition');
     return true;
+  }
+
+  /**
+   * Builds a session-pinned OBS WebSocket v5 adapter for Option B protected transitions (10A-R4).
+   * - Enforces exact session/generation pinning before & after every RPC (never writes to next session).
+   * - Live read-only revalidation via GetStudioModeEnabled, GetSceneList, GetSceneTransitionList,
+   *   plus optional GetCurrentSceneTransition & GetSceneCollectionList.
+   * - Never retries or queues TriggerStudioModeTransition on disconnect/timeout; distinguishes lost ACK
+   *   (uncertain: true) from explicit OBS rejection.
+   * - Verifies effective Program after transition with bounded read-only polling (never declares success on bare ACK).
+   */
+  public createProtectedTransitionAdapter(options?: {
+    postVerifyTimeoutMs?: number;
+    postVerifyPollMs?: number;
+  }): ProtectedTransitionAdapter {
+    const pinnedGeneration = this.activeGeneration;
+    const pinnedSessionId = this.clientSessionId;
+    const pollMs = Math.max(30, options?.postVerifyPollMs ?? 75);
+
+    const assertPinned = (op: string): void => {
+      if (
+        !this.status.connected
+        || !this.hasActiveControl(pinnedGeneration)
+        || this.activeGeneration !== pinnedGeneration
+        || this.clientSessionId !== pinnedSessionId
+      ) {
+        throw new Error(
+          `Sesión OBS interrumpida o generación cambiada durante ${op} (esperada #${pinnedGeneration}, actual #${this.activeGeneration})`,
+        );
+      }
+    };
+
+    return {
+      isConnected: () => Boolean(this.status.connected),
+      getSessionState: () => ({
+        clientSessionId: this.clientSessionId,
+        obsConnectionGeneration: this.activeGeneration,
+        obsGraphRevision: this.graph.revision,
+        studioMode: this.graph.studioMode,
+        currentProgramScene: this.graph.currentProgramScene,
+        currentPreviewScene: this.graph.currentPreviewScene,
+        currentTransitionName: this.graph.currentTransitionName,
+        currentTransitionDurationMs: this.graph.currentTransitionDurationMs ?? null,
+        sceneCollectionName: this.graph.sceneCollectionName ?? null,
+        transitionInProgress: this.graph.transitionInProgress,
+      }),
+      revalidateLiveState: async () => {
+        assertPinned('revalidateLiveState');
+        const studioRes = await this.sendRequest<{ studioModeEnabled?: boolean }>('GetStudioModeEnabled');
+        assertPinned('GetStudioModeEnabled');
+        if (typeof studioRes?.studioModeEnabled !== 'boolean') {
+          throw new Error('GetStudioModeEnabled no devolvió studioModeEnabled booleano.');
+        }
+
+        const sceneListRes = await this.sendRequest<{
+          currentProgramSceneName?: string;
+          currentPreviewSceneName?: string;
+          scenes?: Array<{ sceneName?: string }>;
+        }>('GetSceneList');
+        assertPinned('GetSceneList');
+        if (!sceneListRes || !Array.isArray(sceneListRes.scenes)) {
+          throw new Error('GetSceneList malformado durante revalidación.');
+        }
+        const scenes = sceneListRes.scenes
+          .map((s) => (typeof s?.sceneName === 'string' ? s.sceneName : ''))
+          .filter(Boolean);
+
+        const transRes = await this.sendRequest<{
+          currentSceneTransitionName?: string;
+          transitions?: Array<{ transitionName?: string }>;
+        }>('GetSceneTransitionList');
+        assertPinned('GetSceneTransitionList');
+        const availableTransitions = [...new Set(
+          (transRes?.transitions || [])
+            .map((t) => (typeof t?.transitionName === 'string' ? t.transitionName : ''))
+            .filter(Boolean),
+        )];
+        const currentTransitionName =
+          typeof transRes?.currentSceneTransitionName === 'string' ? transRes.currentSceneTransitionName : null;
+
+        let currentTransitionDurationMs: number | null = this.graph.currentTransitionDurationMs ?? null;
+        try {
+          const curTr = await this.sendRequest<{ transitionDuration?: number | null }>('GetCurrentSceneTransition');
+          assertPinned('GetCurrentSceneTransition');
+          if (typeof curTr?.transitionDuration === 'number' && Number.isFinite(curTr.transitionDuration) && curTr.transitionDuration >= 0) {
+            currentTransitionDurationMs = Math.round(curTr.transitionDuration);
+          }
+        } catch (err: any) {
+          if (/Sesión OBS interrumpida|generación cambiada/i.test(String(err?.message))) throw err;
+          /* Optional in minimal mocks */
+        }
+
+        let sceneCollectionName: string | null = this.graph.sceneCollectionName ?? null;
+        try {
+          const colRes = await this.sendRequest<{ currentSceneCollectionName?: string }>('GetSceneCollectionList');
+          assertPinned('GetSceneCollectionList');
+          if (typeof colRes?.currentSceneCollectionName === 'string' && colRes.currentSceneCollectionName.trim()) {
+            sceneCollectionName = colRes.currentSceneCollectionName.trim();
+          }
+        } catch (err: any) {
+          if (/Sesión OBS interrumpida|generación cambiada/i.test(String(err?.message))) throw err;
+          /* Optional in minimal mocks */
+        }
+
+        return {
+          clientSessionId: this.clientSessionId,
+          obsConnectionGeneration: this.activeGeneration,
+          obsGraphRevision: this.graph.revision,
+          studioModeEnabled: studioRes.studioModeEnabled,
+          currentProgramSceneName: typeof sceneListRes.currentProgramSceneName === 'string' ? sceneListRes.currentProgramSceneName : '',
+          currentPreviewSceneName: typeof sceneListRes.currentPreviewSceneName === 'string' ? sceneListRes.currentPreviewSceneName : '',
+          scenes,
+          currentTransitionName,
+          availableTransitions,
+          currentTransitionDurationMs,
+          sceneCollectionName,
+        };
+      },
+      setCurrentSceneTransition: async (transitionName: string) => {
+        assertPinned('SetCurrentSceneTransition');
+        await this.sendRequest('SetCurrentSceneTransition', { transitionName });
+        assertPinned('post-SetCurrentSceneTransition');
+        this.status.currentTransitionName = transitionName;
+        this.graph.currentTransitionName = transitionName;
+        this.notify();
+      },
+      triggerStudioModeTransition: async () => {
+        try {
+          assertPinned('TriggerStudioModeTransition');
+        } catch (err: any) {
+          return { acked: false, uncertain: false, reason: String(err?.message || 'Sesión OBS interrumpida') };
+        }
+        try {
+          await this.sendRequest('TriggerStudioModeTransition');
+          return { acked: true };
+        } catch (err: any) {
+          const msg = String(err?.message || 'Error ejecutando TriggerStudioModeTransition');
+          const uncertain =
+            this.uncertainCommands.has('TriggerStudioModeTransition')
+            || /timeout|tiempo|cerrad|desconect|OUTCOME_UNKNOWN|sesión/i.test(msg);
+          return { acked: false, uncertain, reason: msg };
+        }
+      },
+      verifyEffectiveProgramScene: async (expectedProgramScene, originalProgramScene, verifyOpts) => {
+        const defaultTimeout = Math.min(4000, Math.max(1500, (verifyOpts?.durationMs ?? 300) + 900));
+        const timeoutMs = options?.postVerifyTimeoutMs ?? defaultTimeout;
+        const deadline = Date.now() + timeoutMs;
+        let lastObserved: string | null = null;
+
+        while (Date.now() <= deadline) {
+          try {
+            assertPinned('verifyEffectiveProgramScene');
+          } catch (err: any) {
+            return { verdict: 'UNCERTAIN', reason: String(err?.message || 'Sesión perdida al verificar Program') };
+          }
+          try {
+            const listRes = await this.sendRequest<{ currentProgramSceneName?: string }>('GetSceneList');
+            assertPinned('post-verifyEffectiveProgramScene');
+            const effective = typeof listRes?.currentProgramSceneName === 'string' ? listRes.currentProgramSceneName : '';
+            if (effective) {
+              lastObserved = effective;
+              if (effective === expectedProgramScene) {
+                this.status.currentProgramScene = effective;
+                this.graph.currentProgramScene = effective;
+                this.graph.transitionInProgress = false;
+                this.notify();
+                return { verdict: 'CONFIRMED', effectiveProgramScene: effective };
+              }
+              if (effective !== originalProgramScene && effective !== expectedProgramScene) {
+                return {
+                  verdict: 'UNEXPECTED_PROGRAM',
+                  effectiveProgramScene: effective,
+                  reason: `OBS reportó Program=«${effective}» distinto del destino esperado «${expectedProgramScene}».`,
+                };
+              }
+            }
+          } catch (err: any) {
+            return {
+              verdict: 'UNCERTAIN',
+              reason: `Error consultando Program efectivo: ${String(err?.message || 'desconocido')}`,
+            };
+          }
+          if (Date.now() >= deadline) break;
+          await new Promise<void>((r) => setTimeout(r, pollMs));
+        }
+
+        return {
+          verdict: 'UNEXPECTED_PROGRAM',
+          effectiveProgramScene: lastObserved,
+          reason: `Tiempo agotado (${timeoutMs} ms) sin confirmar Program=«${expectedProgramScene}» (último observado: «${lastObserved ?? 'desconocido'}»).`,
+        };
+      },
+      reconcileReadOnly: async () => {
+        if (this.status.connected && this.hasActiveControl(this.activeGeneration)) {
+          await this.syncWithOBS(this.activeGeneration);
+        }
+      },
+    };
   }
 
   // Explicit non-toggle output commands (preferred per Checkpoint 04.11)

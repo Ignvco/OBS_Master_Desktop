@@ -22,6 +22,9 @@ import {
   broadcastGuardian,
   PublishClearCoordinator,
   type GuardianContextSnapshot,
+  type ProtectedTransitionContextSnapshot,
+  type ProtectedTransitionExecutionResult,
+  type ProtectedTransitionIntent,
 } from './services/guardian/broadcastGuardian';
 import type { EmergencyClearReport, ProductionProfile } from './services/guardian/guardianTypes';
 import { telemetryEngine } from './services/telemetry/telemetryEngine';
@@ -94,6 +97,9 @@ export default function App() {
   const [productionProfile, setProductionProfile] = useState<ProductionProfile>('DIRECT_OBS_YOUTUBE');
   const [lastEmergencyClearReport, setLastEmergencyClearReport] = useState<EmergencyClearReport | null>(null);
   const [emergencyClearBusy, setEmergencyClearBusy] = useState(false);
+  const [pendingTransitionIntent, setPendingTransitionIntent] = useState<ProtectedTransitionIntent | null>(null);
+  const [transitionOutcomeBanner, setTransitionOutcomeBanner] = useState<ProtectedTransitionExecutionResult | null>(null);
+  const [auditRefreshKey, setAuditRefreshKey] = useState(0);
   const publishClearCoordinator = useRef(new PublishClearCoordinator());
   const [isProtectedMode, setIsProtectedMode] = useState(true);
   const [isConnectionModalOpen, setIsConnectionModalOpen] = useState(false);
@@ -437,10 +443,110 @@ export default function App() {
     finally{pendingLive.current.delete(id);setLivePending([...pendingLive.current]);}
   };
 
+  const buildProtectedTransitionCtx = (transitionName: string): ProtectedTransitionContextSnapshot => {
+    const diag = obsService.getDiagnostics();
+    const graph = obsService.getReconciledGraph();
+    const sessionIdent = obsService.getClientSessionIdentity();
+    const programSceneObj = graph.scenes.find((s) => s.name === graph.currentProgramScene);
+    const previewSceneObj = graph.scenes.find((s) => s.name === graph.currentPreviewScene);
+    return {
+      connected: Boolean(obsService.getStatus().connected),
+      authenticated: Boolean(diag.authenticated),
+      synchronized: Boolean(diag.synchronized),
+      graphComplete: Boolean(graph.graphComplete),
+      stale: Boolean(graph.stale),
+      stateFreshnessMs: diag.stateFreshnessMs,
+      clientSessionId: sessionIdent.clientSessionId,
+      obsConnectionGeneration: diag.connectionGeneration,
+      obsGraphRevision: graph.revision,
+      sceneCollectionName: graph.sceneCollectionName ?? null,
+      sceneNames: graph.scenes.map((s) => s.name),
+      programScene: graph.currentProgramScene || '',
+      programSceneId: programSceneObj?.id ?? graph.currentProgramScene ?? '',
+      previewScene: graph.currentPreviewScene || '',
+      previewSceneId: previewSceneObj?.id ?? graph.currentPreviewScene ?? '',
+      transitionName,
+      activeObsTransitionName: graph.currentTransitionName,
+      transitionDurationMs: graph.currentTransitionDurationMs ?? null,
+      availableTransitions: [...graph.availableTransitions],
+      transitionInProgress: Boolean(graph.transitionInProgress),
+      studioMode: graph.studioMode === true,
+      isProtectedMode,
+      productionProfile,
+    };
+  };
+
+  // Cancel pending protected transition confirmation when leaving En Vivo or unmounting
+  useEffect(() => {
+    if (activeSpace !== 'en-vivo' && pendingTransitionIntent) {
+      const res = broadcastGuardian.cancelProtectedTransitionIntent(
+        'CANCELLED_VIEW_CHANGED',
+        'Confirmación de transición protegida cancelada al cambiar de vista.',
+      );
+      setPendingTransitionIntent(null);
+      if (res) {
+        setTransitionOutcomeBanner(res);
+        setLiveFeedback(res.message);
+        setAuditRefreshKey((k) => k + 1);
+      }
+    }
+  }, [activeSpace, pendingTransitionIntent]);
+
+  // Revalidate pending protected transition intent on OBS state/profile/mode updates (NEVER invalidated by plain telemetry polling)
+  useEffect(() => {
+    if (!pendingTransitionIntent) return;
+    const ctx = buildProtectedTransitionCtx(pendingTransitionIntent.transitionName);
+    const check = broadcastGuardian.validateProtectedTransitionIntent(ctx);
+    if (!check.valid) {
+      setPendingTransitionIntent(null);
+      if (check.result) {
+        setTransitionOutcomeBanner(check.result);
+        setLiveFeedback(check.result.message);
+        showToast('warning', 'Confirmación de transición invalidada', check.result.message);
+      }
+      setAuditRefreshKey((k) => k + 1);
+    }
+  }, [obsStatus, productionProfile, isProtectedMode, pendingTransitionIntent]);
+
+  // Enforce bounded 15 s TTL expiry while the confirmation dialog is open
+  useEffect(() => {
+    if (!pendingTransitionIntent) return;
+    const timer = window.setInterval(() => {
+      const ctx = buildProtectedTransitionCtx(pendingTransitionIntent.transitionName);
+      const check = broadcastGuardian.validateProtectedTransitionIntent(ctx);
+      if (!check.valid) {
+        setPendingTransitionIntent(null);
+        if (check.result) {
+          setTransitionOutcomeBanner(check.result);
+          setLiveFeedback(check.result.message);
+          showToast('warning', 'Confirmación de transición caducada', check.result.message);
+        }
+        setAuditRefreshKey((k) => k + 1);
+      }
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [pendingTransitionIntent, productionProfile, isProtectedMode]);
+
   const handleChangeProductionProfile = (next: ProductionProfile) => {
     if (next === productionProfile) return;
     broadcastGuardian.setProductionProfile(next);
-    broadcastGuardian.invalidateAllConfirmations();
+    const hadPendingTransition = Boolean(broadcastGuardian.getActiveProtectedTransitionIntent());
+    broadcastGuardian.invalidateAllConfirmations('PROFILE_CHANGED');
+    if (hadPendingTransition) {
+      setPendingTransitionIntent(null);
+      const latest = broadcastGuardian.getAuditTrail().find((e) => e.actionId === 'TRIGGER_TRANSITION');
+      setTransitionOutcomeBanner({
+        intentId: latest?.targetType || 'profile-invalidated',
+        outcome: 'INVALIDATED',
+        reasonCode: 'PROFILE_CHANGED',
+        message: 'Confirmación de transición invalidada: cambió el perfil de salida de la sesión.',
+        transitionSwitched: false,
+        triggerSent: false,
+        effectiveProgramScene: null,
+      });
+      setLiveFeedback('Confirmación de transición invalidada al cambiar de perfil de salida.');
+      setAuditRefreshKey((k) => k + 1);
+    }
     setProductionProfile(next);
   };
 
@@ -552,7 +658,9 @@ export default function App() {
           },
         );
 
+        setPendingTransitionIntent(null);
         setLastEmergencyClearReport(report);
+        setAuditRefreshKey((k) => k + 1);
 
         if (report.status === 'ALL_CLEAR') {
           showToast(
@@ -799,17 +907,109 @@ export default function App() {
 
   const handleExecuteTransition = async (transitionType: string = '') => {
     if (transitionBusy.current || sceneBusy.current) return;
+    const name = transitionType || obsService.getStatus().currentTransitionName || '';
+    if (!name) {
+      showToast('error', 'No se realizó la transición', 'Selecciona una transición disponible en OBS.');
+      setLiveFeedback('Transición no completada: selecciona una transición disponible en OBS.');
+      return;
+    }
+
+    // Option B (10A-R4): When Modo Protegido + Modo Estudio are active, first attempt ONLY opens
+    // explicit auditable confirmation bound to exact OBS session/generation/graph/Program/Preview/transition.
+    // ZERO OBS writes (neither SetCurrentSceneTransition nor TriggerStudioModeTransition) before confirming!
+    if (isProtectedMode) {
+      const ctx = buildProtectedTransitionCtx(name);
+      const prep = broadcastGuardian.prepareProtectedTransitionIntent(ctx);
+      if (!prep.ok || !prep.intent) {
+        setTransitionOutcomeBanner({
+          intentId: 'prepare-rejected',
+          outcome: 'REJECTED',
+          reasonCode: prep.reasonCode,
+          message: prep.message,
+          transitionSwitched: false,
+          triggerSent: false,
+          effectiveProgramScene: null,
+        });
+        setLiveFeedback(prep.message);
+        showToast('warning', 'Transición protegida no disponible', prep.message);
+        setAuditRefreshKey((k) => k + 1);
+        return;
+      }
+      setTransitionOutcomeBanner(null);
+      setPendingTransitionIntent(prep.intent);
+      setLiveFeedback(`Confirmación requerida: ¿Pasar “${prep.intent.previewScene}” a Program? (0 escrituras enviadas).`);
+      return;
+    }
+
+    // Unprotected mode (isProtectedMode === false): preserve existing direct transition flow
     transitionBusy.current = true;
     setTransitionPending(true);
     try {
-      const name = transitionType || obsService.getStatus().currentTransitionName;
-      if (!name) throw new Error('Selecciona una transición disponible en OBS.');
       await obsService.executeTransition(name);
       setLiveFeedback(`Transición «${name}» confirmada por OBS.`);
     } catch (err: any) {
       setLiveFeedback(`Transición no completada: ${err.message}`);
       showToast('error', 'No se realizó la transición', err.message);
     } finally { transitionBusy.current = false; setTransitionPending(false); }
+  };
+
+  const handleCancelProtectedTransition = (
+    reasonCode = 'CANCELLED_BY_OPERATOR',
+    message = 'Transición protegida cancelada por el operador (0 escrituras OBS).',
+  ) => {
+    const res = broadcastGuardian.cancelProtectedTransitionIntent(reasonCode, message);
+    setPendingTransitionIntent(null);
+    if (res) {
+      setTransitionOutcomeBanner(res);
+      setLiveFeedback(res.message);
+      setAuditRefreshKey((k) => k + 1);
+    }
+  };
+
+  const handleConfirmProtectedTransition = async (intentId: string) => {
+    if (transitionBusy.current || sceneBusy.current) return;
+    const active = broadcastGuardian.getActiveProtectedTransitionIntent();
+    if (!active || active.intentId !== intentId) {
+      setPendingTransitionIntent(null);
+      return;
+    }
+    transitionBusy.current = true;
+    setTransitionPending(true);
+    setPendingTransitionIntent(null);
+    try {
+      const ctx = buildProtectedTransitionCtx(active.transitionName);
+      const adapter = obsService.createProtectedTransitionAdapter();
+      const result = await broadcastGuardian.confirmAndExecuteProtectedTransition(intentId, adapter, ctx);
+      setTransitionOutcomeBanner(result);
+      setLiveFeedback(result.message);
+      setAuditRefreshKey((k) => k + 1);
+      if (result.outcome === 'CONFIRMED') {
+        showToast('success', 'Transición protegida confirmada', result.message);
+      } else if (result.outcome === 'PARTIAL' || result.outcome === 'OUTCOME_UNKNOWN') {
+        showToast('warning', 'Revisar estado de OBS tras transición', result.message);
+      } else {
+        showToast('warning', 'Transición protegida no ejecutada', result.message);
+      }
+    } finally {
+      transitionBusy.current = false;
+      setTransitionPending(false);
+    }
+  };
+
+  const handleSelectedTransitionChanged = (nextTransition: string) => {
+    if (!pendingTransitionIntent) return;
+    if (nextTransition !== pendingTransitionIntent.transitionName) {
+      const ctx = buildProtectedTransitionCtx(nextTransition);
+      const check = broadcastGuardian.validateProtectedTransitionIntent(ctx);
+      if (!check.valid) {
+        setPendingTransitionIntent(null);
+        if (check.result) {
+          setTransitionOutcomeBanner(check.result);
+          setLiveFeedback(check.result.message);
+        }
+        setAuditRefreshKey((k) => k + 1);
+      }
+    }
   };
 
   const handleToggleVirtualCam = async () => {
@@ -957,6 +1157,13 @@ export default function App() {
             emergencyClearReport={lastEmergencyClearReport}
             emergencyClearBusy={emergencyClearBusy}
             onDismissEmergencyClearReport={() => setLastEmergencyClearReport(null)}
+            pendingTransitionIntent={pendingTransitionIntent}
+            transitionOutcomeBanner={transitionOutcomeBanner}
+            onConfirmProtectedTransition={handleConfirmProtectedTransition}
+            onCancelProtectedTransition={handleCancelProtectedTransition}
+            onDismissTransitionOutcomeBanner={() => setTransitionOutcomeBanner(null)}
+            onSelectedTransitionChanged={handleSelectedTransitionChanged}
+            auditRefreshKey={auditRefreshKey}
             pendingComponents={livePending}
             transitionPending={transitionPending}
             scenePending={scenePending}

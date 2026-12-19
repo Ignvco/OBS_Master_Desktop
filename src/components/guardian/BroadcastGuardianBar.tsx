@@ -83,6 +83,7 @@ interface BroadcastGuardianBarProps {
   pendingComponentsCount: number;
   onEmergencyGraphicsClear: () => Promise<EmergencyClearReport | void> | void;
   onShowFeedback?: (message: string) => void;
+  auditRefreshKey?: number;
 }
 
 function stateBadgeStyle(state: OperationalState): { label: string; cls: string; dot: string } {
@@ -144,6 +145,7 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
   pendingComponentsCount,
   onEmergencyGraphicsClear,
   onShowFeedback,
+  auditRefreshKey,
 }) => {
   const [labScenario, setLabScenario] = useState<GuardianLabScenarioState | null>(null);
   useEffect(() => {
@@ -181,13 +183,13 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
   const setProfileMode = (next: ProductionProfile) => {
     if (labScenario) return;
     if (next === profileMode) return;
-    broadcastGuardian.setProductionProfile(next);
-    broadcastGuardian.invalidateAllConfirmations();
     setActiveModal(null);
     setTypedStopKeyword('');
     if (onChangeProductionProfile) {
       onChangeProductionProfile(next);
     } else {
+      broadcastGuardian.setProductionProfile(next);
+      broadcastGuardian.invalidateAllConfirmations('PROFILE_CHANGED');
       setLocalProfileMode(next);
     }
   };
@@ -223,7 +225,7 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
   useEffect(() => {
     if (labScenario) return;
     setAuditEntries(broadcastGuardian.getAuditTrail());
-  }, [labScenario, emergencyClearReport]);
+  }, [labScenario, emergencyClearReport, auditRefreshKey]);
 
   // Close stale confirmation modals if session output profile changes externally
   useEffect(() => {

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { matchingLiveSources, listBindableSources, liveBindingReport } from '../../utils/liveSources';
 import { 
   EpisodeData, 
@@ -31,6 +31,10 @@ import {
 import { formatTime } from '../../utils/animationEngine';
 import { BroadcastGuardianBar } from '../guardian/BroadcastGuardianBar';
 import type { EmergencyClearReport, ProductionProfile } from '../../services/guardian/guardianTypes';
+import type {
+  ProtectedTransitionExecutionResult,
+  ProtectedTransitionIntent,
+} from '../../services/guardian/broadcastGuardian';
 import { obsService } from '../../services/obsWebSocket';
 import { formatObsVideoSettingsBadge } from '../../utils/obsVideoFormat';
 
@@ -48,6 +52,13 @@ interface BroadcastControlSpaceProps {
   emergencyClearReport: EmergencyClearReport | null;
   emergencyClearBusy: boolean;
   onDismissEmergencyClearReport: () => void;
+  pendingTransitionIntent: ProtectedTransitionIntent | null;
+  transitionOutcomeBanner: ProtectedTransitionExecutionResult | null;
+  onConfirmProtectedTransition: (intentId: string) => Promise<void> | void;
+  onCancelProtectedTransition: (reasonCode?: string, message?: string) => void;
+  onDismissTransitionOutcomeBanner: () => void;
+  onSelectedTransitionChanged?: (nextTransition: string) => void;
+  auditRefreshKey?: number;
   pendingComponents: string[];
   transitionPending: boolean;
   scenePending: boolean;
@@ -80,6 +91,13 @@ export const BroadcastControlSpace: React.FC<BroadcastControlSpaceProps> = ({
   emergencyClearReport,
   emergencyClearBusy,
   onDismissEmergencyClearReport,
+  pendingTransitionIntent,
+  transitionOutcomeBanner,
+  onConfirmProtectedTransition,
+  onCancelProtectedTransition,
+  onDismissTransitionOutcomeBanner,
+  onSelectedTransitionChanged,
+  auditRefreshKey,
   pendingComponents,
   transitionPending,
   scenePending,
@@ -117,6 +135,53 @@ export const BroadcastControlSpace: React.FC<BroadcastControlSpaceProps> = ({
   const activeTransition = availableTransitions.includes(selectedTransition) ? selectedTransition
     : availableTransitions.includes(obsStatus.currentTransitionName || '') ? obsStatus.currentTransitionName!
     : availableTransitions[0] || '';
+
+  const cancelTransitionBtnRef = useRef<HTMLButtonElement | null>(null);
+  const confirmTransitionBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [transitionCountdownSec, setTransitionCountdownSec] = useState<number>(15);
+
+  // Move initial focus strictly to "Cancelar" whenever the protected transition confirmation dialog opens (10A-R4)
+  useEffect(() => {
+    if (!pendingTransitionIntent) return;
+    const raf = window.requestAnimationFrame(() => {
+      cancelTransitionBtnRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [pendingTransitionIntent?.intentId]);
+
+  // Live TTL countdown inside confirmation dialog
+  useEffect(() => {
+    if (!pendingTransitionIntent) return;
+    const updateCountdown = () => {
+      const elapsed = Date.now() - pendingTransitionIntent.createdAtWallMs;
+      const rem = Math.max(0, Math.ceil((pendingTransitionIntent.ttlMs - elapsed) / 1000));
+      setTransitionCountdownSec(rem);
+    };
+    updateCountdown();
+    const timer = window.setInterval(updateCountdown, 250);
+    return () => window.clearInterval(timer);
+  }, [pendingTransitionIntent]);
+
+  // Escape cancels immediately; held keys (e.repeat) never confirm or trigger actions
+  useEffect(() => {
+    if (!pendingTransitionIntent) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.repeat) {
+        event.preventDefault();
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        onCancelProtectedTransition(
+          'CANCELLED_BY_ESCAPE',
+          'Transición protegida cancelada mediante tecla Escape (0 escrituras OBS).',
+        );
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [pendingTransitionIntent, onCancelProtectedTransition]);
 
   useEffect(() => {
     try { localStorage.setItem('stdq_live_source_links_v1', JSON.stringify(links)); } catch {}
@@ -242,7 +307,45 @@ export const BroadcastControlSpace: React.FC<BroadcastControlSpaceProps> = ({
         linkedBrowserSourcesCount={report.verified}
         pendingComponentsCount={pendingComponents.length}
         onEmergencyGraphicsClear={onHideAllComponents}
+        auditRefreshKey={auditRefreshKey}
       />
+
+      {/* Protected Transition Outcome / Invalidation Banner (10A-R4) */}
+      {transitionOutcomeBanner && (
+        <div
+          role="status"
+          data-testid="protected-transition-outcome-banner"
+          data-transition-outcome={transitionOutcomeBanner.outcome}
+          data-transition-reason={transitionOutcomeBanner.reasonCode}
+          className={`rounded-xl border px-4 py-3 text-xs flex items-start justify-between gap-3 ${
+            transitionOutcomeBanner.outcome === 'CONFIRMED'
+              ? 'bg-emerald-950/50 border-emerald-500/40 text-emerald-100'
+              : transitionOutcomeBanner.outcome === 'CANCELLED'
+                ? 'bg-slate-900/80 border-slate-500/40 text-slate-200'
+                : 'bg-amber-950/55 border-amber-500/50 text-amber-100'
+          }`}
+        >
+          <div className="space-y-1">
+            <div className="font-extrabold uppercase tracking-wider flex items-center gap-2">
+              <ShieldAlert className="w-4 h-4 shrink-0" />
+              <span>TRANSICIÓN PROTEGIDA — {transitionOutcomeBanner.outcome}</span>
+              <span className="font-mono text-[10px] opacity-80">({transitionOutcomeBanner.reasonCode})</span>
+            </div>
+            <p className="leading-relaxed">{transitionOutcomeBanner.message}</p>
+            <div className="font-mono text-[11px] opacity-85">
+              Transición cambiada: {transitionOutcomeBanner.transitionSwitched ? 'SÍ' : 'NO'} · Trigger enviado: {transitionOutcomeBanner.triggerSent ? 'SÍ' : 'NO'} · Program efectivo: {transitionOutcomeBanner.effectiveProgramScene ?? 'Sin confirmar'}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onDismissTransitionOutcomeBanner}
+            className="text-xs px-2 py-1 rounded border border-white/15 hover:bg-white/10 shrink-0"
+            aria-label="Cerrar aviso de transición protegida"
+          >
+            ×
+          </button>
+        </div>
+      )}
 
       {/* DUAL MONITORS: PREVIEW & PROGRAM */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -285,6 +388,7 @@ export const BroadcastControlSpace: React.FC<BroadcastControlSpaceProps> = ({
             <span className="text-xs text-slate-400">Listo para enviar al aire</span>
             <button
               disabled={!obsStatus.connected || !obsStatus.studioMode || transitionPending || scenePending || !activeTransition}
+              onKeyDown={(e) => { if (e.repeat) { e.preventDefault(); e.stopPropagation(); } }}
               onClick={() => onExecuteTransition(activeTransition)}
               className="disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-lg shadow-emerald-600/30 transition-all"
             >
@@ -387,7 +491,10 @@ export const BroadcastControlSpace: React.FC<BroadcastControlSpaceProps> = ({
         <div className="flex gap-2 flex-wrap items-center">
           <select
             value={activeTransition}
-            onChange={event => setSelectedTransition(event.target.value)}
+            onChange={event => {
+              setSelectedTransition(event.target.value);
+              onSelectedTransitionChanged?.(event.target.value);
+            }}
             disabled={!obsStatus.connected || !availableTransitions.length || transitionPending}
             className="rounded-xl bg-slate-800 border border-white/20 text-white text-sm px-3 py-2 min-w-[180px] disabled:opacity-50"
             aria-label="Transición instalada en OBS"
@@ -397,6 +504,7 @@ export const BroadcastControlSpace: React.FC<BroadcastControlSpaceProps> = ({
           </select>
           <button
             disabled={!obsStatus.connected || !obsStatus.studioMode || transitionPending || scenePending || !activeTransition}
+            onKeyDown={(e) => { if (e.repeat) { e.preventDefault(); e.stopPropagation(); } }}
             onClick={() => onExecuteTransition(activeTransition)}
             className="px-5 py-2.5 bg-[#FF6B00] hover:bg-[#ff7a1a] rounded-xl font-bold text-sm disabled:opacity-40 disabled:cursor-not-allowed"
           >{transitionPending ? 'Transición en curso…' : `Ejecutar ${activeTransition || 'transición'}`}</button>
@@ -561,6 +669,141 @@ export const BroadcastControlSpace: React.FC<BroadcastControlSpaceProps> = ({
           {editLinks && <p className="text-xs text-amber-200">Si una gráfica aparece como «Fuente no vinculada», agrégala como fuente de navegador a la escena de OBS o selecciona su nombre exacto. Los vínculos se guardan localmente por escena.</p>}
         </div>
       </div>
+
+      {/* Explicit Auditable Protected Transition Confirmation Dialog (Option B — Fase 10A-R4) */}
+      {pendingTransitionIntent && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+          data-testid="protected-transition-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              onCancelProtectedTransition(
+                'CANCELLED_BY_BACKDROP',
+                'Transición protegida cancelada al cerrar el diálogo (0 escrituras OBS).',
+              );
+            }
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="protected-transition-dialog-title"
+            data-testid="protected-transition-dialog"
+            data-intent-id={pendingTransitionIntent.intentId}
+            className="w-full max-w-lg rounded-2xl border-2 border-amber-500/60 bg-[#0D1017] text-slate-100 shadow-2xl overflow-hidden"
+          >
+            <div className="px-5 py-4 bg-amber-950/50 border-b border-amber-500/30 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <Shield className="w-5 h-5 text-amber-400 shrink-0" />
+                <div>
+                  <div className="text-[10px] font-mono uppercase tracking-widest text-amber-300 font-bold">
+                    Modo Protegido · Confirmación Única Auditable
+                  </div>
+                  <h2 id="protected-transition-dialog-title" className="text-base font-extrabold text-white mt-0.5">
+                    ¿Pasar “{pendingTransitionIntent.previewScene}” a Program?
+                  </h2>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Cerrar confirmación de transición"
+                onClick={() => onCancelProtectedTransition(
+                  'CANCELLED_BY_CLOSE',
+                  'Transición protegida cancelada al cerrar el diálogo (0 escrituras OBS).',
+                )}
+                className="px-2.5 py-1 rounded-lg border border-white/15 text-slate-300 hover:bg-white/10 text-sm font-bold"
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs">
+              <div className="grid grid-cols-2 gap-3">
+                <div className="rounded-xl border border-rose-500/30 bg-rose-950/25 p-3">
+                  <div className="text-[10px] font-mono uppercase text-rose-300">Program actual</div>
+                  <div className="text-sm font-bold text-white mt-1 truncate" data-testid="ptx-program-scene">
+                    {pendingTransitionIntent.programScene}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-emerald-500/40 bg-emerald-950/25 p-3">
+                  <div className="text-[10px] font-mono uppercase text-emerald-300">Preview destino</div>
+                  <div className="text-sm font-bold text-white mt-1 truncate" data-testid="ptx-preview-scene">
+                    {pendingTransitionIntent.previewScene}
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-white/10 bg-black/40 p-3 grid grid-cols-2 gap-2.5 font-mono text-[11px]">
+                <div>
+                  <span className="text-slate-400 block">Transición seleccionada</span>
+                  <strong className="text-white" data-testid="ptx-transition-name">{pendingTransitionIntent.transitionName}</strong>
+                </div>
+                <div>
+                  <span className="text-slate-400 block">Duración</span>
+                  <strong className="text-white" data-testid="ptx-transition-duration">
+                    {pendingTransitionIntent.transitionDurationMs !== null
+                      ? `${pendingTransitionIntent.transitionDurationMs} ms`
+                      : 'No informada por OBS'}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-slate-400 block">Perfil / Sesión OBS</span>
+                  <strong className="text-slate-200">{pendingTransitionIntent.productionProfile} · GEN #{pendingTransitionIntent.obsConnectionGeneration}</strong>
+                </div>
+                <div>
+                  <span className="text-slate-400 block">Vigencia restante</span>
+                  <strong className="text-amber-300" data-testid="ptx-countdown">{transitionCountdownSec} s</strong>
+                </div>
+              </div>
+
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Confirmación de un solo uso (no se recuerda el consentimiento). <strong>Modo Protegido permanecerá activo</strong> después de la transición. Los cambios realizados directamente en OBS Studio son externos a esta protección.
+              </p>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/10">
+                <button
+                  type="button"
+                  disabled={emergencyClearBusy}
+                  onClick={() => void onHideAllComponents()}
+                  className="px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-200 font-bold text-xs transition-all disabled:opacity-40"
+                  title="Cancela esta confirmación y ejecuta inmediatamente el Despeje de Emergencia"
+                >
+                  Despeje de Emergencia
+                </button>
+                <div className="flex items-center gap-2.5">
+                  <button
+                    ref={cancelTransitionBtnRef}
+                    type="button"
+                    autoFocus
+                    onClick={() => onCancelProtectedTransition(
+                      'CANCELLED_BY_OPERATOR',
+                      'Transición protegida cancelada por el operador (0 escrituras OBS).',
+                    )}
+                    className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-white/20 text-white font-bold text-xs focus:outline-none focus:ring-2 focus:ring-amber-400"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    ref={confirmTransitionBtnRef}
+                    type="button"
+                    disabled={transitionPending}
+                    onKeyDown={(e) => {
+                      if (e.repeat) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                      }
+                    }}
+                    onClick={() => void onConfirmProtectedTransition(pendingTransitionIntent.intentId)}
+                    className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-extrabold text-xs shadow-lg shadow-amber-600/30 disabled:opacity-40 focus:outline-none focus:ring-2 focus:ring-white"
+                  >
+                    {transitionPending ? 'Verificando OBS…' : 'Confirmar transición'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
