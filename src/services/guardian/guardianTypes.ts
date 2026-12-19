@@ -143,6 +143,13 @@ export type EmergencyClearOutcome =
   | 'FAILED'
   | 'OBS_DISCONNECTED';
 
+export interface EmergencyClearExcludedSource {
+  container: string;
+  sourceName: string;
+  sceneItemId: number;
+  reason: string;
+}
+
 export interface EmergencyClearReport {
   status: EmergencyClearOutcome;
   attemptedManagedSources: number;
@@ -151,6 +158,11 @@ export interface EmergencyClearReport {
   untouchedNonManagedSources: number;
   identityVerifiedCount?: number;
   postClearVerified?: boolean;
+  alreadyHiddenManagedSources?: number;
+  excludedSources?: EmergencyClearExcludedSource[];
+  uncertainSources?: EmergencyClearExcludedSource[];
+  htmlCleared?: boolean;
+  htmlClearError?: string;
   cameraTouched: false;
   audioTouched: false;
   streamTouched: false;

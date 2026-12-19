@@ -21,6 +21,7 @@ import {
   OPERATION_CLASSIFICATION,
   type ConfirmationGrant,
   type DispatchLifecycleState,
+  type EmergencyClearExcludedSource,
   type EmergencyClearReport,
   type GuardianActionId,
   type GuardianDecision,
@@ -37,6 +38,7 @@ import {
   type ReconciledSceneGraph,
 } from '../obsStateReconciler.ts';
 import { nowMonotonicMs } from '../telemetry/telemetryContract.ts';
+import { CUSTOM_ID_PATTERN } from '../../utils/componentRegistry.ts';
 
 export interface GuardianContextSnapshot {
   obsConnectionState: string;
@@ -113,10 +115,138 @@ export interface EmergencyClearAdapter {
   getGroupSceneItemList?: (groupName: string) => Promise<{ sceneItems: any[] }>;
   /** Optional URL/identity verifier so Emergency Clear does not rely solely on source names (07.1.B). */
   getInputSettings?: (sourceName: string) => Promise<{ inputSettings?: { url?: string } }>;
-  setSceneItemEnabled: (sceneName: string, sceneItemId: number, enabled: boolean) => Promise<void>;
-  /** Optional post-clear state verifier: ACK alone is insufficient to declare ALL_CLEAR (07.1.B). */
-  getSceneItemEnabled?: (containerName: string, sceneItemId: number) => Promise<{ sceneItemEnabled: boolean }>;
+  setSceneItemEnabled: (sceneName: string, sceneItemId: number, enabled: boolean, isGroup?: boolean) => Promise<void>;
+  /** Optional post-clear state verifier: ACK alone is insufficient to declare ALL_CLEAR (07.1.B / 10A-R2). */
+  getSceneItemEnabled?: (containerName: string, sceneItemId: number, isGroup?: boolean) => Promise<{ sceneItemEnabled: boolean }>;
   reconcileAfterClear?: () => Promise<void>;
+}
+
+export interface EmergencyClearOptions {
+  /** Additional allowed loopback origins (e.g. window.location.origin when running on an ephemeral local port). */
+  allowedOrigins?: string[];
+  /** Result of the local HTML overlay hide step performed alongside OBS clearing. */
+  htmlClearResult?: { ok: boolean; error?: string };
+}
+
+export type ManagedOverlayUrlClassification =
+  | { verdict: 'MANAGED'; overlayKind: 'standard' | 'custom'; overlayKey: string }
+  | { verdict: 'EXTERNAL'; reason: string }
+  | { verdict: 'AMBIGUOUS'; reason: string };
+
+const VALID_STANDARD_OVERLAY_TYPES = new Set<string>([
+  'banner',
+  'lower-third',
+  'chapter',
+  'section',
+  'question',
+  'quote',
+  'scripture',
+  'social',
+  'social-pill',
+  'logo-bug',
+  'ticker',
+  'editorial',
+  'waiting',
+  'break',
+  'outro',
+]);
+
+const LOOPBACK_HOSTS = new Set<string>(['127.0.0.1', 'localhost', '[::1]', '::1']);
+
+function effectivePort(parsed: URL): string {
+  if (parsed.port) return parsed.port;
+  return parsed.protocol === 'https:' ? '443' : '80';
+}
+
+function collectAllowedLocalPorts(allowedOrigins?: string[]): Set<string> {
+  // Always admit standard local Graphics Engine port 3000 for lab & production compatibility.
+  const ports = new Set<string>(['3000']);
+  const candidates: string[] = [...(allowedOrigins || [])];
+  if (typeof window !== 'undefined' && typeof window.location?.origin === 'string') {
+    candidates.push(window.location.origin);
+  }
+  for (const origin of candidates) {
+    try {
+      const u = new URL(origin);
+      if ((u.protocol === 'http:' || u.protocol === 'https:') && LOOPBACK_HOSTS.has(u.hostname.toLowerCase())) {
+        ports.add(effectivePort(u));
+      }
+    } catch {
+      /* ignore invalid candidate origins */
+    }
+  }
+  return ports;
+}
+
+/**
+ * Strict URL-parser classifier for OBS Browser Source ownership verification (10A-R2).
+ * Never trusts source name, alias, port, or browser_source kind alone.
+ * Distinguishes:
+ * - MANAGED: loopback origin on allowed engine port + '/' or '/index.html' + valid ?overlay=<type> OR ?overlayId=<gfx-...>
+ * - EXTERNAL: unequivocally foreign origin, disallowed scheme (file:/data:), unrelated local port/path, or unknown overlay id
+ * - AMBIGUOUS: empty, missing, unparseable, or contradictory URL (cannot prove safe exclusion or ownership)
+ */
+export function classifyManagedOverlayUrl(
+  rawUrl: unknown,
+  options?: { allowedOrigins?: string[] },
+): ManagedOverlayUrlClassification {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return { verdict: 'AMBIGUOUS', reason: 'URL ausente o vacía' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { verdict: 'AMBIGUOUS', reason: 'URL malformada o no analizable' };
+  }
+
+  if (parsed.protocol === 'file:' || parsed.protocol === 'data:' || parsed.protocol === 'about:' || parsed.protocol === 'blob:') {
+    return { verdict: 'EXTERNAL', reason: `Esquema no admitido (${parsed.protocol})` };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { verdict: 'EXTERNAL', reason: `Protocolo no admitido (${parsed.protocol})` };
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (!LOOPBACK_HOSTS.has(host)) {
+    return { verdict: 'EXTERNAL', reason: 'Origen externo no perteneciente a OBS MASTER' };
+  }
+
+  const allowedPorts = collectAllowedLocalPorts(options?.allowedOrigins);
+  if (!allowedPorts.has(effectivePort(parsed))) {
+    return { verdict: 'EXTERNAL', reason: `Puerto local ajeno (${effectivePort(parsed)})` };
+  }
+
+  if (parsed.pathname !== '/' && parsed.pathname !== '/index.html') {
+    return { verdict: 'EXTERNAL', reason: `Ruta local ajena (${parsed.pathname})` };
+  }
+
+  const overlayParam = parsed.searchParams.get('overlay');
+  const overlayIdParam = parsed.searchParams.get('overlayId');
+
+  if (overlayParam !== null && overlayIdParam !== null) {
+    return { verdict: 'AMBIGUOUS', reason: 'Parámetros overlay y overlayId simultáneos' };
+  }
+  if (overlayParam !== null) {
+    if (VALID_STANDARD_OVERLAY_TYPES.has(overlayParam)) {
+      return { verdict: 'MANAGED', overlayKind: 'standard', overlayKey: overlayParam };
+    }
+    return { verdict: 'EXTERNAL', reason: 'Identificador overlay no reconocido por OBS MASTER' };
+  }
+  if (overlayIdParam !== null) {
+    if (CUSTOM_ID_PATTERN.test(overlayIdParam)) {
+      return { verdict: 'MANAGED', overlayKind: 'custom', overlayKey: overlayIdParam };
+    }
+    return { verdict: 'EXTERNAL', reason: 'Identificador overlayId fuera del contrato' };
+  }
+  return { verdict: 'EXTERNAL', reason: 'Sin parámetro overlay/overlayId reconocido' };
+}
+
+export function isManagedOverlayUrl(
+  url: string | undefined,
+  options?: { allowedOrigins?: string[] },
+): boolean {
+  return classifyManagedOverlayUrl(url, options).verdict === 'MANAGED';
 }
 
 /**
@@ -140,18 +270,6 @@ export const INCOMPATIBLE_OPERATION_PAIRS: Record<GuardianActionId, GuardianActi
   TOGGLE_SOURCE_VISIBILITY: ['EMERGENCY_GRAPHICS_CLEAR'],
   EMERGENCY_GRAPHICS_CLEAR: ['TOGGLE_SOURCE_VISIBILITY', 'PUBLISH_GRAPHIC', 'RESTORE_BACKUP'],
 };
-
-export function isManagedOverlayUrl(url: string | undefined): boolean {
-  if (typeof url !== 'string' || !url.trim()) return false;
-  try {
-    const parsed = new URL(url);
-    const localHost = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]';
-    if (!localHost) return false;
-    return parsed.searchParams.has('overlay') || parsed.searchParams.has('overlayId');
-  } catch {
-    return false;
-  }
-}
 
 const DEFAULT_MAX_FRESHNESS_MS = 10_000;
 const DEFAULT_CONFIRMATION_TTL_MS = 15_000;
@@ -236,6 +354,7 @@ export class BroadcastGuardian {
   private readonly grants = new Map<string, ConfirmationGrant>();
   private readonly inFlightLocks = new Set<string>();
   private readonly inFlightActions = new Map<GuardianActionId, number>();
+  private emergencyClearInFlight: Promise<EmergencyClearReport> | null = null;
   private readonly uncertainOutcomes = new Set<string>();
   private readonly auditTrail: OperatorAuditEntry[] = [];
   private readonly maxFreshnessMs: number;
@@ -1122,24 +1241,69 @@ export class BroadcastGuardian {
   }
 
   /**
-   * Specialized Emergency Graphics Clear / Panic (Checkpoint 06.15).
-   * - Disables ONLY managed OBS MASTER `browser_source` items across scenes AND groups.
-   * - Strictly preserves camera, audio, stream, recording, scenes, and published snapshots.
-   * - Never declares ALL_CLEAR when disconnected or when any source fails (reports PARTIAL/FAILED).
+   * Specialized Emergency Graphics Clear / Panic (Checkpoint 06.15 / 07.1.B / 10A-R2).
+   * - Strictly verifies Browser Source URL identity via URL parser BEFORE mutating OBS when getInputSettings is available.
+   * - Never relies solely on source name, alias, port, or browser_source kind.
+   * - Preserves cameras, audio, backgrounds, external browsers, initially hidden sources, drafts, and outputs.
+   * - Deduplicates by (containerName, sceneItemId), prevents concurrent double execution, verifies post-clear readback,
+   *   and records exactly ONE audit entry per operation.
+   * - Returns ALL_CLEAR only with complete verified evidence; PARTIAL on any failure or unverified identity; OBS_DISCONNECTED when offline.
    */
   public async executeEmergencyGraphicsClear(
     adapter: EmergencyClearAdapter,
     managedAliases: Set<string>,
     ctx: GuardianContextSnapshot,
+    options?: EmergencyClearOptions,
+  ): Promise<EmergencyClearReport> {
+    if (this.emergencyClearInFlight) {
+      return await this.emergencyClearInFlight;
+    }
+
+    const run = this.runEmergencyGraphicsClearInternal(adapter, managedAliases, ctx, options);
+    this.emergencyClearInFlight = run;
+    this.inFlightActions.set('EMERGENCY_GRAPHICS_CLEAR', (this.inFlightActions.get('EMERGENCY_GRAPHICS_CLEAR') ?? 0) + 1);
+    try {
+      return await run;
+    } finally {
+      if (this.emergencyClearInFlight === run) {
+        this.emergencyClearInFlight = null;
+      }
+      const prev = this.inFlightActions.get('EMERGENCY_GRAPHICS_CLEAR') ?? 0;
+      if (prev <= 1) this.inFlightActions.delete('EMERGENCY_GRAPHICS_CLEAR');
+      else this.inFlightActions.set('EMERGENCY_GRAPHICS_CLEAR', prev - 1);
+    }
+  }
+
+  private async runEmergencyGraphicsClearInternal(
+    adapter: EmergencyClearAdapter,
+    managedAliases: Set<string>,
+    ctx: GuardianContextSnapshot,
+    options?: EmergencyClearOptions,
   ): Promise<EmergencyClearReport> {
     const requestedAt = new Date().toISOString();
+    const htmlCleared = options?.htmlClearResult ? options.htmlClearResult.ok : undefined;
+    const htmlClearError = options?.htmlClearResult && !options.htmlClearResult.ok
+      ? (options.htmlClearResult.error || 'Error al persistir estado HTML oculto')
+      : undefined;
+
     if (!adapter.isConnected()) {
+      const failures = ['OBS WebSocket desconectado; no se pudo verificar ni despejar fuentes OBS.'];
+      if (htmlClearError) {
+        failures.push(`HTML local: ${htmlClearError}`);
+      }
       const report: EmergencyClearReport = {
         status: 'OBS_DISCONNECTED',
         attemptedManagedSources: 0,
         hiddenSources: 0,
-        failures: ['OBS WebSocket desconectado; no se pudo verificar ni despejar fuentes OBS.'],
+        failures,
         untouchedNonManagedSources: 0,
+        identityVerifiedCount: 0,
+        postClearVerified: false,
+        alreadyHiddenManagedSources: 0,
+        excludedSources: [],
+        uncertainSources: [],
+        ...(htmlCleared !== undefined ? { htmlCleared } : {}),
+        ...(htmlClearError !== undefined ? { htmlClearError } : {}),
         cameraTouched: false,
         audioTouched: false,
         streamTouched: false,
@@ -1158,7 +1322,9 @@ export class BroadcastGuardian {
         stateRevision: ctx.obsGraph.revision,
         confirmationStatus: 'NOT_REQUIRED',
         dispatchStatus: 'REJECTED',
-        result: 'OBS desconectado; no se declaró ALL_CLEAR.',
+        result: htmlCleared === true
+          ? 'OBS desconectado; gráficas HTML ocultadas localmente, sin confirmación de OBS (no se declaró ALL_CLEAR).'
+          : 'OBS desconectado; no se declaró ALL_CLEAR.',
         completedAt: report.completedAt,
       });
       return report;
@@ -1168,69 +1334,149 @@ export class BroadcastGuardian {
     let attempted = 0;
     let hidden = 0;
     let untouchedNonManaged = 0;
+    let alreadyHiddenManaged = 0;
     let identityVerifiedCount = 0;
     let postClearVerified = true;
     const failures: string[] = [];
+    const excludedSources: EmergencyClearExcludedSource[] = [];
+    const uncertainSources: EmergencyClearExcludedSource[] = [];
     const seenGroups = new Set<string>();
+    const seenContainerItems = new Set<string>();
+    const inputSettingsCache = new Map<string, { ok: true; url?: string } | { ok: false; error: string }>();
 
-    const clearItemsInContainer = async (containerName: string, items: any[]) => {
+    if (htmlClearError) {
+      failures.push(`HTML local: ${htmlClearError}`);
+    }
+
+    const resolveInputSettings = async (sourceName: string): Promise<{ ok: true; url?: string } | { ok: false; error: string }> => {
+      const cached = inputSettingsCache.get(sourceName);
+      if (cached) return cached;
+      try {
+        const res = await adapter.getInputSettings!(sourceName);
+        const entry: { ok: true; url?: string } = { ok: true, url: res?.inputSettings?.url };
+        inputSettingsCache.set(sourceName, entry);
+        return entry;
+      } catch (err: any) {
+        const entry: { ok: false; error: string } = { ok: false, error: String(err?.message || 'error al leer GetInputSettings') };
+        inputSettingsCache.set(sourceName, entry);
+        return entry;
+      }
+    };
+
+    const clearItemsInContainer = async (containerName: string, items: any[], isGroupContainer: boolean) => {
       for (const item of items) {
-        if (item?.isGroup === true && typeof item.sourceName === 'string' && !seenGroups.has(item.sourceName)) {
-          seenGroups.add(item.sourceName);
-          if (adapter.getGroupSceneItemList) {
-            try {
-              const groupRes = await adapter.getGroupSceneItemList(item.sourceName);
-              await clearItemsInContainer(item.sourceName, groupRes?.sceneItems || []);
-            } catch (err: any) {
-              failures.push(`group:${item.sourceName}: ${err?.message || 'error'}`);
+        const itemId = Number(item?.sceneItemId);
+        const sourceName = typeof item?.sourceName === 'string' ? item.sourceName : '';
+
+        if (item?.isGroup === true && sourceName) {
+          if (!seenGroups.has(sourceName)) {
+            seenGroups.add(sourceName);
+            if (adapter.getGroupSceneItemList) {
+              try {
+                const groupRes = await adapter.getGroupSceneItemList(sourceName);
+                await clearItemsInContainer(sourceName, groupRes?.sceneItems || [], true);
+              } catch (err: any) {
+                postClearVerified = false;
+                failures.push(`group:${sourceName}: ${err?.message || 'error al leer grupo'}`);
+              }
+            } else {
+              postClearVerified = false;
+              failures.push(`group:${sourceName}: adaptador sin soporte GetGroupSceneItemList`);
             }
           }
           continue;
         }
 
-        const isBrowserSource = item?.inputKind === 'browser_source';
-        let isManaged = typeof item?.sourceName === 'string' && normalizedAliases.has(item.sourceName.trim().toLocaleLowerCase());
-
-        // 07.1.B — Verify identity via OBS Browser Source URL when available (never rely solely on source name!)
-        if (isBrowserSource && adapter.getInputSettings && typeof item?.sourceName === 'string') {
-          try {
-            const settingsRes = await adapter.getInputSettings(item.sourceName);
-            const url = settingsRes?.inputSettings?.url;
-            if (isManagedOverlayUrl(url)) {
-              isManaged = true;
-              identityVerifiedCount += 1;
-            } else if (typeof url === 'string' && url.trim().length > 0) {
-              // Source has a confirmed non-OBS-MASTER URL (e.g. external chat/alert widget) -> DO NOT touch!
-              isManaged = false;
-            }
-          } catch {
-            // Fall back conservatively to alias match if GetInputSettings is unavailable for this item
-          }
+        const dedupKey = `${containerName}::${itemId}`;
+        if (seenContainerItems.has(dedupKey)) {
+          continue;
         }
+        seenContainerItems.add(dedupKey);
 
-        if (!isBrowserSource || !isManaged) {
-          // Strictly preserve camera, audio, media, and any non-OBS-MASTER source!
+        const isBrowserSource = item?.inputKind === 'browser_source';
+        if (!isBrowserSource) {
+          // Strictly preserve camera, audio, background, media, and any non-browser source!
           untouchedNonManaged += 1;
           continue;
         }
-        if (item.sceneItemEnabled) {
-          attempted += 1;
-          try {
-            await adapter.setSceneItemEnabled(containerName, Number(item.sceneItemId), false);
-            // 07.1.B — Verify post-clear visibility state when supported (ACK alone is insufficient!)
-            if (adapter.getSceneItemEnabled) {
-              const verify = await adapter.getSceneItemEnabled(containerName, Number(item.sceneItemId));
-              if (verify?.sceneItemEnabled !== false) {
-                postClearVerified = false;
-                failures.push(`${containerName}/${item.sourceName}: post-clear verification reported source still enabled`);
-                continue;
-              }
-            }
-            hidden += 1;
-          } catch (err: any) {
+
+        const aliasMatch = sourceName.length > 0 && normalizedAliases.has(sourceName.trim().toLocaleLowerCase());
+        let isManaged = false;
+
+        if (adapter.getInputSettings && sourceName) {
+          // 10A-R2: Strictly verify ownership by parsed URL BEFORE any mutation. Never fall back to alias on error!
+          const settings = await resolveInputSettings(sourceName);
+          if (!settings.ok) {
             postClearVerified = false;
-            failures.push(`${containerName}/${item.sourceName}: ${err?.message || 'rechazado'}`);
+            untouchedNonManaged += 1;
+            const reason = `No se pudo verificar configuración URL (${settings.error})`;
+            uncertainSources.push({ container: containerName, sourceName, sceneItemId: itemId, reason });
+            failures.push(`${containerName}/${sourceName}: ${reason}; fuente preservada sin modificar.`);
+            continue;
           }
+          const classification = classifyManagedOverlayUrl(settings.url, { allowedOrigins: options?.allowedOrigins });
+          if (classification.verdict === 'MANAGED') {
+            isManaged = true;
+            identityVerifiedCount += 1;
+          } else if (classification.verdict === 'EXTERNAL') {
+            isManaged = false;
+            untouchedNonManaged += 1;
+            excludedSources.push({
+              container: containerName,
+              sourceName,
+              sceneItemId: itemId,
+              reason: classification.reason,
+            });
+            continue;
+          } else {
+            // AMBIGUOUS URL (empty / missing / malformed / contradictory): never touch; report uncertainty!
+            postClearVerified = false;
+            untouchedNonManaged += 1;
+            uncertainSources.push({
+              container: containerName,
+              sourceName,
+              sceneItemId: itemId,
+              reason: classification.reason,
+            });
+            failures.push(`${containerName}/${sourceName}: URL no verificable (${classification.reason}); fuente preservada sin modificar.`);
+            continue;
+          }
+        } else {
+          // Legacy unit-test adapter without getInputSettings (F06-29 compatibility only)
+          isManaged = aliasMatch;
+          if (!isManaged) {
+            untouchedNonManaged += 1;
+            excludedSources.push({
+              container: containerName,
+              sourceName,
+              sceneItemId: itemId,
+              reason: 'Fuente browser_source fuera del listado administrado',
+            });
+            continue;
+          }
+        }
+
+        if (!item.sceneItemEnabled) {
+          // Preserve already-hidden sources without issuing redundant SetSceneItemEnabled commands
+          alreadyHiddenManaged += 1;
+          continue;
+        }
+
+        attempted += 1;
+        try {
+          await adapter.setSceneItemEnabled(containerName, itemId, false, isGroupContainer);
+          if (adapter.getSceneItemEnabled) {
+            const verify = await adapter.getSceneItemEnabled(containerName, itemId, isGroupContainer);
+            if (verify?.sceneItemEnabled !== false) {
+              postClearVerified = false;
+              failures.push(`${containerName}/${sourceName}: la verificación posterior reportó la fuente aún habilitada`);
+              continue;
+            }
+          }
+          hidden += 1;
+        } catch (err: any) {
+          postClearVerified = false;
+          failures.push(`${containerName}/${sourceName}: ${err?.message || 'rechazado'}`);
         }
       }
     };
@@ -1240,8 +1486,9 @@ export class BroadcastGuardian {
       for (const sc of list?.scenes || []) {
         try {
           const itemsRes = await adapter.getSceneItemList(sc.sceneName);
-          await clearItemsInContainer(sc.sceneName, itemsRes?.sceneItems || []);
+          await clearItemsInContainer(sc.sceneName, itemsRes?.sceneItems || [], false);
         } catch (err: any) {
+          postClearVerified = false;
           failures.push(`${sc.sceneName}: ${err?.message || 'error'}`);
         }
       }
@@ -1249,15 +1496,14 @@ export class BroadcastGuardian {
         await adapter.reconcileAfterClear().catch(() => undefined);
       }
     } catch (err: any) {
+      postClearVerified = false;
       failures.push(`GetSceneList: ${err?.message || 'error'}`);
     }
 
     const status: EmergencyClearReport['status'] =
-      failures.length === 0
+      failures.length === 0 && postClearVerified
         ? 'ALL_CLEAR'
-        : hidden > 0
-          ? 'PARTIAL'
-          : 'FAILED';
+        : 'PARTIAL';
 
     const completedAt = new Date().toISOString();
     this.recordAudit({
@@ -1270,8 +1516,8 @@ export class BroadcastGuardian {
       connectionGeneration: ctx.obsConnectionGeneration,
       stateRevision: ctx.obsGraph.revision,
       confirmationStatus: 'NOT_REQUIRED',
-      dispatchStatus: status === 'ALL_CLEAR' ? 'CONFIRMED' : status === 'PARTIAL' ? 'ACKNOWLEDGED' : 'REJECTED',
-      result: `${status}: ${hidden}/${attempted} fuentes ocultadas, ${failures.length} fallos, ${untouchedNonManaged} fuentes ajenas preservadas.`,
+      dispatchStatus: status === 'ALL_CLEAR' ? 'CONFIRMED' : 'ACKNOWLEDGED',
+      result: `${status}: ${hidden}/${attempted} fuentes ocultadas, ${alreadyHiddenManaged} ya ocultas, ${excludedSources.length} excluidas, ${uncertainSources.length} inciertas, ${failures.length} fallos.`,
       completedAt,
     });
 
@@ -1283,6 +1529,11 @@ export class BroadcastGuardian {
       untouchedNonManagedSources: untouchedNonManaged,
       identityVerifiedCount,
       postClearVerified: failures.length === 0 && postClearVerified,
+      alreadyHiddenManagedSources: alreadyHiddenManaged,
+      excludedSources,
+      uncertainSources,
+      ...(htmlCleared !== undefined ? { htmlCleared } : {}),
+      ...(htmlClearError !== undefined ? { htmlClearError } : {}),
       cameraTouched: false,
       audioTouched: false,
       streamTouched: false,

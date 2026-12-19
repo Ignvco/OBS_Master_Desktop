@@ -74,6 +74,11 @@ export function isProtectedShortcutIgnored(event: {
 
 interface BroadcastGuardianBarProps {
   obsStatus: OBSStatus;
+  productionProfile?: ProductionProfile;
+  onChangeProductionProfile?: (next: ProductionProfile) => void;
+  emergencyClearReport?: EmergencyClearReport | null;
+  emergencyClearBusy?: boolean;
+  onDismissEmergencyClearReport?: () => void;
   linkedBrowserSourcesCount: number;
   pendingComponentsCount: number;
   onEmergencyGraphicsClear: () => Promise<EmergencyClearReport | void> | void;
@@ -130,6 +135,11 @@ function stateBadgeStyle(state: OperationalState): { label: string; cls: string;
 
 export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
   obsStatus,
+  productionProfile,
+  onChangeProductionProfile,
+  emergencyClearReport,
+  emergencyClearBusy,
+  onDismissEmergencyClearReport,
   linkedBrowserSourcesCount,
   pendingComponentsCount,
   onEmergencyGraphicsClear,
@@ -155,20 +165,40 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
       setProfileMode(built.profile.mode);
       setShowPreflight(built.showPreflightPanel);
       setShowAudit(built.showAuditPanel);
-      setPanicReport(built.panicReport);
+      setLocalPanicReport(built.panicReport);
       setActiveModal(built.activeModal);
       setAuditEntries(built.auditEntries);
     });
     return () => { active = false; };
   }, []);
 
-  const [profileMode, setProfileMode] = useState<ProductionProfile>(
-    labScenario?.profile.mode ?? 'DIRECT_OBS_YOUTUBE',
+  const [localProfileMode, setLocalProfileMode] = useState<ProductionProfile>(
+    labScenario?.profile.mode ?? productionProfile ?? 'DIRECT_OBS_YOUTUBE',
   );
+  const profileMode: ProductionProfile = labScenario
+    ? labScenario.profile.mode
+    : (productionProfile ?? localProfileMode);
+  const setProfileMode = (next: ProductionProfile) => {
+    if (labScenario) return;
+    if (next === profileMode) return;
+    broadcastGuardian.setProductionProfile(next);
+    broadcastGuardian.invalidateAllConfirmations();
+    setActiveModal(null);
+    setTypedStopKeyword('');
+    if (onChangeProductionProfile) {
+      onChangeProductionProfile(next);
+    } else {
+      setLocalProfileMode(next);
+    }
+  };
   const [showPreflight, setShowPreflight] = useState<boolean>(labScenario?.showPreflightPanel ?? false);
   const [showAudit, setShowAudit] = useState<boolean>(labScenario?.showAuditPanel ?? false);
-  const [panicReport, setPanicReport] = useState<EmergencyClearReport | null>(labScenario?.panicReport ?? null);
-  const [panicBusy, setPanicBusy] = useState(false);
+  const [localPanicReport, setLocalPanicReport] = useState<EmergencyClearReport | null>(labScenario?.panicReport ?? null);
+  const panicReport: EmergencyClearReport | null = labScenario
+    ? (labScenario.panicReport ?? null)
+    : (emergencyClearReport !== undefined ? emergencyClearReport : localPanicReport);
+  const [localPanicBusy, setLocalPanicBusy] = useState(false);
+  const panicBusy = Boolean(emergencyClearBusy || localPanicBusy);
   const [streamBusy, setStreamBusy] = useState(false);
   const [guardianStatusNote, setGuardianStatusNote] = useState<string>('');
   const [typedStopKeyword, setTypedStopKeyword] = useState<string>('');
@@ -189,6 +219,19 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
 
   const profile: ProductionProfileConfig =
     profileMode === 'DIRECT_OBS_YOUTUBE' ? DIRECT_OBS_YOUTUBE_PROFILE : EXTERNAL_PLATFORM_PROFILE;
+
+  useEffect(() => {
+    if (labScenario) return;
+    setAuditEntries(broadcastGuardian.getAuditTrail());
+  }, [labScenario, emergencyClearReport]);
+
+  // Close stale confirmation modals if session output profile changes externally
+  useEffect(() => {
+    if (labScenario) return;
+    broadcastGuardian.setProductionProfile(profileMode);
+    setActiveModal(null);
+    setTypedStopKeyword('');
+  }, [labScenario, profileMode]);
 
   const refreshAudit = () => {
     if (!labScenario) {
@@ -525,15 +568,15 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
 
   const handleEmergencyClear = async () => {
     if (labScenario || panicBusy) return;
-    setPanicBusy(true);
+    setLocalPanicBusy(true);
     try {
       const result = await onEmergencyGraphicsClear();
-      if (result && typeof result === 'object' && 'status' in result) {
-        setPanicReport(result);
+      if (result && typeof result === 'object' && 'status' in result && emergencyClearReport === undefined) {
+        setLocalPanicReport(result);
       }
       refreshAudit();
     } finally {
-      setPanicBusy(false);
+      setLocalPanicBusy(false);
     }
   };
 
@@ -793,7 +836,10 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
             {!labScenario && (
               <button
                 type="button"
-                onClick={() => setPanicReport(null)}
+                onClick={() => {
+                  if (onDismissEmergencyClearReport) onDismissEmergencyClearReport();
+                  else setLocalPanicReport(null);
+                }}
                 className="opacity-70 hover:opacity-100"
                 aria-label="Cerrar reporte de pánico"
               >
@@ -803,17 +849,29 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
           </div>
           <p>
             {panicReport.status === 'ALL_CLEAR'
-              ? `Despeje completado: ${panicReport.hiddenSources}/${panicReport.attemptedManagedSources} Browser Sources ocultadas. Cámara, audio, grabación y transmisión intactos.`
+              ? `Despeje verificado: ${panicReport.hiddenSources}/${panicReport.attemptedManagedSources} Browser Sources gestionadas ocultadas${(panicReport.alreadyHiddenManagedSources ?? 0) > 0 ? ` (${panicReport.alreadyHiddenManagedSources} ya ocultas)` : ''}. Cámara, audio, grabación y transmisión intactos.`
               : panicReport.status === 'PARTIAL'
-              ? `Despeje PARCIAL: ${panicReport.hiddenSources}/${panicReport.attemptedManagedSources} ocultadas, ${panicReport.failures.length} fallo(s) pendiente(s). Verificar en OBS Studio.`
+              ? `Despeje PARCIAL: ${panicReport.hiddenSources}/${panicReport.attemptedManagedSources} ocultadas, ${panicReport.failures.length} incidencia(s) pendiente(s). Verificar en OBS Studio.`
+              : panicReport.htmlCleared
+              ? 'OBS desconectado: gráficas HTML locales ocultadas, sin confirmación del apagado de fuentes en OBS Studio.'
               : 'No se pudo confirmar el despeje completo en OBS Studio.'}
           </p>
           <div className="flex flex-wrap gap-3 font-mono text-[11px] opacity-90">
             <span>Ocultadas: <strong>{panicReport.hiddenSources}/{panicReport.attemptedManagedSources}</strong></span>
+            <span>URL verificadas: <strong>{panicReport.identityVerifiedCount ?? 0}</strong></span>
+            <span>Excluidas/Ajenas: <strong>{panicReport.excludedSources?.length ?? 0}</strong></span>
+            {(panicReport.uncertainSources?.length ?? 0) > 0 && (
+              <span>Inciertas (sin tocar): <strong>{panicReport.uncertainSources?.length}</strong></span>
+            )}
             <span>No-gráficas intactas: <strong>{panicReport.untouchedNonManagedSources}</strong></span>
             <span>Cámara/Audio/Stream: <strong>INTACTOS</strong></span>
             <span>Contenido publicado: <strong>PRESERVADO</strong></span>
           </div>
+          {panicReport.excludedSources && panicReport.excludedSources.length > 0 && (
+            <div className="text-[11px] font-mono text-slate-300/90">
+              Excluidas (preservadas): {panicReport.excludedSources.map((s) => `${s.container}/${s.sourceName} (${s.reason})`).join(' · ')}
+            </div>
+          )}
           {panicReport.failures.length > 0 && (
             <ul className="list-disc pl-5 text-amber-200 font-mono text-[11px] pt-1">
               {panicReport.failures.map((f, idx) => (

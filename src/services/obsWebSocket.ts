@@ -15,6 +15,10 @@
 import type { OBSStatus, OBSConnectionConfig, OBSScene, OBSSceneSource, OBSTelemetryPoint } from '../types/index.ts';
 import { SOURCE_ALIASES } from '../constants/obsSources.ts';
 import {
+  classifyManagedOverlayUrl,
+  type EmergencyClearAdapter,
+} from './guardian/broadcastGuardian.ts';
+import {
   OBS_WS_OP,
   OBS_WS_OPERATIONAL_SUBSCRIPTIONS,
   OBS_WS_SUPPORTED_RPC_VERSION,
@@ -1796,8 +1800,65 @@ export class OBSWebSocketService {
     }
   }
 
-  private updateSourceState(sceneName: string, sceneItemId: number, enabled: boolean) {
+  private updateSourceState(sceneName: string, sceneItemId: number, enabled: boolean, isGroupContainer = false) {
+    const isGroup = isGroupContainer || Boolean(this.graph.groupItems[sceneName]);
+    if (isGroup) {
+      if (this.graph.groupItems[sceneName]) {
+        this.graph.groupItems[sceneName] = this.graph.groupItems[sceneName].map((it) =>
+          it.sceneItemId === sceneItemId ? { ...it, enabled, effectiveEnabled: enabled } : it,
+        );
+      }
+      for (const [scName, items] of Object.entries(this.graph.detailedByScene)) {
+        let touched = false;
+        const nextItems = items.map((it) => {
+          if (it.sceneItemId === sceneItemId && it.containerPath.includes(sceneName)) {
+            touched = true;
+            return { ...it, enabled, effectiveEnabled: enabled };
+          }
+          return it;
+        });
+        if (touched) {
+          this.graph.detailedByScene[scName] = nextItems;
+          this.status.scenes = this.status.scenes.map((sc) =>
+            sc.name === scName
+              ? {
+                  ...sc,
+                  sources: sc.sources.map((src) =>
+                    Number(src.id) === sceneItemId ? { ...src, enabled } : src,
+                  ),
+                }
+              : sc,
+          );
+          this.graph.scenes = this.graph.scenes.map((sc) =>
+            sc.name === scName
+              ? {
+                  ...sc,
+                  sources: sc.sources.map((src) =>
+                    Number(src.id) === sceneItemId ? { ...src, enabled } : src,
+                  ),
+                }
+              : sc,
+          );
+        }
+      }
+      this.graph.revision += 1;
+      this.notify();
+      return;
+    }
+
     this.status.scenes = this.status.scenes.map((sc) => {
+      if (sc.name === sceneName) {
+        return {
+          ...sc,
+          sources: sc.sources.map((src) =>
+            Number(src.id) === sceneItemId ? { ...src, enabled } : src,
+          ),
+        };
+      }
+      return sc;
+    });
+
+    this.graph.scenes = this.graph.scenes.map((sc) => {
       if (sc.name === sceneName) {
         return {
           ...sc,
@@ -2281,49 +2342,124 @@ export class OBSWebSocketService {
     await this.syncWithOBS();
   }
 
-  public async hideOverlaySources(components: Record<string, { name: string }>, linkedNames: string[] = []): Promise<{ hidden: number; failures: string[] }> {
+  /**
+   * Builds a real OBS WebSocket v5 adapter for `broadcastGuardian.executeEmergencyGraphicsClear` (10A-R2).
+   * Verifies Browser Source URLs via GetInputSettings, traverses scenes & groups, synchronizes client
+   * state (including grouped items), and verifies post-clear visibility via OBS container readback.
+   */
+  public createEmergencyClearAdapter(options?: { verifyPostClear?: boolean }): EmergencyClearAdapter {
+    const verifyPostClear = options?.verifyPostClear !== false;
+    return {
+      isConnected: () => Boolean(this.status.connected),
+      getSceneList: () => this.sendRequest<{ scenes: Array<{ sceneName: string }> }>('GetSceneList'),
+      getSceneItemList: (sceneName: string) =>
+        this.sendRequest<{ sceneItems: any[] }>('GetSceneItemList', { sceneName }),
+      getGroupSceneItemList: (groupName: string) =>
+        this.sendRequest<{ sceneItems: any[] }>('GetGroupSceneItemList', { sceneName: groupName }),
+      getInputSettings: (sourceName: string) =>
+        this.sendRequest<{ inputSettings?: { url?: string } }>('GetInputSettings', { inputName: sourceName }),
+      setSceneItemEnabled: async (containerName: string, sceneItemId: number, enabled: boolean, isGroup?: boolean) => {
+        await this.sendRequest('SetSceneItemEnabled', {
+          sceneName: containerName,
+          sceneItemId,
+          sceneItemEnabled: enabled,
+        });
+        this.updateSourceState(containerName, Number(sceneItemId), enabled, Boolean(isGroup));
+      },
+      ...(verifyPostClear
+        ? {
+            getSceneItemEnabled: async (containerName: string, sceneItemId: number, isGroup?: boolean) => {
+              const res = isGroup
+                ? await this.sendRequest<{ sceneItems: any[] }>('GetGroupSceneItemList', { sceneName: containerName })
+                : await this.sendRequest<{ sceneItems: any[] }>('GetSceneItemList', { sceneName: containerName });
+              const found = (res?.sceneItems || []).find((it) => Number(it?.sceneItemId) === Number(sceneItemId));
+              if (!found || typeof found.sceneItemEnabled !== 'boolean') {
+                throw new Error(`No se pudo confirmar estado posterior de item ${sceneItemId} en ${containerName}`);
+              }
+              return { sceneItemEnabled: found.sceneItemEnabled };
+            },
+          }
+        : {}),
+      reconcileAfterClear: async () => {
+        if (this.status.connected && this.hasActiveControl(this.activeGeneration)) {
+          await this.syncWithOBS(this.activeGeneration);
+        }
+      },
+    };
+  }
+
+  /**
+   * Legacy compatibility helper (kept strictly URL-verified, never mutating external browser sources).
+   * Production UI controls MUST go through `broadcastGuardian.executeEmergencyGraphicsClear`.
+   */
+  public async hideOverlaySources(
+    _components: Record<string, { name: string }>,
+    _linkedNames: string[] = [],
+    options?: { allowedOrigins?: string[] },
+  ): Promise<{ hidden: number; failures: string[] }> {
     if (!this.status.connected) throw new Error('OBS desconectado. No se pudieron controlar sus fuentes.');
-    const aliases = new Set<string>();
-    Object.entries(components).forEach(([type, config]) => {
-      [config.name, ...(SOURCE_ALIASES[type] || [])].forEach((name) => aliases.add(name.trim().toLocaleLowerCase()));
-    });
-    linkedNames.forEach((name) => {
-      if (typeof name === 'string' && name.trim()) aliases.add(name.trim().toLocaleLowerCase());
-    });
     const failures: string[] = [];
     let hidden = 0;
+    const seenGroups = new Set<string>();
+    const seenPairs = new Set<string>();
+    const urlCache = new Map<string, ReturnType<typeof classifyManagedOverlayUrl> | { verdict: 'ERROR'; reason: string }>();
+
+    const verifyUrl = async (sourceName: string) => {
+      const cached = urlCache.get(sourceName);
+      if (cached) return cached;
+      try {
+        const res = await this.sendRequest<{ inputSettings?: { url?: string } }>('GetInputSettings', { inputName: sourceName });
+        const cls = classifyManagedOverlayUrl(res?.inputSettings?.url, { allowedOrigins: options?.allowedOrigins });
+        urlCache.set(sourceName, cls);
+        return cls;
+      } catch (err: any) {
+        const out = { verdict: 'ERROR' as const, reason: String(err?.message || 'error GetInputSettings') };
+        urlCache.set(sourceName, out);
+        return out;
+      }
+    };
+
+    const clearContainer = async (containerName: string, items: any[], isGroup: boolean) => {
+      for (const item of items) {
+        if (item?.isGroup === true && typeof item.sourceName === 'string') {
+          if (!seenGroups.has(item.sourceName)) {
+            seenGroups.add(item.sourceName);
+            try {
+              const gRes = await this.sendRequest<{ sceneItems: any[] }>('GetGroupSceneItemList', { sceneName: item.sourceName });
+              await clearContainer(item.sourceName, gRes?.sceneItems || [], true);
+            } catch (ge: any) {
+              failures.push(`${containerName}/${item.sourceName}: ${ge.message}`);
+            }
+          }
+          continue;
+        }
+        const itemId = Number(item?.sceneItemId);
+        const key = `${containerName}::${itemId}`;
+        if (seenPairs.has(key)) continue;
+        seenPairs.add(key);
+        if (item?.inputKind !== 'browser_source' || !item?.sceneItemEnabled || typeof item?.sourceName !== 'string') continue;
+
+        const cls = await verifyUrl(item.sourceName);
+        if (cls.verdict === 'EXTERNAL') continue;
+        if (cls.verdict !== 'MANAGED') {
+          failures.push(`${containerName}/${item.sourceName}: ${cls.reason}`);
+          continue;
+        }
+        try {
+          await this.sendRequest('SetSceneItemEnabled', { sceneName: containerName, sceneItemId: itemId, sceneItemEnabled: false });
+          this.updateSourceState(containerName, itemId, false, isGroup);
+          hidden += 1;
+        } catch (e: any) {
+          failures.push(`${containerName}/${item.sourceName}: ${e.message}`);
+        }
+      }
+    };
+
     const list = await this.sendRequest<{ scenes: { sceneName: string }[] }>('GetSceneList');
     for (const scene of list.scenes || []) {
       try {
         const items = await this.sendRequest<{ sceneItems: any[] }>('GetSceneItemList', { sceneName: scene.sceneName });
-        for (const item of items.sceneItems || []) {
-          if (item.inputKind === 'browser_source' && aliases.has(String(item.sourceName).trim().toLocaleLowerCase()) && item.sceneItemEnabled) {
-            try {
-              await this.sendRequest('SetSceneItemEnabled', { sceneName: scene.sceneName, sceneItemId: item.sceneItemId, sceneItemEnabled: false });
-              this.updateSourceState(scene.sceneName, Number(item.sceneItemId), false);
-              hidden++;
-            } catch (e: any) {
-              failures.push(`${scene.sceneName}/${item.sourceName}: ${e.message}`);
-            }
-          } else if (item.isGroup === true && typeof item.sourceName === 'string') {
-            // Traverse OBS groups strictly for managed browser_source items only (never cameras/audio/capture)
-            try {
-              const groupItems = await this.sendRequest<{ sceneItems: any[] }>('GetGroupSceneItemList', { sceneName: item.sourceName });
-              for (const gItem of groupItems.sceneItems || []) {
-                if (gItem.inputKind === 'browser_source' && aliases.has(String(gItem.sourceName).trim().toLocaleLowerCase()) && gItem.sceneItemEnabled) {
-                  try {
-                    await this.sendRequest('SetSceneItemEnabled', { sceneName: item.sourceName, sceneItemId: gItem.sceneItemId, sceneItemEnabled: false });
-                    hidden++;
-                  } catch (ge: any) {
-                    failures.push(`${scene.sceneName}/${item.sourceName}/${gItem.sourceName}: ${ge.message}`);
-                  }
-                }
-              }
-            } catch (ge: any) {
-              failures.push(`${scene.sceneName}/${item.sourceName}: ${ge.message}`);
-            }
-          }
-        }
+        await clearContainer(scene.sceneName, items.sceneItems || [], false);
       } catch (e: any) {
         failures.push(`${scene.sceneName}: ${e.message}`);
       }

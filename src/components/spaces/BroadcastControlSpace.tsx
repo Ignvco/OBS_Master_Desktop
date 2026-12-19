@@ -30,6 +30,7 @@ import {
 } from 'lucide-react';
 import { formatTime } from '../../utils/animationEngine';
 import { BroadcastGuardianBar } from '../guardian/BroadcastGuardianBar';
+import type { EmergencyClearReport, ProductionProfile } from '../../services/guardian/guardianTypes';
 import { obsService } from '../../services/obsWebSocket';
 import { formatObsVideoSettingsBadge } from '../../utils/obsVideoFormat';
 
@@ -42,6 +43,11 @@ interface BroadcastControlSpaceProps {
   onCreateCustomSource:(id:string,sceneName:string)=>Promise<string>;
   onUpdateCustomSourceLink:(config:EditorialComponentConfig)=>void;
   isProtectedMode: boolean;
+  productionProfile: ProductionProfile;
+  onChangeProductionProfile: (next: ProductionProfile) => void;
+  emergencyClearReport: EmergencyClearReport | null;
+  emergencyClearBusy: boolean;
+  onDismissEmergencyClearReport: () => void;
   pendingComponents: string[];
   transitionPending: boolean;
   scenePending: boolean;
@@ -50,7 +56,7 @@ interface BroadcastControlSpaceProps {
   onSetProgramScene: (sceneName: string) => void;
   onExecuteTransition: (transitionType?: string) => void;
   onToggleComponentVisibility: (type: string, sourceName?: string) => void;
-  onHideAllComponents: () => void;
+  onHideAllComponents: () => Promise<EmergencyClearReport>;
   onReplayGraphic:(id:string,sourceName?:string)=>void;
   onEditGraphic:(id:string)=>void;
   onStartCountdown: (seconds: number) => void;
@@ -69,6 +75,11 @@ export const BroadcastControlSpace: React.FC<BroadcastControlSpaceProps> = ({
   onCreateCustomSource,
   onUpdateCustomSourceLink,
   isProtectedMode,
+  productionProfile,
+  onChangeProductionProfile,
+  emergencyClearReport,
+  emergencyClearBusy,
+  onDismissEmergencyClearReport,
   pendingComponents,
   transitionPending,
   scenePending,
@@ -200,15 +211,15 @@ export const BroadcastControlSpace: React.FC<BroadcastControlSpaceProps> = ({
             Modo Estudio {obsStatus.studioMode ? 'ON' : 'OFF'}
           </button>
 
-          {/* Panic Clear All Overlays */}
+          {/* Panic Clear All Overlays — unified with BroadcastGuardianBar (10A-R2) */}
           <button
-            disabled={!obsStatus.connected || pendingComponents.length > 0}
-            onClick={onHideAllComponents}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-bold transition-all"
-            title="Ocultar inmediatamente todos los overlays gráficos en pantalla"
+            disabled={emergencyClearBusy || pendingComponents.length > 0}
+            onClick={() => void onHideAllComponents()}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-bold transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+            title="Ocultar inmediatamente solo las gráficas Browser Source verificadas de OBS MASTER (HTML local disponible aun sin OBS)"
           >
             <EyeOff className="w-3.5 h-3.5" />
-            <span>Pánico: Despejar Gráficas</span>
+            <span>{emergencyClearBusy ? 'Despejando…' : 'Pánico: Despejar Gráficas'}</span>
           </button>
         </div>
       </div>
@@ -220,9 +231,14 @@ export const BroadcastControlSpace: React.FC<BroadcastControlSpaceProps> = ({
         <div><span>OPERACIONES</span><strong>{pendingComponents.length?`${pendingComponents.length} en curso`:'Sin operaciones pendientes'}</strong></div>
       </div>
 
-      {/* Broadcast Guardian Operator Safety Console (Fase 06) */}
+      {/* Broadcast Guardian Operator Safety Console (Fase 06 / 10A-R2 unified profile & clear report) */}
       <BroadcastGuardianBar
         obsStatus={obsStatus}
+        productionProfile={productionProfile}
+        onChangeProductionProfile={onChangeProductionProfile}
+        emergencyClearReport={emergencyClearReport}
+        emergencyClearBusy={emergencyClearBusy}
+        onDismissEmergencyClearReport={onDismissEmergencyClearReport}
         linkedBrowserSourcesCount={report.verified}
         pendingComponentsCount={pendingComponents.length}
         onEmergencyGraphicsClear={onHideAllComponents}

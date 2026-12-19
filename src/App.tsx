@@ -18,8 +18,10 @@ import { obsService } from './services/obsWebSocket';
 import { Header } from './components/common/Header';
 import { ConnectionModal } from './components/common/ConnectionModal';
 import { NotificationToast, ToastMessage } from './components/common/NotificationToast';
-import { broadcastGuardian } from './services/guardian/broadcastGuardian';
+import { broadcastGuardian, type GuardianContextSnapshot } from './services/guardian/broadcastGuardian';
+import type { EmergencyClearReport, ProductionProfile } from './services/guardian/guardianTypes';
 import { telemetryEngine } from './services/telemetry/telemetryEngine';
+import { SOURCE_ALIASES } from './constants/obsSources';
 import { INITIAL_COMPONENTS } from './constants/initialData';
 
 // 07.5 / 07.19 — Lazy-load heavy workspace spaces so cold startup parses ONLY the active route
@@ -84,6 +86,11 @@ export default function App() {
   const [countdown, setCountdown] = useState<CountdownState>(() => StorageService.loadCountdown());
   const [obsStatus, setObsStatus] = useState<OBSStatus>(() => obsService.getStatus());
   const [obsConfig, setObsConfig] = useState<OBSConnectionConfig>(() => obsService.getConfig());
+  // 10A-R2: Session-scoped output profile lifted above all workspace spaces (never persisted to disk, never alters OBS profile).
+  const [productionProfile, setProductionProfile] = useState<ProductionProfile>('DIRECT_OBS_YOUTUBE');
+  const [lastEmergencyClearReport, setLastEmergencyClearReport] = useState<EmergencyClearReport | null>(null);
+  const [emergencyClearBusy, setEmergencyClearBusy] = useState(false);
+  const emergencyClearInFlight = useRef<Promise<EmergencyClearReport> | null>(null);
   const [isProtectedMode, setIsProtectedMode] = useState(true);
   const [isConnectionModalOpen, setIsConnectionModalOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -411,40 +418,189 @@ export default function App() {
     finally{pendingLive.current.delete(id);setLivePending([...pendingLive.current]);}
   };
 
-  const handleHideAllComponents = async () => {
-    if (pendingLive.current.size > 0) {
-      showToast('warning', 'Espera a que terminen las operaciones de gráficas.');
-      return;
+  const handleChangeProductionProfile = (next: ProductionProfile) => {
+    if (next === productionProfile) return;
+    broadcastGuardian.setProductionProfile(next);
+    broadcastGuardian.invalidateAllConfirmations();
+    setProductionProfile(next);
+  };
+
+  /**
+   * Unified Emergency Graphics Clear / Panic (10A-R2).
+   * Single execution path for BOTH "Pánico: Despejar Gráficas" and Guardian "Despeje de Gráficas".
+   * - Enforces anti-double-click mutex and avoids racing with active visibility/publication operations.
+   * - Clears local HTML overlays (preserving published designs & drafts) even when OBS is disconnected.
+   * - Delegates OBS source clearing exclusively to `broadcastGuardian.executeEmergencyGraphicsClear`
+   *   with strict URL-parser identity verification, group traversal, post-clear readback, persistent report,
+   *   and exactly ONE audit entry per operation.
+   */
+  const handleHideAllComponents = async (): Promise<EmergencyClearReport> => {
+    if (emergencyClearInFlight.current) {
+      return await emergencyClearInFlight.current;
     }
-    const updatedCustom = Object.fromEntries(Object.entries(publishedCustomRef.current).map(([id, config]) => [id, {
-      ...config, visibleInOBS: false, updatedAt: new Date().toISOString()
-    }])) as CustomComponentRegistry;
-    const updated = Object.fromEntries(Object.entries(publishedRef.current).map(([type, config]) => [type, {
-      ...config, visibleInOBS: false, updatedAt: new Date().toISOString()
-    }])) as Record<ComponentType, EditorialComponentConfig>;
-    try {
-      await SharedStation.publish({ components: updated, customComponents: updatedCustom });
-      publishedCustomRef.current = updatedCustom;
-      
-      setPublishedCustomComponents(updatedCustom);
-      StorageService.saveCustomComponents(updatedCustom,false);
-      StorageService.saveComponents(updated, false);
-      publishedRef.current = updated;
-      
-      setPublishedComponents(updated);
-      if (obsStatus.connected) {
-        let linkedSources: string[] = [];
-        try { linkedSources = Object.values(JSON.parse(localStorage.getItem('stdq_live_source_links_v1') || '{}')).filter((value): value is string => typeof value === 'string'); }
-        catch { /* Links are optional, panic still hides shared HTML overlays. */ }
-        const customLinks = Object.values(updatedCustom).flatMap(comp => Object.values(comp.obsSourceLinks || {}));
-        const report = await obsService.hideOverlaySources(updated, [...linkedSources,...customLinks]);
-        showToast(report.failures.length ? 'warning' : 'success', 'Despejar gráficas',
-          `${report.hidden} fuentes OBS ocultadas. ${report.failures.length ? report.failures.join(' · ') : 'Gráficas HTML desactivadas.'}`);
-      } else {
-        showToast('warning', 'Gráficas HTML desactivadas', 'OBS desconectado: no se pudo confirmar el apagado de las fuentes.');
+
+    const runClear = async (): Promise<EmergencyClearReport> => {
+      const diag = obsService.getDiagnostics();
+      const graph = obsService.getReconciledGraph();
+      const tel = telemetryEngine.getSnapshot();
+      const guardianCtx: GuardianContextSnapshot = {
+        obsConnectionState: diag.connectionState,
+        obsConnectionGeneration: diag.connectionGeneration,
+        obsAuthenticated: diag.authenticated,
+        obsSynchronized: diag.synchronized,
+        obsGraph: graph,
+        obsStateFreshnessMs: diag.stateFreshnessMs,
+        streamActive: diag.authenticated && graph.streamActive !== null ? graph.streamActive : null,
+        streamReconnecting: Boolean(tel.streamReconnecting),
+        recordingActive: diag.authenticated && graph.recordingActive !== null ? graph.recordingActive : null,
+        virtualCamActive: diag.authenticated && graph.virtualCamActive !== null ? graph.virtualCamActive : null,
+        studioMode: graph.studioMode === true,
+        sceneCollectionName: 'default',
+        sceneCollectionKnown: diag.synchronized && graph.graphComplete,
+        graphicsEngineStatus: tel.graphics.status,
+        graphicsEngineFreshnessMs: tel.graphics.freshnessMs ?? null,
+        graphicsEngineStale: Boolean(tel.graphics.stale),
+        graphicsEngineStatusReason: tel.graphics.statusReason,
+        graphicsEngineInstanceId: tel.graphics.instanceId,
+        graphicsEngineDataDirHash: tel.graphics.dataDirHash ?? null,
+        persistenceBlocked: tel.graphics.recoveryBlocked,
+        persistenceStatus: tel.graphics.persistenceStatus,
+        recoveryStatus: tel.graphics.recoveryAction,
+        publishedMediaUrls: new Set<string>(),
+        publishedGraphicStates: {},
+        stationRevision: tel.graphics.publishedRevision ?? 0,
+        audioSources: tel.audio.sources.map((src) => ({
+          sourceName: src.sourceName,
+          existsInObs: src.existsInObs,
+          muted: src.muted,
+          signalActive: src.signalActive,
+        })),
+        targetFps: tel.frames.targetFps ?? graph.videoSettings?.fps ?? null,
+        activeFps: tel.frames.activeFps,
+        hostAvailableMemoryGib: tel.host.memoryAvailableGib,
+        hostCpuTempC: tel.host.cpuPackageTempC,
+        activeAlertCount: tel.activeAlerts.length,
+        criticalAlertCount: tel.activeAlerts.filter((a) => a.severity === 'CRITICAL').length,
+      };
+
+      if (pendingLive.current.size > 0 || publicationBusy) {
+        const busyReport: EmergencyClearReport = {
+          status: 'PARTIAL',
+          attemptedManagedSources: 0,
+          hiddenSources: 0,
+          failures: ['Operación gráfica o publicación en curso; reintenta el despeje al finalizar para evitar carreras.'],
+          untouchedNonManagedSources: 0,
+          identityVerifiedCount: 0,
+          postClearVerified: false,
+          alreadyHiddenManagedSources: 0,
+          excludedSources: [],
+          uncertainSources: [],
+          htmlCleared: false,
+          htmlClearError: 'Operación gráfica pendiente',
+          cameraTouched: false,
+          audioTouched: false,
+          streamTouched: false,
+          recordingTouched: false,
+          publishedContentPreserved: true,
+          completedAt: new Date().toISOString(),
+        };
+        setLastEmergencyClearReport(busyReport);
+        showToast('warning', 'Despeje diferido', 'Espera a que terminen las operaciones de gráficas o publicaciones en curso.');
+        return busyReport;
       }
-    } catch (err: any) {
-      showToast('error', 'Error al despejar gráficas', err.message);
+
+      setEmergencyClearBusy(true);
+      try {
+        const updatedCustom = Object.fromEntries(Object.entries(publishedCustomRef.current).map(([id, config]) => [id, {
+          ...config, visibleInOBS: false, updatedAt: new Date().toISOString(),
+        }])) as CustomComponentRegistry;
+        const updated = Object.fromEntries(Object.entries(publishedRef.current).map(([type, config]) => [type, {
+          ...config, visibleInOBS: false, updatedAt: new Date().toISOString(),
+        }])) as Record<ComponentType, EditorialComponentConfig>;
+
+        let htmlCleared = false;
+        let htmlClearError: string | undefined;
+        try {
+          await SharedStation.publish({ components: updated, customComponents: updatedCustom });
+          publishedCustomRef.current = updatedCustom;
+          setPublishedCustomComponents(updatedCustom);
+          StorageService.saveCustomComponents(updatedCustom, false);
+          publishedRef.current = updated;
+          setPublishedComponents(updated);
+          StorageService.saveComponents(updated, false);
+          htmlCleared = true;
+        } catch (err: any) {
+          htmlCleared = false;
+          htmlClearError = err instanceof Error ? err.message : String(err || 'Error al guardar estado HTML oculto');
+        }
+
+        const managedAliases = new Set<string>();
+        Object.entries(updated).forEach(([type, config]) => {
+          [config.name, ...(SOURCE_ALIASES[type] || [])].forEach((n) => {
+            if (typeof n === 'string' && n.trim()) managedAliases.add(n.trim());
+          });
+        });
+        Object.values(updatedCustom).forEach((comp) => {
+          if (comp.name?.trim()) managedAliases.add(comp.name.trim());
+          Object.values(comp.obsSourceLinks || {}).forEach((n) => {
+            if (typeof n === 'string' && n.trim()) managedAliases.add(n.trim());
+          });
+        });
+        try {
+          const linked = Object.values(JSON.parse(localStorage.getItem('stdq_live_source_links_v1') || '{}'));
+          for (const v of linked) {
+            if (typeof v === 'string' && v.trim()) managedAliases.add(v.trim());
+          }
+        } catch { /* Links are optional */ }
+
+        const report = await broadcastGuardian.executeEmergencyGraphicsClear(
+          obsService.createEmergencyClearAdapter({ verifyPostClear: true }),
+          managedAliases,
+          guardianCtx,
+          {
+            allowedOrigins: typeof window !== 'undefined' ? [window.location.origin] : [],
+            htmlClearResult: { ok: htmlCleared, error: htmlClearError },
+          },
+        );
+
+        setLastEmergencyClearReport(report);
+
+        if (report.status === 'ALL_CLEAR') {
+          showToast(
+            'success',
+            'Despeje de emergencia — ALL_CLEAR',
+            `${report.hiddenSources}/${report.attemptedManagedSources} fuentes OBS verificadas y ocultadas · ${report.excludedSources?.length ?? 0} ajenas preservadas · HTML desactivado.`,
+          );
+        } else if (report.status === 'OBS_DISCONNECTED') {
+          showToast(
+            'warning',
+            htmlCleared ? 'Gráficas HTML desactivadas (OBS desconectado)' : 'Despeje incompleto (OBS desconectado)',
+            htmlCleared
+              ? 'OBS desconectado: no se pudo confirmar el apagado de fuentes en OBS.'
+              : `OBS desconectado y error HTML: ${htmlClearError || 'desconocido'}.`,
+          );
+        } else {
+          showToast(
+            'warning',
+            'Despeje PARCIAL — revisar informe Guardian',
+            `${report.hiddenSources}/${report.attemptedManagedSources} fuentes OBS ocultadas · ${report.failures.length} incidencia(s).`,
+          );
+        }
+
+        return report;
+      } finally {
+        setEmergencyClearBusy(false);
+      }
+    };
+
+    const task = runClear();
+    emergencyClearInFlight.current = task;
+    try {
+      return await task;
+    } finally {
+      if (emergencyClearInFlight.current === task) {
+        emergencyClearInFlight.current = null;
+      }
     }
   };
 
@@ -794,6 +950,7 @@ export default function App() {
             components={components}
             customComponents={customComponents}
             obsStatus={obsStatus}
+            productionProfile={productionProfile}
             onUpdateEpisode={handleUpdateEpisode}
             onUpdateComponent={handleUpdateComponent}
             onSetPreviewScene={handleSetPreviewScene}
@@ -811,6 +968,11 @@ export default function App() {
             onCreateCustomSource={handleCreateCustomSource}
             onUpdateCustomSourceLink={handleUpdateCustomSourceLink}
             isProtectedMode={isProtectedMode}
+            productionProfile={productionProfile}
+            onChangeProductionProfile={handleChangeProductionProfile}
+            emergencyClearReport={lastEmergencyClearReport}
+            emergencyClearBusy={emergencyClearBusy}
+            onDismissEmergencyClearReport={() => setLastEmergencyClearReport(null)}
             pendingComponents={livePending}
             transitionPending={transitionPending}
             scenePending={scenePending}

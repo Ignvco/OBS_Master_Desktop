@@ -1,5 +1,7 @@
 import type { EpisodeData, RundownBlock, ComponentType } from '../types/index.ts';
 
+export type PreparationOutputProfile = 'DIRECT_OBS_YOUTUBE' | 'EXTERNAL_PLATFORM_WORKFLOW';
+
 export const MANUAL_CHECKS = [
   { id: 'cameraImage', title: 'Imagen real de cámara revisada', detail: 'Comprobar encuadre, foco, iluminación y ausencia de imagen congelada.' },
   { id: 'introPlayback', title: 'Intro reproducida de principio a fin', detail: 'Confirmar el archivo real, imagen y duración de la intro.' },
@@ -9,6 +11,54 @@ export const MANUAL_CHECKS = [
 export type ManualCheckId = typeof MANUAL_CHECKS[number]['id'];
 export type ManualChecks = Partial<Record<ManualCheckId, boolean>>;
 export interface PreparationState { startTime?: string; manualChecks?: ManualChecks; }
+
+export interface ProfiledManualCheck {
+  id: ManualCheckId;
+  title: string;
+  detail: string;
+}
+
+/**
+ * Returns the manual pre-broadcast checks relevant for the active session output profile (10A-R2).
+ * - DIRECT_OBS_YOUTUBE: excludes StreamYard and removes StreamYard wording from audio check (audio configured exclusively in OBS Studio).
+ * - EXTERNAL_PLATFORM_WORKFLOW: requires StreamYard manual confirmation in addition to camera & audio.
+ * - Never auto-checks or mutates saved manual checks.
+ */
+export function getRelevantManualChecks(
+  profile: PreparationOutputProfile,
+  requiresIntro: boolean,
+): ProfiledManualCheck[] {
+  const isExternal = profile === 'EXTERNAL_PLATFORM_WORKFLOW';
+  const list: ProfiledManualCheck[] = [
+    {
+      id: 'cameraImage',
+      title: 'Imagen real de cámara revisada',
+      detail: 'Comprobar encuadre, foco, iluminación y ausencia de imagen congelada.',
+    },
+  ];
+  if (requiresIntro) {
+    list.push({
+      id: 'introPlayback',
+      title: 'Intro reproducida de principio a fin',
+      detail: 'Confirmar el archivo real, imagen y duración de la intro.',
+    });
+  }
+  list.push({
+    id: 'macAudio',
+    title: 'Audio de la Mac comprobado',
+    detail: isExternal
+      ? 'Micrófonos, música, niveles y ruta de entrada a plataforma externa (StreamYard).'
+      : 'Verificar micrófonos, música y niveles en el mezclador de OBS Studio (configuración exclusiva en OBS).',
+  });
+  if (isExternal) {
+    list.push({
+      id: 'streamyard',
+      title: 'StreamYard preparado',
+      detail: 'Cámara virtual seleccionada, audio correcto e invitados revisados.',
+    });
+  }
+  return list;
+}
 
 export function isTime(value: string): boolean {
   if (!/^\d{2}:\d{2}(?::\d{2})?$/.test(value)) return false;
