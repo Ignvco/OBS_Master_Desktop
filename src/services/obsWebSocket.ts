@@ -15,8 +15,9 @@
 import type { OBSStatus, OBSConnectionConfig, OBSScene, OBSSceneSource, OBSTelemetryPoint } from '../types/index.ts';
 import { SOURCE_ALIASES } from '../constants/obsSources.ts';
 import {
-  classifyManagedOverlayUrl,
+  classifyManagedBrowserSourceSettings,
   type EmergencyClearAdapter,
+  type EmergencyClearInputSettings,
 } from './guardian/broadcastGuardian.ts';
 import {
   OBS_WS_OP,
@@ -2323,7 +2324,13 @@ export class OBSWebSocketService {
   }
 
   public async browserSourceUrl(sourceName: string): Promise<string> {
-    const data = await this.sendRequest<{ inputSettings?: { url?: string }; inputKind?: string }>('GetInputSettings', { inputName: sourceName });
+    const data = await this.sendRequest<{
+      inputSettings?: { url?: string; is_local_file?: unknown; local_file?: unknown };
+      inputKind?: string;
+    }>('GetInputSettings', { inputName: sourceName });
+    if (data.inputSettings?.is_local_file === true) {
+      throw new Error(`La fuente «${sourceName}» está en modo archivo local (is_local_file=true), sin URL activa.`);
+    }
     const url = data.inputSettings?.url;
     if (typeof url !== 'string' || !url) throw new Error(`OBS no confirmó la URL de «${sourceName}».`);
     return url;
@@ -2343,36 +2350,81 @@ export class OBSWebSocketService {
   }
 
   /**
-   * Builds a real OBS WebSocket v5 adapter for `broadcastGuardian.executeEmergencyGraphicsClear` (10A-R2).
-   * Verifies Browser Source URLs via GetInputSettings, traverses scenes & groups, synchronizes client
-   * state (including grouped items), and verifies post-clear visibility via OBS container readback.
+   * Builds a real OBS WebSocket v5 adapter for `broadcastGuardian.executeEmergencyGraphicsClear` (10A-R2 / 10A-R3).
+   * - Pins active connection generation & session ID so a disconnect or reconnect NEVER writes to the next session.
+   * - Never converts malformed responses or errors into empty lists.
+   * - Verifies Browser Source active mode (is_local_file) & URL via GetInputSettings, traverses scenes & groups,
+   *   synchronizes client state (including grouped items), verifies post-clear visibility via OBS container readback,
+   *   and rejects reconcileAfterClear if session is lost or final synchronization is incomplete.
    */
   public createEmergencyClearAdapter(options?: { verifyPostClear?: boolean }): EmergencyClearAdapter {
     const verifyPostClear = options?.verifyPostClear !== false;
+    const pinnedGeneration = this.activeGeneration;
+    const pinnedSessionId = this.clientSessionId;
+
+    const assertPinnedSession = (operation: string): void => {
+      if (
+        !this.status.connected
+        || !this.hasActiveControl(pinnedGeneration)
+        || this.activeGeneration !== pinnedGeneration
+        || this.clientSessionId !== pinnedSessionId
+      ) {
+        throw new Error(
+          `Sesión OBS interrumpida o generación cambiada durante ${operation} (esperada #${pinnedGeneration}, actual #${this.activeGeneration})`,
+        );
+      }
+    };
+
     return {
       isConnected: () => Boolean(this.status.connected),
-      getSceneList: () => this.sendRequest<{ scenes: Array<{ sceneName: string }> }>('GetSceneList'),
-      getSceneItemList: (sceneName: string) =>
-        this.sendRequest<{ sceneItems: any[] }>('GetSceneItemList', { sceneName }),
-      getGroupSceneItemList: (groupName: string) =>
-        this.sendRequest<{ sceneItems: any[] }>('GetGroupSceneItemList', { sceneName: groupName }),
-      getInputSettings: (sourceName: string) =>
-        this.sendRequest<{ inputSettings?: { url?: string } }>('GetInputSettings', { inputName: sourceName }),
+      getConnectionGeneration: () => this.activeGeneration,
+      getSessionInstanceId: () => this.clientSessionId,
+      getSceneList: async () => {
+        assertPinnedSession('GetSceneList');
+        const res = await this.sendRequest<{ scenes?: Array<{ sceneName?: unknown }> }>('GetSceneList');
+        assertPinnedSession('GetSceneList');
+        return res;
+      },
+      getSceneItemList: async (sceneName: string) => {
+        assertPinnedSession(`GetSceneItemList(${sceneName})`);
+        const res = await this.sendRequest<{ sceneItems?: any[] }>('GetSceneItemList', { sceneName });
+        assertPinnedSession(`GetSceneItemList(${sceneName})`);
+        return res;
+      },
+      getGroupSceneItemList: async (groupName: string) => {
+        assertPinnedSession(`GetGroupSceneItemList(${groupName})`);
+        const res = await this.sendRequest<{ sceneItems?: any[] }>('GetGroupSceneItemList', { sceneName: groupName });
+        assertPinnedSession(`GetGroupSceneItemList(${groupName})`);
+        return res;
+      },
+      getInputSettings: async (sourceName: string) => {
+        assertPinnedSession(`GetInputSettings(${sourceName})`);
+        const res = await this.sendRequest<{ inputSettings?: EmergencyClearInputSettings }>('GetInputSettings', { inputName: sourceName });
+        assertPinnedSession(`GetInputSettings(${sourceName})`);
+        return res;
+      },
       setSceneItemEnabled: async (containerName: string, sceneItemId: number, enabled: boolean, isGroup?: boolean) => {
+        assertPinnedSession(`SetSceneItemEnabled(${containerName}#${sceneItemId})`);
         await this.sendRequest('SetSceneItemEnabled', {
           sceneName: containerName,
           sceneItemId,
           sceneItemEnabled: enabled,
         });
+        assertPinnedSession(`post-SetSceneItemEnabled(${containerName}#${sceneItemId})`);
         this.updateSourceState(containerName, Number(sceneItemId), enabled, Boolean(isGroup));
       },
       ...(verifyPostClear
         ? {
             getSceneItemEnabled: async (containerName: string, sceneItemId: number, isGroup?: boolean) => {
+              assertPinnedSession(`verificación posterior(${containerName}#${sceneItemId})`);
               const res = isGroup
-                ? await this.sendRequest<{ sceneItems: any[] }>('GetGroupSceneItemList', { sceneName: containerName })
-                : await this.sendRequest<{ sceneItems: any[] }>('GetSceneItemList', { sceneName: containerName });
-              const found = (res?.sceneItems || []).find((it) => Number(it?.sceneItemId) === Number(sceneItemId));
+                ? await this.sendRequest<{ sceneItems?: any[] }>('GetGroupSceneItemList', { sceneName: containerName })
+                : await this.sendRequest<{ sceneItems?: any[] }>('GetSceneItemList', { sceneName: containerName });
+              assertPinnedSession(`verificación posterior(${containerName}#${sceneItemId})`);
+              if (!res || typeof res !== 'object' || !Array.isArray(res.sceneItems)) {
+                throw new Error(`Respuesta malformada en verificación posterior de ${containerName} (falta lista sceneItems)`);
+              }
+              const found = res.sceneItems.find((it) => Number(it?.sceneItemId) === Number(sceneItemId));
               if (!found || typeof found.sceneItemEnabled !== 'boolean') {
                 throw new Error(`No se pudo confirmar estado posterior de item ${sceneItemId} en ${containerName}`);
               }
@@ -2381,15 +2433,18 @@ export class OBSWebSocketService {
           }
         : {}),
       reconcileAfterClear: async () => {
-        if (this.status.connected && this.hasActiveControl(this.activeGeneration)) {
-          await this.syncWithOBS(this.activeGeneration);
+        assertPinnedSession('reconcileAfterClear');
+        const outcome = await this.syncWithOBS(pinnedGeneration);
+        assertPinnedSession('post-reconcileAfterClear');
+        if (!outcome.ok || !outcome.graphComplete) {
+          throw new Error(outcome.error || 'Reconciliación posterior incompleta tras despeje de emergencia');
         }
       },
     };
   }
 
   /**
-   * Legacy compatibility helper (kept strictly URL-verified, never mutating external browser sources).
+   * Legacy compatibility helper (kept strictly settings/URL-verified, never mutating external or local-file browser sources).
    * Production UI controls MUST go through `broadcastGuardian.executeEmergencyGraphicsClear`.
    */
   public async hideOverlaySources(
@@ -2398,48 +2453,61 @@ export class OBSWebSocketService {
     options?: { allowedOrigins?: string[] },
   ): Promise<{ hidden: number; failures: string[] }> {
     if (!this.status.connected) throw new Error('OBS desconectado. No se pudieron controlar sus fuentes.');
+    const pinnedGeneration = this.activeGeneration;
     const failures: string[] = [];
     let hidden = 0;
     const seenGroups = new Set<string>();
     const seenPairs = new Set<string>();
-    const urlCache = new Map<string, ReturnType<typeof classifyManagedOverlayUrl> | { verdict: 'ERROR'; reason: string }>();
+    const settingsCache = new Map<
+      string,
+      ReturnType<typeof classifyManagedBrowserSourceSettings> | { verdict: 'ERROR'; reason: string }
+    >();
 
-    const verifyUrl = async (sourceName: string) => {
-      const cached = urlCache.get(sourceName);
+    const verifySourceSettings = async (sourceName: string) => {
+      const cached = settingsCache.get(sourceName);
       if (cached) return cached;
       try {
-        const res = await this.sendRequest<{ inputSettings?: { url?: string } }>('GetInputSettings', { inputName: sourceName });
-        const cls = classifyManagedOverlayUrl(res?.inputSettings?.url, { allowedOrigins: options?.allowedOrigins });
-        urlCache.set(sourceName, cls);
+        const res = await this.sendRequest<{ inputSettings?: EmergencyClearInputSettings }>('GetInputSettings', { inputName: sourceName });
+        const cls = classifyManagedBrowserSourceSettings(res?.inputSettings, { allowedOrigins: options?.allowedOrigins });
+        settingsCache.set(sourceName, cls);
         return cls;
       } catch (err: any) {
         const out = { verdict: 'ERROR' as const, reason: String(err?.message || 'error GetInputSettings') };
-        urlCache.set(sourceName, out);
+        settingsCache.set(sourceName, out);
         return out;
       }
     };
 
     const clearContainer = async (containerName: string, items: any[], isGroup: boolean) => {
       for (const item of items) {
-        if (item?.isGroup === true && typeof item.sourceName === 'string') {
+        if (!this.status.connected || this.activeGeneration !== pinnedGeneration) {
+          failures.push('Sesión OBS interrumpida durante despeje');
+          return;
+        }
+        if (item?.isGroup === true && typeof item.sourceName === 'string' && item.sourceName.trim()) {
           if (!seenGroups.has(item.sourceName)) {
             seenGroups.add(item.sourceName);
             try {
-              const gRes = await this.sendRequest<{ sceneItems: any[] }>('GetGroupSceneItemList', { sceneName: item.sourceName });
-              await clearContainer(item.sourceName, gRes?.sceneItems || [], true);
+              const gRes = await this.sendRequest<{ sceneItems?: any[] }>('GetGroupSceneItemList', { sceneName: item.sourceName });
+              if (!gRes || !Array.isArray(gRes.sceneItems)) {
+                failures.push(`${containerName}/${item.sourceName}: respuesta GetGroupSceneItemList malformada`);
+                continue;
+              }
+              await clearContainer(item.sourceName, gRes.sceneItems, true);
             } catch (ge: any) {
               failures.push(`${containerName}/${item.sourceName}: ${ge.message}`);
             }
           }
           continue;
         }
-        const itemId = Number(item?.sceneItemId);
+        if (typeof item?.sceneItemId !== 'number' || !Number.isInteger(item.sceneItemId)) continue;
+        const itemId = item.sceneItemId;
         const key = `${containerName}::${itemId}`;
         if (seenPairs.has(key)) continue;
         seenPairs.add(key);
-        if (item?.inputKind !== 'browser_source' || !item?.sceneItemEnabled || typeof item?.sourceName !== 'string') continue;
+        if (item?.inputKind !== 'browser_source' || item?.sceneItemEnabled !== true || typeof item?.sourceName !== 'string') continue;
 
-        const cls = await verifyUrl(item.sourceName);
+        const cls = await verifySourceSettings(item.sourceName);
         if (cls.verdict === 'EXTERNAL') continue;
         if (cls.verdict !== 'MANAGED') {
           failures.push(`${containerName}/${item.sourceName}: ${cls.reason}`);
@@ -2455,11 +2523,23 @@ export class OBSWebSocketService {
       }
     };
 
-    const list = await this.sendRequest<{ scenes: { sceneName: string }[] }>('GetSceneList');
-    for (const scene of list.scenes || []) {
+    const list = await this.sendRequest<{ scenes?: { sceneName?: string }[] }>('GetSceneList');
+    if (!list || !Array.isArray(list.scenes)) {
+      failures.push('GetSceneList: respuesta malformada (falta lista scenes)');
+      return { hidden, failures };
+    }
+    for (const scene of list.scenes) {
+      if (!scene || typeof scene.sceneName !== 'string' || !scene.sceneName.trim()) {
+        failures.push('GetSceneList: entrada de escena malformada');
+        continue;
+      }
       try {
-        const items = await this.sendRequest<{ sceneItems: any[] }>('GetSceneItemList', { sceneName: scene.sceneName });
-        await clearContainer(scene.sceneName, items.sceneItems || [], false);
+        const items = await this.sendRequest<{ sceneItems?: any[] }>('GetSceneItemList', { sceneName: scene.sceneName });
+        if (!items || !Array.isArray(items.sceneItems)) {
+          failures.push(`${scene.sceneName}: respuesta GetSceneItemList malformada`);
+          continue;
+        }
+        await clearContainer(scene.sceneName, items.sceneItems, false);
       } catch (e: any) {
         failures.push(`${scene.sceneName}: ${e.message}`);
       }

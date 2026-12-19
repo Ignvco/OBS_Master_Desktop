@@ -108,13 +108,24 @@ export interface ProtectedDispatchOutcome<T = unknown> {
   data?: T;
 }
 
+export interface EmergencyClearInputSettings {
+  url?: unknown;
+  is_local_file?: unknown;
+  local_file?: unknown;
+  [key: string]: unknown;
+}
+
 export interface EmergencyClearAdapter {
   isConnected: () => boolean;
-  getSceneList: () => Promise<{ scenes: Array<{ sceneName: string }> }>;
-  getSceneItemList: (sceneName: string) => Promise<{ sceneItems: any[] }>;
-  getGroupSceneItemList?: (groupName: string) => Promise<{ sceneItems: any[] }>;
-  /** Optional URL/identity verifier so Emergency Clear does not rely solely on source names (07.1.B). */
-  getInputSettings?: (sourceName: string) => Promise<{ inputSettings?: { url?: string } }>;
+  /** Optional active connection generation getter to abort writes on session/generation drift (10A-R3). */
+  getConnectionGeneration?: () => number;
+  /** Optional session instance identifier getter to detect session replacement mid-clear (10A-R3). */
+  getSessionInstanceId?: () => string;
+  getSceneList: () => Promise<{ scenes?: Array<{ sceneName?: unknown }> } | null | undefined>;
+  getSceneItemList: (sceneName: string) => Promise<{ sceneItems?: any[] } | null | undefined>;
+  getGroupSceneItemList?: (groupName: string) => Promise<{ sceneItems?: any[] } | null | undefined>;
+  /** Optional URL/identity verifier so Emergency Clear does not rely solely on source names (07.1.B / 10A-R3). */
+  getInputSettings?: (sourceName: string) => Promise<{ inputSettings?: EmergencyClearInputSettings } | null | undefined>;
   setSceneItemEnabled: (sceneName: string, sceneItemId: number, enabled: boolean, isGroup?: boolean) => Promise<void>;
   /** Optional post-clear state verifier: ACK alone is insufficient to declare ALL_CLEAR (07.1.B / 10A-R2). */
   getSceneItemEnabled?: (containerName: string, sceneItemId: number, isGroup?: boolean) => Promise<{ sceneItemEnabled: boolean }>;
@@ -247,6 +258,130 @@ export function isManagedOverlayUrl(
   options?: { allowedOrigins?: string[] },
 ): boolean {
   return classifyManagedOverlayUrl(url, options).verdict === 'MANAGED';
+}
+
+/**
+ * Classifies OBS `browser_source` `inputSettings` BEFORE interpreting `url` (10A-R3).
+ * - When `is_local_file === true`, OBS retains any previous `url` string even though it renders `local_file`;
+ *   the source MUST be preserved as EXTERNAL (0 writes).
+ * - When `is_local_file` has a non-boolean type, or `local_file` is populated while `is_local_file` is omitted,
+ *   or `inputSettings` itself is missing/malformed, the source is classified AMBIGUOUS (preserved untouched + uncertainty).
+ * - When `is_local_file === false` or omitted (OBS default) with no non-empty `local_file`, delegates to strict URL parser.
+ */
+export function classifyManagedBrowserSourceSettings(
+  inputSettings: unknown,
+  options?: { allowedOrigins?: string[] },
+): ManagedOverlayUrlClassification {
+  if (!inputSettings || typeof inputSettings !== 'object' || Array.isArray(inputSettings)) {
+    return { verdict: 'AMBIGUOUS', reason: 'Configuración inputSettings ausente o malformada' };
+  }
+  const settings = inputSettings as Record<string, unknown>;
+  const isLocalFile = settings.is_local_file;
+  const localFile = settings.local_file;
+
+  if (isLocalFile === true) {
+    return {
+      verdict: 'EXTERNAL',
+      reason: 'Archivo local activo en OBS (is_local_file=true); URL residual preservada sin modificar',
+    };
+  }
+  if (isLocalFile !== undefined && typeof isLocalFile !== 'boolean') {
+    return {
+      verdict: 'AMBIGUOUS',
+      reason: 'Propiedad is_local_file con tipo inválido; modo de fuente no verificable',
+    };
+  }
+  if (isLocalFile === undefined) {
+    if (typeof localFile === 'string' && localFile.trim().length > 0) {
+      return {
+        verdict: 'AMBIGUOUS',
+        reason: 'Modo de archivo local ambiguo (local_file presente sin is_local_file explícito)',
+      };
+    }
+    if (localFile !== undefined && localFile !== null && localFile !== '') {
+      return {
+        verdict: 'AMBIGUOUS',
+        reason: 'Propiedad local_file con tipo inválido; modo de fuente no verificable',
+      };
+    }
+  }
+
+  return classifyManagedOverlayUrl(settings.url, options);
+}
+
+/**
+ * Deterministic coordinator for concurrency between Graphic Publication, Visibility Toggles,
+ * and Emergency Graphics Clear (10A-R3).
+ * - Emergency Clear always has priority: starting a clear immediately bumps `clearEpoch`,
+ *   invalidating any in-flight prior publication before it can commit or overwrite cleared state.
+ * - A publication started while Emergency Clear is in flight is rejected cleanly without mutating state.
+ * - Concurrent Emergency Clear invocations coalesce onto the single in-flight promise (anti-double-click).
+ */
+export class PublishClearCoordinator {
+  private clearEpoch = 0;
+  private clearInFlight: Promise<any> | null = null;
+  private publishInFlight: Promise<any> | null = null;
+
+  public getClearEpoch(): number {
+    return this.clearEpoch;
+  }
+
+  public isClearInFlight(): boolean {
+    return this.clearInFlight !== null;
+  }
+
+  public isPublishInFlight(): boolean {
+    return this.publishInFlight !== null;
+  }
+
+  public async runPublish<T>(
+    executor: (ctx: { clearEpoch: number; assertNotSuperseded: () => void }) => Promise<T>,
+  ): Promise<T> {
+    if (this.clearInFlight) {
+      throw new Error('Despeje de emergencia en curso; espera a que finalice antes de publicar.');
+    }
+    if (this.publishInFlight) {
+      throw new Error('Hay otra publicación en curso.');
+    }
+    const startEpoch = this.clearEpoch;
+    const assertNotSuperseded = () => {
+      if (this.clearEpoch !== startEpoch || this.clearInFlight !== null) {
+        throw new Error('Publicación cancelada por despeje de emergencia en curso.');
+      }
+    };
+    const task = executor({ clearEpoch: startEpoch, assertNotSuperseded });
+    this.publishInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (this.publishInFlight === task) {
+        this.publishInFlight = null;
+      }
+    }
+  }
+
+  public async runEmergencyClear<T>(executor: () => Promise<T>): Promise<T> {
+    if (this.clearInFlight) {
+      return await (this.clearInFlight as Promise<T>);
+    }
+    // Immediately invalidate any in-flight prior publication or show-graphic action
+    this.clearEpoch += 1;
+    const task = (async () => {
+      // Wait for any in-flight publish to hit its abort checkpoint and settle before writing cleared HTML state
+      if (this.publishInFlight) {
+        await this.publishInFlight.catch(() => undefined);
+      }
+      return await executor();
+    })();
+    this.clearInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (this.clearInFlight === task) {
+        this.clearInFlight = null;
+      }
+    }
+  }
 }
 
 /**
@@ -1331,33 +1466,89 @@ export class BroadcastGuardian {
     }
 
     const normalizedAliases = new Set([...managedAliases].map((a) => a.trim().toLocaleLowerCase()).filter(Boolean));
+    const startGeneration = adapter.getConnectionGeneration
+      ? adapter.getConnectionGeneration()
+      : ctx.obsConnectionGeneration;
+    const startSessionId = adapter.getSessionInstanceId
+      ? adapter.getSessionInstanceId()
+      : undefined;
+
     let attempted = 0;
     let hidden = 0;
     let untouchedNonManaged = 0;
     let alreadyHiddenManaged = 0;
     let identityVerifiedCount = 0;
     let postClearVerified = true;
+    let sessionInterrupted = false;
     const failures: string[] = [];
     const excludedSources: EmergencyClearExcludedSource[] = [];
     const uncertainSources: EmergencyClearExcludedSource[] = [];
     const seenGroups = new Set<string>();
     const seenContainerItems = new Set<string>();
-    const inputSettingsCache = new Map<string, { ok: true; url?: string } | { ok: false; error: string }>();
+    const inputSettingsCache = new Map<
+      string,
+      { ok: true; inputSettings: unknown } | { ok: false; error: string }
+    >();
+
+    const sanitizeFailureDetail = (raw: unknown): string =>
+      String(raw || 'error desconocido').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 220);
+
+    const checkSessionIntact = (stage: string): boolean => {
+      if (sessionInterrupted) return false;
+      if (!adapter.isConnected()) {
+        sessionInterrupted = true;
+        postClearVerified = false;
+        failures.push(`Sesión OBS desconectada durante ${stage}; se abortan operaciones restantes sin reintentar en la siguiente sesión.`);
+        return false;
+      }
+      if (adapter.getConnectionGeneration) {
+        const curGen = adapter.getConnectionGeneration();
+        if (curGen !== startGeneration) {
+          sessionInterrupted = true;
+          postClearVerified = false;
+          failures.push(`Cambio de generación OBS durante ${stage} (#${startGeneration} -> #${curGen}); escrituras restantes abortadas para proteger la sesión siguiente.`);
+          return false;
+        }
+      }
+      if (adapter.getSessionInstanceId && startSessionId !== undefined) {
+        const curSid = adapter.getSessionInstanceId();
+        if (curSid !== startSessionId) {
+          sessionInterrupted = true;
+          postClearVerified = false;
+          failures.push(`Sesión OBS reemplazada durante ${stage}; escrituras restantes abortadas.`);
+          return false;
+        }
+      }
+      return true;
+    };
 
     if (htmlClearError) {
-      failures.push(`HTML local: ${htmlClearError}`);
+      failures.push(`HTML local: ${sanitizeFailureDetail(htmlClearError)}`);
     }
 
-    const resolveInputSettings = async (sourceName: string): Promise<{ ok: true; url?: string } | { ok: false; error: string }> => {
+    const resolveInputSettings = async (
+      sourceName: string,
+    ): Promise<{ ok: true; inputSettings: unknown } | { ok: false; error: string }> => {
       const cached = inputSettingsCache.get(sourceName);
       if (cached) return cached;
       try {
         const res = await adapter.getInputSettings!(sourceName);
-        const entry: { ok: true; url?: string } = { ok: true, url: res?.inputSettings?.url };
+        if (!res || typeof res !== 'object' || Array.isArray(res) || !('inputSettings' in res)) {
+          const entry: { ok: false; error: string } = {
+            ok: false,
+            error: 'respuesta GetInputSettings malformada (falta inputSettings)',
+          };
+          inputSettingsCache.set(sourceName, entry);
+          return entry;
+        }
+        const entry: { ok: true; inputSettings: unknown } = { ok: true, inputSettings: res.inputSettings };
         inputSettingsCache.set(sourceName, entry);
         return entry;
       } catch (err: any) {
-        const entry: { ok: false; error: string } = { ok: false, error: String(err?.message || 'error al leer GetInputSettings') };
+        const entry: { ok: false; error: string } = {
+          ok: false,
+          error: sanitizeFailureDetail(err?.message || 'error al leer GetInputSettings'),
+        };
         inputSettingsCache.set(sourceName, entry);
         return entry;
       }
@@ -1365,19 +1556,52 @@ export class BroadcastGuardian {
 
     const clearItemsInContainer = async (containerName: string, items: any[], isGroupContainer: boolean) => {
       for (const item of items) {
-        const itemId = Number(item?.sceneItemId);
-        const sourceName = typeof item?.sourceName === 'string' ? item.sourceName : '';
+        if (!checkSessionIntact(`inspección de ${containerName}`)) return;
 
-        if (item?.isGroup === true && sourceName) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          postClearVerified = false;
+          untouchedNonManaged += 1;
+          uncertainSources.push({
+            container: containerName,
+            sourceName: '(elemento inválido)',
+            sceneItemId: -1,
+            reason: 'Entrada de elemento malformada en sceneItems',
+          });
+          failures.push(`${containerName}: entrada de elemento malformada en sceneItems; conservada sin modificar.`);
+          continue;
+        }
+
+        const hasValidName = typeof item.sourceName === 'string' && item.sourceName.trim().length > 0;
+        const sourceName = hasValidName ? item.sourceName.trim() : '';
+
+        if (item.isGroup === true) {
+          if (!hasValidName) {
+            postClearVerified = false;
+            untouchedNonManaged += 1;
+            uncertainSources.push({
+              container: containerName,
+              sourceName: '(grupo sin nombre)',
+              sceneItemId: Number.isInteger(item.sceneItemId) ? item.sceneItemId : -1,
+              reason: 'Grupo con sourceName ausente o inválido',
+            });
+            failures.push(`${containerName}: grupo con nombre ausente o inválido; no se pudo inspeccionar.`);
+            continue;
+          }
           if (!seenGroups.has(sourceName)) {
             seenGroups.add(sourceName);
             if (adapter.getGroupSceneItemList) {
               try {
                 const groupRes = await adapter.getGroupSceneItemList(sourceName);
-                await clearItemsInContainer(sourceName, groupRes?.sceneItems || [], true);
+                if (!checkSessionIntact(`GetGroupSceneItemList(${sourceName})`)) return;
+                if (!groupRes || typeof groupRes !== 'object' || !Array.isArray(groupRes.sceneItems)) {
+                  postClearVerified = false;
+                  failures.push(`group:${sourceName}: respuesta malformada de GetGroupSceneItemList (propiedad sceneItems ausente o no es un arreglo).`);
+                  continue;
+                }
+                await clearItemsInContainer(sourceName, groupRes.sceneItems, true);
               } catch (err: any) {
                 postClearVerified = false;
-                failures.push(`group:${sourceName}: ${err?.message || 'error al leer grupo'}`);
+                failures.push(`group:${sourceName}: ${sanitizeFailureDetail(err?.message || 'error al leer grupo')}`);
               }
             } else {
               postClearVerified = false;
@@ -1387,34 +1611,58 @@ export class BroadcastGuardian {
           continue;
         }
 
+        const hasValidId = typeof item.sceneItemId === 'number' && Number.isInteger(item.sceneItemId) && item.sceneItemId >= 0;
+        const hasValidEnabled = typeof item.sceneItemEnabled === 'boolean';
+        const isBrowserSource = item.inputKind === 'browser_source';
+        const hasUnknownKind = typeof item.inputKind !== 'string' || !item.inputKind.trim();
+
+        if (!hasValidId || !hasValidName || !hasValidEnabled) {
+          if (isBrowserSource || hasUnknownKind) {
+            postClearVerified = false;
+            untouchedNonManaged += 1;
+            const label = hasValidName ? sourceName : '(sin nombre)';
+            const idNum = hasValidId ? item.sceneItemId : -1;
+            const reason = 'Identidad o estado del elemento incompleto/inválido (sceneItemId/sourceName/sceneItemEnabled)';
+            uncertainSources.push({ container: containerName, sourceName: label, sceneItemId: idNum, reason });
+            failures.push(`${containerName}/${label}: ${reason}; fuente conservada sin modificar.`);
+          } else {
+            untouchedNonManaged += 1;
+          }
+          continue;
+        }
+
+        const itemId = item.sceneItemId;
         const dedupKey = `${containerName}::${itemId}`;
         if (seenContainerItems.has(dedupKey)) {
           continue;
         }
         seenContainerItems.add(dedupKey);
 
-        const isBrowserSource = item?.inputKind === 'browser_source';
         if (!isBrowserSource) {
           // Strictly preserve camera, audio, background, media, and any non-browser source!
           untouchedNonManaged += 1;
           continue;
         }
 
-        const aliasMatch = sourceName.length > 0 && normalizedAliases.has(sourceName.trim().toLocaleLowerCase());
+        const aliasMatch = normalizedAliases.has(sourceName.toLocaleLowerCase());
         let isManaged = false;
 
-        if (adapter.getInputSettings && sourceName) {
-          // 10A-R2: Strictly verify ownership by parsed URL BEFORE any mutation. Never fall back to alias on error!
+        if (adapter.getInputSettings) {
+          if (!checkSessionIntact(`GetInputSettings(${sourceName})`)) return;
+          // 10A-R3: Strictly verify active mode (is_local_file) AND parsed URL BEFORE any mutation. Never fall back to alias!
           const settings = await resolveInputSettings(sourceName);
+          if (!checkSessionIntact(`post-GetInputSettings(${sourceName})`)) return;
           if (!settings.ok) {
             postClearVerified = false;
             untouchedNonManaged += 1;
-            const reason = `No se pudo verificar configuración URL (${settings.error})`;
+            const reason = `No se pudo verificar configuración (${settings.error})`;
             uncertainSources.push({ container: containerName, sourceName, sceneItemId: itemId, reason });
             failures.push(`${containerName}/${sourceName}: ${reason}; fuente preservada sin modificar.`);
             continue;
           }
-          const classification = classifyManagedOverlayUrl(settings.url, { allowedOrigins: options?.allowedOrigins });
+          const classification = classifyManagedBrowserSourceSettings(settings.inputSettings, {
+            allowedOrigins: options?.allowedOrigins,
+          });
           if (classification.verdict === 'MANAGED') {
             isManaged = true;
             identityVerifiedCount += 1;
@@ -1429,7 +1677,7 @@ export class BroadcastGuardian {
             });
             continue;
           } else {
-            // AMBIGUOUS URL (empty / missing / malformed / contradictory): never touch; report uncertainty!
+            // AMBIGUOUS settings or URL: never touch; report uncertainty!
             postClearVerified = false;
             untouchedNonManaged += 1;
             uncertainSources.push({
@@ -1438,7 +1686,7 @@ export class BroadcastGuardian {
               sceneItemId: itemId,
               reason: classification.reason,
             });
-            failures.push(`${containerName}/${sourceName}: URL no verificable (${classification.reason}); fuente preservada sin modificar.`);
+            failures.push(`${containerName}/${sourceName}: configuración no verificable (${classification.reason}); fuente preservada sin modificar.`);
             continue;
           }
         } else {
@@ -1462,48 +1710,103 @@ export class BroadcastGuardian {
           continue;
         }
 
+        // Guard immediately before write so a session drop or generation change NEVER mutates the next session!
+        if (!checkSessionIntact(`SetSceneItemEnabled(${containerName}/${sourceName})`)) return;
+
         attempted += 1;
         try {
           await adapter.setSceneItemEnabled(containerName, itemId, false, isGroupContainer);
           if (adapter.getSceneItemEnabled) {
+            if (!checkSessionIntact(`lectura posterior(${containerName}/${sourceName})`)) return;
             const verify = await adapter.getSceneItemEnabled(containerName, itemId, isGroupContainer);
-            if (verify?.sceneItemEnabled !== false) {
+            if (!verify || typeof verify.sceneItemEnabled !== 'boolean' || verify.sceneItemEnabled !== false) {
               postClearVerified = false;
-              failures.push(`${containerName}/${sourceName}: la verificación posterior reportó la fuente aún habilitada`);
+              failures.push(`${containerName}/${sourceName}: la verificación posterior reportó la fuente aún habilitada o no confirmable`);
               continue;
             }
           }
           hidden += 1;
         } catch (err: any) {
           postClearVerified = false;
-          failures.push(`${containerName}/${sourceName}: ${err?.message || 'rechazado'}`);
+          failures.push(`${containerName}/${sourceName}: ${sanitizeFailureDetail(err?.message || 'rechazado')}`);
         }
       }
     };
 
     try {
-      const list = await adapter.getSceneList();
-      for (const sc of list?.scenes || []) {
-        try {
-          const itemsRes = await adapter.getSceneItemList(sc.sceneName);
-          await clearItemsInContainer(sc.sceneName, itemsRes?.sceneItems || [], false);
-        } catch (err: any) {
-          postClearVerified = false;
-          failures.push(`${sc.sceneName}: ${err?.message || 'error'}`);
+      if (checkSessionIntact('GetSceneList')) {
+        const list = await adapter.getSceneList();
+        if (checkSessionIntact('post-GetSceneList')) {
+          if (!list || typeof list !== 'object' || !Array.isArray(list.scenes)) {
+            postClearVerified = false;
+            failures.push('GetSceneList: respuesta malformada (propiedad scenes ausente o no es un arreglo).');
+          } else {
+            for (const sc of list.scenes) {
+              if (!checkSessionIntact('recorrido de escenas')) break;
+              if (!sc || typeof sc !== 'object' || typeof sc.sceneName !== 'string' || !sc.sceneName.trim()) {
+                postClearVerified = false;
+                failures.push('GetSceneList: entrada de escena malformada (sceneName ausente o inválido); omitida.');
+                continue;
+              }
+              const sceneName = sc.sceneName.trim();
+              try {
+                const itemsRes = await adapter.getSceneItemList(sceneName);
+                if (!checkSessionIntact(`GetSceneItemList(${sceneName})`)) break;
+                if (!itemsRes || typeof itemsRes !== 'object' || !Array.isArray(itemsRes.sceneItems)) {
+                  postClearVerified = false;
+                  failures.push(`${sceneName}: respuesta malformada de GetSceneItemList (propiedad sceneItems ausente o no es un arreglo).`);
+                  continue;
+                }
+                await clearItemsInContainer(sceneName, itemsRes.sceneItems, false);
+              } catch (err: any) {
+                postClearVerified = false;
+                failures.push(`${sceneName}: ${sanitizeFailureDetail(err?.message || 'error')}`);
+              }
+            }
+          }
         }
-      }
-      if (adapter.reconcileAfterClear) {
-        await adapter.reconcileAfterClear().catch(() => undefined);
       }
     } catch (err: any) {
       postClearVerified = false;
-      failures.push(`GetSceneList: ${err?.message || 'error'}`);
+      failures.push(`GetSceneList: ${sanitizeFailureDetail(err?.message || 'error')}`);
     }
 
-    const status: EmergencyClearReport['status'] =
-      failures.length === 0 && postClearVerified
-        ? 'ALL_CLEAR'
-        : 'PARTIAL';
+    // 10A-R3: Final reconciliation MUST NOT discard rejections or silently succeed on session loss.
+    if (adapter.reconcileAfterClear) {
+      if (sessionInterrupted || !checkSessionIntact('reconcileAfterClear')) {
+        postClearVerified = false;
+        if (!failures.some((f) => /reconciliación/i.test(f))) {
+          failures.push('Reconciliación posterior omitida por pérdida de sesión o cambio de generación.');
+        }
+      } else {
+        try {
+          await adapter.reconcileAfterClear();
+          if (!checkSessionIntact('post-reconcileAfterClear')) {
+            postClearVerified = false;
+          }
+        } catch (err: any) {
+          postClearVerified = false;
+          failures.push(`Reconciliación posterior fallida: ${sanitizeFailureDetail(err?.message || 'error')}`);
+        }
+      }
+    }
+
+    // Final session integrity check before declaring ALL_CLEAR
+    if (!sessionInterrupted) {
+      checkSessionIntact('confirmación final');
+    }
+
+    const htmlConfirmed = htmlCleared !== false;
+    const globalVerified =
+      failures.length === 0
+      && uncertainSources.length === 0
+      && postClearVerified
+      && !sessionInterrupted
+      && htmlConfirmed;
+
+    const status: EmergencyClearReport['status'] = globalVerified
+      ? 'ALL_CLEAR'
+      : 'PARTIAL';
 
     const completedAt = new Date().toISOString();
     this.recordAudit({
@@ -1513,7 +1816,7 @@ export class BroadcastGuardian {
       targetType: 'managed_browser_sources',
       decision: 'ALLOW',
       reasonCode: status,
-      connectionGeneration: ctx.obsConnectionGeneration,
+      connectionGeneration: startGeneration,
       stateRevision: ctx.obsGraph.revision,
       confirmationStatus: 'NOT_REQUIRED',
       dispatchStatus: status === 'ALL_CLEAR' ? 'CONFIRMED' : 'ACKNOWLEDGED',
@@ -1528,7 +1831,7 @@ export class BroadcastGuardian {
       failures,
       untouchedNonManagedSources: untouchedNonManaged,
       identityVerifiedCount,
-      postClearVerified: failures.length === 0 && postClearVerified,
+      postClearVerified: globalVerified,
       alreadyHiddenManagedSources: alreadyHiddenManaged,
       excludedSources,
       uncertainSources,

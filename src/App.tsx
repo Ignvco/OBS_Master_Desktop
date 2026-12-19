@@ -18,7 +18,11 @@ import { obsService } from './services/obsWebSocket';
 import { Header } from './components/common/Header';
 import { ConnectionModal } from './components/common/ConnectionModal';
 import { NotificationToast, ToastMessage } from './components/common/NotificationToast';
-import { broadcastGuardian, type GuardianContextSnapshot } from './services/guardian/broadcastGuardian';
+import {
+  broadcastGuardian,
+  PublishClearCoordinator,
+  type GuardianContextSnapshot,
+} from './services/guardian/broadcastGuardian';
 import type { EmergencyClearReport, ProductionProfile } from './services/guardian/guardianTypes';
 import { telemetryEngine } from './services/telemetry/telemetryEngine';
 import { SOURCE_ALIASES } from './constants/obsSources';
@@ -90,7 +94,7 @@ export default function App() {
   const [productionProfile, setProductionProfile] = useState<ProductionProfile>('DIRECT_OBS_YOUTUBE');
   const [lastEmergencyClearReport, setLastEmergencyClearReport] = useState<EmergencyClearReport | null>(null);
   const [emergencyClearBusy, setEmergencyClearBusy] = useState(false);
-  const emergencyClearInFlight = useRef<Promise<EmergencyClearReport> | null>(null);
+  const publishClearCoordinator = useRef(new PublishClearCoordinator());
   const [isProtectedMode, setIsProtectedMode] = useState(true);
   const [isConnectionModalOpen, setIsConnectionModalOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -327,6 +331,11 @@ export default function App() {
   /** A graphic is ON AIR only after its real OBS source and bridge respond. */
   const handleToggleComponentVisibility = async (type: ComponentType | string, selectedSource?: string) => {
     if (pendingLive.current.has(type)) return;
+    if (publishClearCoordinator.current.isClearInFlight()) {
+      showToast('warning', 'Despeje de emergencia en curso', 'Espera a que finalice el despeje antes de cambiar visibilidad.');
+      return;
+    }
+    const clearEpochAtStart = publishClearCoordinator.current.getClearEpoch();
     pendingLive.current.add(type);
     setLivePending([...pendingLive.current]);
     try {
@@ -347,6 +356,9 @@ export default function App() {
         if(!matchesCustomOverlayUrl(actualUrl,comp.instanceId!))
           throw new Error(`La fuente «${source.name}» no usa la URL exclusiva de «${comp.name}». Copia su URL desde Content Studio o crea la fuente desde En Vivo.`);
       }
+      if (publishClearCoordinator.current.getClearEpoch() !== clearEpochAtStart || publishClearCoordinator.current.isClearInFlight()) {
+        throw new Error('Operación cancelada por despeje de emergencia en curso.');
+      }
       const willBeVisible = !(comp.visibleInOBS && source.enabled);
       const updatedConfig = { ...comp, visibleInOBS: willBeVisible, updatedAt: new Date().toISOString() };
       const updated = isCustom
@@ -355,6 +367,10 @@ export default function App() {
       if (willBeVisible) {
         // Enable OBS first, so we never announce a visible graphic without a source.
         await obsService.setSourceVisibility(scene.name, source.name, true);
+        if (publishClearCoordinator.current.getClearEpoch() !== clearEpochAtStart || publishClearCoordinator.current.isClearInFlight()) {
+          await obsService.setSourceVisibility(scene.name, source.name, false).catch(() => undefined);
+          throw new Error('Activación revertida por despeje de emergencia en curso.');
+        }
         try { await SharedStation.publish(isCustom ? { customComponents: updated as CustomComponentRegistry } : { components: updated as Record<ComponentType, EditorialComponentConfig> }); }
         catch (err) {
           if (!source.enabled) await obsService.setSourceVisibility(scene.name, source.name, false).catch(() => undefined);
@@ -362,6 +378,9 @@ export default function App() {
         }
       } else {
         await SharedStation.publish(isCustom ? { customComponents: updated as CustomComponentRegistry } : { components: updated as Record<ComponentType, EditorialComponentConfig> });
+      }
+      if (publishClearCoordinator.current.getClearEpoch() !== clearEpochAtStart || publishClearCoordinator.current.isClearInFlight()) {
+        return;
       }
       if (isCustom) {
         publishedCustomRef.current = updated as CustomComponentRegistry;
@@ -435,11 +454,7 @@ export default function App() {
    *   and exactly ONE audit entry per operation.
    */
   const handleHideAllComponents = async (): Promise<EmergencyClearReport> => {
-    if (emergencyClearInFlight.current) {
-      return await emergencyClearInFlight.current;
-    }
-
-    const runClear = async (): Promise<EmergencyClearReport> => {
+    return await publishClearCoordinator.current.runEmergencyClear(async (): Promise<EmergencyClearReport> => {
       const diag = obsService.getDiagnostics();
       const graph = obsService.getReconciledGraph();
       const tel = telemetryEngine.getSnapshot();
@@ -482,32 +497,6 @@ export default function App() {
         activeAlertCount: tel.activeAlerts.length,
         criticalAlertCount: tel.activeAlerts.filter((a) => a.severity === 'CRITICAL').length,
       };
-
-      if (pendingLive.current.size > 0 || publicationBusy) {
-        const busyReport: EmergencyClearReport = {
-          status: 'PARTIAL',
-          attemptedManagedSources: 0,
-          hiddenSources: 0,
-          failures: ['Operación gráfica o publicación en curso; reintenta el despeje al finalizar para evitar carreras.'],
-          untouchedNonManagedSources: 0,
-          identityVerifiedCount: 0,
-          postClearVerified: false,
-          alreadyHiddenManagedSources: 0,
-          excludedSources: [],
-          uncertainSources: [],
-          htmlCleared: false,
-          htmlClearError: 'Operación gráfica pendiente',
-          cameraTouched: false,
-          audioTouched: false,
-          streamTouched: false,
-          recordingTouched: false,
-          publishedContentPreserved: true,
-          completedAt: new Date().toISOString(),
-        };
-        setLastEmergencyClearReport(busyReport);
-        showToast('warning', 'Despeje diferido', 'Espera a que terminen las operaciones de gráficas o publicaciones en curso.');
-        return busyReport;
-      }
 
       setEmergencyClearBusy(true);
       try {
@@ -591,17 +580,7 @@ export default function App() {
       } finally {
         setEmergencyClearBusy(false);
       }
-    };
-
-    const task = runClear();
-    emergencyClearInFlight.current = task;
-    try {
-      return await task;
-    } finally {
-      if (emergencyClearInFlight.current === task) {
-        emergencyClearInFlight.current = null;
-      }
-    }
+    });
   };
 
   const persistCustomRegistry = (registry:CustomComponentRegistry) => {
@@ -661,40 +640,45 @@ export default function App() {
     setPublicationBusy(true);
     setComponentSaveStatus('saving');
     try {
-      const liveConfig = id.startsWith('gfx-') ? publishedCustomRef.current[id] : publishedRef.current[id as ComponentType];
-      if (liveConfig?.visibleInOBS) throw new Error('Esta gráfica figura al aire. Retírala antes de publicar.');
-      // Fail closed if OBS shows the source in Program, even when the local flag is stale.
-      const actualObs = obsService.getStatus();
-      const program = actualObs.scenes.find(scene => scene.name === actualObs.currentProgramScene);
-      if (actualObs.connected && program && liveConfig) {
-        const active = program.sources.some(source => {
-          if (!source.enabled) return false;
-          if (id.startsWith('gfx-')) return matchingLiveSources([source],liveConfig,liveConfig.type).length>0 || Object.values(liveConfig.obsSourceLinks ?? {}).includes(source.name);
-          return matchingLiveSources([source],liveConfig,liveConfig.type).length > 0;
-        });
-        if (active) throw new Error('OBS confirma que la fuente está visible en Program. Retírala antes de publicar.');
-      }
-      if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; }
-      const patch = id.startsWith('gfx-')
-        ? { draftCustomComponents: customRef.current }
-        : { draftComponents: componentsRef.current };
-      await SharedStation.publish(patch);
-      const result = await SharedStation.publishGraphic(id);
-      if(!result.published) throw new Error('Servidor no confirmó el contenido publicado');
-      if (id.startsWith('gfx-')) {
-        const next = { ...publishedCustomRef.current, [id]: result.published };
-        publishedCustomRef.current = next;
-        setPublishedCustomComponents(next);
-        StorageService.saveCustomComponents(next, false);
-      } else {
-        const next = { ...publishedRef.current, [id]: result.published };
-        publishedRef.current = next;
-        setPublishedComponents(next);
-        StorageService.saveComponents(next, false);
-      }
-      setPublicationHistory(previous => {const next={...previous};if(result.history)next[id]=result.history;else delete next[id];return next;});
-      setComponentSaveStatus('saved');
-      showToast('success', 'Diseño publicado', `${id}: publicación completada sin crear revisiones.`);
+      await publishClearCoordinator.current.runPublish(async ({ assertNotSuperseded }) => {
+        const liveConfig = id.startsWith('gfx-') ? publishedCustomRef.current[id] : publishedRef.current[id as ComponentType];
+        if (liveConfig?.visibleInOBS) throw new Error('Esta gráfica figura al aire. Retírala antes de publicar.');
+        // Fail closed if OBS shows the source in Program, even when the local flag is stale.
+        const actualObs = obsService.getStatus();
+        const program = actualObs.scenes.find(scene => scene.name === actualObs.currentProgramScene);
+        if (actualObs.connected && program && liveConfig) {
+          const active = program.sources.some(source => {
+            if (!source.enabled) return false;
+            if (id.startsWith('gfx-')) return matchingLiveSources([source],liveConfig,liveConfig.type).length>0 || Object.values(liveConfig.obsSourceLinks ?? {}).includes(source.name);
+            return matchingLiveSources([source],liveConfig,liveConfig.type).length > 0;
+          });
+          if (active) throw new Error('OBS confirma que la fuente está visible en Program. Retírala antes de publicar.');
+        }
+        if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; }
+        const patch = id.startsWith('gfx-')
+          ? { draftCustomComponents: customRef.current }
+          : { draftComponents: componentsRef.current };
+        await SharedStation.publish(patch);
+        // 10A-R3: Abort before committing publication if Emergency Clear was triggered while draft was saving!
+        assertNotSuperseded();
+        const result = await SharedStation.publishGraphic(id);
+        if(!result.published) throw new Error('Servidor no confirmó el contenido publicado');
+        assertNotSuperseded();
+        if (id.startsWith('gfx-')) {
+          const next = { ...publishedCustomRef.current, [id]: result.published };
+          publishedCustomRef.current = next;
+          setPublishedCustomComponents(next);
+          StorageService.saveCustomComponents(next, false);
+        } else {
+          const next = { ...publishedRef.current, [id]: result.published };
+          publishedRef.current = next;
+          setPublishedComponents(next);
+          StorageService.saveComponents(next, false);
+        }
+        setPublicationHistory(previous => {const next={...previous};if(result.history)next[id]=result.history;else delete next[id];return next;});
+        setComponentSaveStatus('saved');
+        showToast('success', 'Diseño publicado', `${id}: publicación completada sin crear revisiones.`);
+      });
     } catch (err: any) {
       setComponentSaveStatus('error');
       showToast('error', 'No se publicó la gráfica', err.message);

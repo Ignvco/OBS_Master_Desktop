@@ -67,7 +67,10 @@ export interface OBSGraphFetcher {
   }>;
   getSceneItemList: (sceneName: string) => Promise<{ sceneItems?: any[] }>;
   getGroupSceneItemList?: (sceneName: string) => Promise<{ sceneItems?: any[] }>;
-  getInputSettings?: (inputName: string) => Promise<{ inputSettings?: { url?: string }; inputKind?: string }>;
+  getInputSettings?: (inputName: string) => Promise<{
+    inputSettings?: { url?: string; is_local_file?: unknown; local_file?: unknown };
+    inputKind?: string;
+  }>;
   getSceneTransitionList?: () => Promise<{ transitions?: Array<{ transitionName: string }>; currentSceneTransitionName?: string }>;
   getStudioModeEnabled?: () => Promise<{ studioModeEnabled?: boolean }>;
   getStreamStatus?: () => Promise<Record<string, any>>;
@@ -111,6 +114,22 @@ export function createEmptyReconciledGraph(generation = 0): ReconciledSceneGraph
  * Fetches a full read-only snapshot from OBS, recursively expanding groups and nested scenes.
  * Guards against circular nested-scene references and marks `graphComplete = false` if any container fails.
  */
+function extractActiveBrowserUrl(
+  inputSettings?: { url?: string; is_local_file?: unknown; local_file?: unknown },
+): string | undefined {
+  if (!inputSettings || typeof inputSettings !== 'object') return undefined;
+  if (inputSettings.is_local_file === true) return undefined;
+  if (inputSettings.is_local_file !== undefined && typeof inputSettings.is_local_file !== 'boolean') return undefined;
+  if (
+    inputSettings.is_local_file === undefined
+    && typeof inputSettings.local_file === 'string'
+    && inputSettings.local_file.trim().length > 0
+  ) {
+    return undefined;
+  }
+  return typeof inputSettings.url === 'string' && inputSettings.url ? inputSettings.url : undefined;
+}
+
 export async function reconcileOBSGraph(
   fetcher: OBSGraphFetcher,
   generation: number,
@@ -129,7 +148,7 @@ export async function reconcileOBSGraph(
     let cached = inputUrlCache.get(inputName);
     if (!cached) {
       cached = fetcher.getInputSettings(inputName)
-        .then((res) => (typeof res?.inputSettings?.url === 'string' && res.inputSettings.url ? res.inputSettings.url : undefined))
+        .then((res) => extractActiveBrowserUrl(res?.inputSettings))
         .catch(() => undefined);
       inputUrlCache.set(inputName, cached);
     }
@@ -485,7 +504,7 @@ export async function reconcileProgramSceneTree(
     let cached = inputUrlCache.get(inputName);
     if (!cached) {
       cached = fetcher.getInputSettings(inputName)
-        .then((res) => (typeof res?.inputSettings?.url === 'string' && res.inputSettings.url ? res.inputSettings.url : undefined))
+        .then((res) => extractActiveBrowserUrl(res?.inputSettings))
         .catch(() => undefined);
       inputUrlCache.set(inputName, cached);
     }
