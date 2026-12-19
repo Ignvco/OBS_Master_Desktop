@@ -25,6 +25,7 @@ import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { setTimeout as realTimeout, clearTimeout as realClear } from 'node:timers';
 
+import { PRODUCT_IDENTITY } from '../constants/productIdentity.ts';
 import { OBSWebSocketService } from '../services/obsWebSocket.ts';
 import {
   BroadcastGuardian,
@@ -810,18 +811,20 @@ test('09F-R1-16 | TelemetryEngine no reintenta cada ciclo ante un 409 definitivo
         json: async () => ({
           ok: true,
           service: 'graphics-engine',
+          mode: 'desktop',
+          startedAt: '2026-12-18T22:00:00Z',
           status: 'READY',
           liveness: true,
           readiness: true,
           instanceId: 'eng-fixed-01',
           protocolVersion: 1,
-          version: '4.2.0-rc.5',
+          version: PRODUCT_IDENTITY.technicalVersion,
           uptime: 42,
           sseClients: 1,
           activeClients: 1,
           publishedRevision: 3,
           persistenceStatus: 'OK',
-          recoveryStatus: { blocked: false, action: 'none' },
+          recoveryStatus: 'CLEAN',
           pendingWrites: 0,
           visibilityState: 'OBS_VISIBILITY_UNKNOWN',
           obsControlConnected: false,

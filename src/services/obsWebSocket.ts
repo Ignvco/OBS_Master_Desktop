@@ -399,12 +399,19 @@ export class OBSWebSocketService {
   }
 
   /**
-   * Bounded read-only revalidation before authorizing critical operations (09F-R1).
+   * Bounded read-only revalidation before authorizing critical operations (09F-R1 / 09H-R1).
    * - Never widens the 10 s evidence TTL.
+   * - When `options.force === true` (e.g. confirm-time authorization for StartStream/StopStream),
+   *   NEVER short-circuits on cached TTL; executes live read-only OBS RPCs (`GetStreamStatus`,
+   *   `GetCurrentProgramScene`, Program tree) so silent OBS changes during the confirmation modal
+   *   are detected before dispatch without reflexively invalidating a legitimate unchanged confirmation.
    * - If full scene inventory is required (e.g. target scene outside Program) or stale, runs single-flight syncWithOBS().
-   * - Otherwise verifies GetCurrentProgramScene + GetStreamStatus + Program scene tree (including groups & nested scenes).
    */
-  public async revalidateCriticalEvidence(options?: { targetSourceName?: string; targetSceneName?: string }): Promise<boolean> {
+  public async revalidateCriticalEvidence(options?: {
+    targetSourceName?: string;
+    targetSceneName?: string;
+    force?: boolean;
+  }): Promise<boolean> {
     const generation = this.activeGeneration;
     if (!this.hasActiveControl(generation)) return false;
 
@@ -426,17 +433,19 @@ export class OBSWebSocketService {
       return outcome.ok && this.connectionState === 'READY';
     }
 
-    const programSourcesAge =
-      this.graph.programSourcesVerifiedAt !== undefined && this.graph.programSourcesVerifiedAt !== null
-        ? now - this.graph.programSourcesVerifiedAt
-        : Infinity;
-    const criticalAge = this.lastCriticalVerifyAtMs !== null ? now - this.lastCriticalVerifyAtMs : Infinity;
+    if (!options?.force) {
+      const programSourcesAge =
+        this.graph.programSourcesVerifiedAt !== undefined && this.graph.programSourcesVerifiedAt !== null
+          ? now - this.graph.programSourcesVerifiedAt
+          : Infinity;
+      const criticalAge = this.lastCriticalVerifyAtMs !== null ? now - this.lastCriticalVerifyAtMs : Infinity;
 
-    if (criticalAge <= OBS_EVIDENCE_TTL_MS && programSourcesAge <= OBS_EVIDENCE_TTL_MS) {
-      return true;
+      if (criticalAge <= OBS_EVIDENCE_TTL_MS && programSourcesAge <= OBS_EVIDENCE_TTL_MS) {
+        return true;
+      }
     }
 
-    const ok = await this.verifyProgramAndSources(generation);
+    const ok = await this.verifyProgramAndSources(generation, false);
     return ok && this.connectionState === 'READY';
   }
 
@@ -1988,11 +1997,20 @@ export class OBSWebSocketService {
         const parsed = parseStreamStatusV5(streamRaw);
         if (!parsed) {
           this.graph.streamActive = null;
+          this.notify();
           return false;
         }
+        const prevStreamActive = this.graph.streamActive;
+        const prevReconnecting = this.streamReconnecting;
         this.status.streamActive = parsed.outputActive;
         this.graph.streamActive = parsed.outputActive;
         this.streamReconnecting = parsed.outputReconnecting;
+        if (prevStreamActive !== parsed.outputActive || prevReconnecting !== parsed.outputReconnecting) {
+          // 09H-R1: Silent stream state drift observed during live RPC without a WebSocket event.
+          // Advance graph revision so any pending confirmation grant bound to prior state is invalidated.
+          this.graph.revision += 1;
+          this.notify();
+        }
       }
 
       const progRes = await this.sendRequest<{ currentProgramSceneName?: string }>('GetCurrentProgramScene');

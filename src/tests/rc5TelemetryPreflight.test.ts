@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { PRODUCT_IDENTITY } from '../constants/productIdentity.ts';
 import {
   TelemetryEngine,
   GRAPHICS_HEALTH_MAX_FRESHNESS_MS,
@@ -43,7 +44,7 @@ function makeHealthPayload(overrides: Record<string, unknown> = {}) {
     instanceId: 'eng-09h-a',
     mode: 'desktop',
     ok: true,
-    version: '4.2.0-rc.5',
+    version: PRODUCT_IDENTITY.technicalVersion,
     protocolVersion: 1,
     readiness: true,
     liveness: true,
@@ -223,7 +224,7 @@ test('09H-02 | Frescura monotónica del Graphics Engine: un READY vencido o tras
     readiness: true,
     instanceId: 'eng-09h-a',
     protocolVersion: 1,
-    version: '4.2.0-rc.5',
+    version: PRODUCT_IDENTITY.technicalVersion,
     uptimeSeconds: 100,
     httpLatencyMs: 1.5,
     sseClients: 1,

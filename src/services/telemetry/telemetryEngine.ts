@@ -9,6 +9,7 @@
  * - Adaptive scheduling: reduces UI refresh cadence when Mission Control is hidden while preserving alert collectors.
  */
 
+import { PRODUCT_IDENTITY } from '../../constants/productIdentity.ts';
 import { obsService, type OBSCommunicationDiagnostics } from '../obsWebSocket.ts';
 import { SharedStation } from '../sharedStation.ts';
 import type { BitrateSnapshot } from './bitrateEngine.ts';
@@ -40,9 +41,12 @@ export interface GraphicsEngineHealthView {
   reachable: boolean;
   status: 'READY' | 'DEGRADED' | 'OFFLINE' | 'UNKNOWN';
   service?: string | null;
+  mode?: string | null;
   liveness?: boolean | null;
   readiness?: boolean | null;
   instanceId: string | null;
+  dataDirHash?: string | null;
+  epoch?: string | null;
   protocolVersion: number | null;
   version: string | null;
   uptimeSeconds: number | null;
@@ -215,9 +219,12 @@ const EMPTY_GRAPHICS: GraphicsEngineHealthView = {
   reachable: false,
   status: 'UNKNOWN',
   service: null,
+  mode: null,
   liveness: null,
   readiness: null,
   instanceId: null,
+  dataDirHash: null,
+  epoch: null,
   protocolVersion: null,
   version: null,
   uptimeSeconds: null,
@@ -1128,6 +1135,7 @@ export class TelemetryEngine {
       const t0 = nowMonotonicMs();
       const prevStatus = this.lastGraphics.status;
       const prevInstanceId = this.lastGraphics.instanceId;
+      const prevDataDirHash = this.lastGraphics.dataDirHash ?? null;
 
       const commitGraphics = (next: GraphicsEngineHealthView): GraphicsEngineHealthView => {
         // Out-of-order late response guard: discard stale HTTP responses superseded by a newer poll
@@ -1180,22 +1188,80 @@ export class TelemetryEngine {
         }
 
         const service = typeof data.service === 'string' ? data.service : null;
+        const mode = typeof data.mode === 'string' && data.mode.trim() ? data.mode.trim() : null;
         const protocolVersion = typeof data.protocolVersion === 'number' && Number.isInteger(data.protocolVersion) ? data.protocolVersion : null;
         const instanceId = typeof data.instanceId === 'string' && data.instanceId.trim() ? data.instanceId.trim() : null;
         const version = data.version === undefined ? null : (typeof data.version === 'string' && data.version.trim() ? data.version.trim() : '__INVALID__');
         const liveness = typeof data.liveness === 'boolean' ? data.liveness : null;
         const readiness = typeof data.readiness === 'boolean' ? data.readiness : null;
-        const uptimeValid = data.uptime === undefined || (typeof data.uptime === 'number' && Number.isFinite(data.uptime) && data.uptime >= 0);
-        const startedAtValid = data.startedAt === undefined || (typeof data.startedAt === 'string' && Number.isFinite(Date.parse(data.startedAt)));
+        const okFlag = typeof data.ok === 'boolean' ? data.ok : null;
+        const uptimeValid = (typeof data.uptime === 'number' && Number.isFinite(data.uptime) && data.uptime >= 0);
+        const startedAtValid = (typeof data.startedAt === 'string' && Number.isFinite(Date.parse(data.startedAt)));
 
-        const persistenceStatus = typeof data.persistenceStatus === 'string' ? data.persistenceStatus : 'UNKNOWN';
-        const recObj = data.recoveryStatus && typeof data.recoveryStatus === 'object' ? data.recoveryStatus : null;
-        const recStr = typeof data.recoveryStatus === 'string' ? data.recoveryStatus : null;
+        // Coherent data-directory profile & session epoch checks (09H-R1):
+        // Real desktop v1 engine emits dataDirHash (non-empty hex) and epoch (string | null).
+        // When present, invalid types or intra-instance profile drift are rejected conservatively.
+        const dataDirHashValid =
+          data.dataDirHash === undefined
+          || (typeof data.dataDirHash === 'string' && data.dataDirHash.trim().length > 0);
+        const dataDirHash =
+          typeof data.dataDirHash === 'string' && data.dataDirHash.trim().length > 0
+            ? data.dataDirHash.trim()
+            : null;
+        const epochValid =
+          data.epoch === undefined
+          || data.epoch === null
+          || (typeof data.epoch === 'string' && data.epoch.trim().length > 0);
+        const epoch =
+          typeof data.epoch === 'string' && data.epoch.trim().length > 0
+            ? data.epoch.trim()
+            : null;
+        const storageMetricsValid =
+          (data.publishedRevision === undefined || (typeof data.publishedRevision === 'number' && Number.isInteger(data.publishedRevision) && data.publishedRevision >= 0))
+          && (data.pendingWrites === undefined || (typeof data.pendingWrites === 'number' && Number.isInteger(data.pendingWrites) && data.pendingWrites >= 0));
+        const dataDirContradiction = Boolean(
+          prevInstanceId && instanceId && prevInstanceId === instanceId
+          && prevDataDirHash && dataDirHash && prevDataDirHash !== dataDirHash,
+        );
+
+        // Strict persistence & recovery separation (09H-R1):
+        // Separate missing/malformed/contradictory recovery fields (UNKNOWN, blocking start)
+        // from explicit confirmed storage lockout (RECOVERY_LOCKED -> recoveryBlocked = true).
+        // NEVER declare RECOVERY_LOCKED without explicit server evidence.
+        const persistenceStatusRaw =
+          typeof data.persistenceStatus === 'string' && data.persistenceStatus.trim().length > 0
+            ? data.persistenceStatus.trim()
+            : null;
+        const persistenceStatus = persistenceStatusRaw ?? 'UNKNOWN';
+        const persistenceRecognized =
+          persistenceStatus === 'OK' || persistenceStatus === 'CORRUPT' || persistenceStatus === 'RECOVERY_LOCKED';
+
+        const recoveryStatusStr =
+          typeof data.recoveryStatus === 'string' && data.recoveryStatus.trim().length > 0
+            ? data.recoveryStatus.trim()
+            : null;
+        const recoveryBlockedFieldInvalid =
+          data.recoveryBlocked !== undefined && typeof data.recoveryBlocked !== 'boolean';
+        const recoveryStatusClean = recoveryStatusStr === 'CLEAN' || recoveryStatusStr === 'RECOVERED';
+        const recoveryStatusExplicitFault = recoveryStatusStr !== null && !recoveryStatusClean;
+        const recoveryContractMissing = data.recoveryStatus === undefined || data.recoveryStatus === null;
+        const recoveryContractMalformed =
+          (!recoveryContractMissing && recoveryStatusStr === null) || recoveryBlockedFieldInvalid;
+        const recoveryContractContradictory =
+          (data.recoveryBlocked === true && recoveryStatusClean)
+          || (data.recoveryBlocked === false && recoveryStatusExplicitFault)
+          || (persistenceStatus === 'RECOVERY_LOCKED' && recoveryStatusClean);
+
         const recoveryBlocked =
-          Boolean(data.recoveryBlocked)
-          || Boolean(recObj?.blocked)
-          || (recStr !== null && !['CLEAN', 'RECOVERED', 'NONE'].includes(recStr.toUpperCase()));
-        const recoveryAction = recObj ? String(recObj.action || 'none') : (recStr || 'none');
+          !recoveryContractMissing
+          && !recoveryContractMalformed
+          && !recoveryContractContradictory
+          && (
+            data.recoveryBlocked === true
+            || recoveryStatusExplicitFault
+            || persistenceStatus === 'RECOVERY_LOCKED'
+          );
+        const recoveryAction = recoveryStatusStr ?? 'UNKNOWN';
 
         const statusRaw = typeof data.status === 'string' ? data.status : 'UNKNOWN';
         let status: GraphicsEngineHealthView['status'] = 'UNKNOWN';
@@ -1210,16 +1276,38 @@ export class TelemetryEngine {
         } else if (!instanceId) {
           status = 'UNKNOWN';
           statusReason = 'INSTANCE_ID_MISSING';
-        } else if (version === '__INVALID__' || (version !== null && !/^4\./.test(version))) {
+        } else if (mode !== 'desktop') {
+          status = 'UNKNOWN';
+          statusReason = 'MODE_INCOMPATIBLE';
+        } else if (version !== PRODUCT_IDENTITY.technicalVersion) {
           status = 'UNKNOWN';
           statusReason = 'VERSION_INCOMPATIBLE';
         } else if (!uptimeValid || !startedAtValid) {
           status = 'UNKNOWN';
           statusReason = 'INVALID_HEALTH_TIMESTAMPS';
+        } else if (!dataDirHashValid || dataDirContradiction) {
+          status = 'UNKNOWN';
+          statusReason = dataDirContradiction ? 'DATA_DIR_SESSION_CONTRADICTION' : 'DATA_DIR_HASH_INVALID';
+        } else if (!epochValid || !storageMetricsValid) {
+          status = 'UNKNOWN';
+          statusReason = !epochValid ? 'SESSION_EPOCH_INVALID' : 'INVALID_STORAGE_METRICS';
+        } else if (recoveryContractMissing || recoveryContractMalformed || recoveryContractContradictory) {
+          status = 'UNKNOWN';
+          statusReason = recoveryContractContradictory
+            ? 'RECOVERY_CONTRACT_CONTRADICTION'
+            : recoveryContractMalformed
+              ? 'RECOVERY_STATUS_INVALID'
+              : 'RECOVERY_STATUS_UNKNOWN';
+        } else if (!persistenceRecognized) {
+          status = 'UNKNOWN';
+          statusReason = 'PERSISTENCE_STATUS_UNKNOWN';
         } else if (recoveryBlocked || persistenceStatus !== 'OK') {
           status = 'DEGRADED';
           statusReason = recoveryBlocked ? `RECOVERY_BLOCKED_${recoveryAction}` : `PERSISTENCE_${persistenceStatus}`;
-        } else if (statusRaw === 'DEGRADED' || liveness !== true || readiness !== true || data.ok === false) {
+        } else if (okFlag === null || liveness === null || readiness === null) {
+          status = 'UNKNOWN';
+          statusReason = okFlag === null ? 'HEALTH_OK_INVALID' : 'HEALTH_PROBES_INVALID';
+        } else if (statusRaw === 'DEGRADED' || liveness !== true || readiness !== true || okFlag !== true) {
           status = statusRaw === 'OFFLINE' ? 'OFFLINE' : 'DEGRADED';
           statusReason = statusRaw === 'DEGRADED' ? 'ENGINE_REPORTED_DEGRADED' : 'NOT_READY_OR_LIVENESS_FALSE';
         } else if (statusRaw === 'READY') {
@@ -1231,13 +1319,16 @@ export class TelemetryEngine {
         }
 
         const instanceChanged = Boolean(prevInstanceId && instanceId && prevInstanceId !== instanceId);
-        if (instanceChanged) {
+        const dataDirChanged = Boolean(prevDataDirHash && dataDirHash && prevDataDirHash !== dataDirHash);
+        if (instanceChanged || dataDirChanged) {
           broadcastGuardian.invalidateAllConfirmations();
           this.lastVisibilityReconcileKey = null;
           this.historyStore.recordIncident(
             'STATE_CHANGE',
             'WARNING',
-            `Instancia de Graphics Engine cambiada (${prevInstanceId} -> ${instanceId}); confirmaciones invalidadas y visibilidad en revalidación.`,
+            instanceChanged
+              ? `Instancia de Graphics Engine cambiada (${prevInstanceId} -> ${instanceId}); confirmaciones invalidadas y visibilidad en revalidación.`
+              : `Perfil de datos de Graphics Engine cambiado (${prevDataDirHash} -> ${dataDirHash}); confirmaciones invalidadas.`,
             nowWall,
           );
         }
@@ -1246,9 +1337,12 @@ export class TelemetryEngine {
           reachable: true,
           status,
           service,
+          mode,
           liveness,
           readiness,
           instanceId,
+          dataDirHash,
+          epoch,
           protocolVersion,
           version: version === '__INVALID__' ? null : version,
           uptimeSeconds: typeof data.uptime === 'number' && Number.isFinite(data.uptime) ? data.uptime : null,

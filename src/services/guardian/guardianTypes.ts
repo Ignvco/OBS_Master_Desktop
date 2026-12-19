@@ -116,6 +116,7 @@ export interface ConfirmationGrant {
   requiredContentHash?: string;
   requiredStationRevision?: number;
   requiredGraphicsInstanceId?: string | null;
+  requiredGraphicsDataDirHash?: string | null;
   issuedAtMonoMs: number;
   expiresAtMonoMs: number;
   used: boolean;

@@ -57,7 +57,12 @@ export interface GuardianContextSnapshot {
   graphicsEngineStale?: boolean;
   graphicsEngineStatusReason?: string;
   graphicsEngineInstanceId?: string | null;
+  graphicsEngineDataDirHash?: string | null;
   persistenceBlocked: boolean;
+  persistenceStatus?: string | null;
+  recoveryStatus?: string | null;
+  /** Explicit result of live confirm-time OBS revalidation (09H-R1). When false, critical dispatch MUST abort with 0 commands. */
+  obsRevalidationConfirmed?: boolean;
   publishedMediaUrls: Set<string>;
   publishedGraphicStates: Record<string, { visibleInOBS?: boolean; obsVisibilityState?: string; linkedSourceName?: string }>;
   stationRevision: number;
@@ -279,6 +284,8 @@ export class BroadcastGuardian {
       graphicsEngineStale: ctx.graphicsEngineStale,
       graphicsEngineStatusReason: ctx.graphicsEngineStatusReason,
       persistenceBlocked: ctx.persistenceBlocked,
+      persistenceStatus: ctx.persistenceStatus,
+      recoveryStatus: ctx.recoveryStatus,
       managedGraphicsBoundCount: boundCount,
       audioSources: ctx.audioSources,
       targetFps: ctx.targetFps ?? ctx.obsGraph.videoSettings?.fps ?? null,
@@ -373,6 +380,19 @@ export class BroadcastGuardian {
 
     // Class D — Critical Operations
     if (params.actionId === 'START_STREAM') {
+      if (ctx.obsRevalidationConfirmed === false) {
+        if (params.confirmationTokenId) {
+          this.grants.delete(params.confirmationTokenId);
+        }
+        return {
+          decision: 'STATE_UNKNOWN',
+          actionId: params.actionId,
+          operationClass: opClass,
+          reasonCode: 'OBS_CONFIRM_REVALIDATION_FAILED',
+          message: 'No se pudo revalidar en vivo el estado real de OBS al confirmar StartStream; operación cancelada (0 envíos). Solicita una nueva confirmación.',
+          operationalState: 'STATE_UNKNOWN',
+        };
+      }
       if (opState === 'OBS_DISCONNECTED' || opState === 'OBS_SYNCHRONIZING' || opState === 'STATE_UNKNOWN') {
         return {
           decision: 'STATE_UNKNOWN',
@@ -419,6 +439,19 @@ export class BroadcastGuardian {
     }
 
     if (params.actionId === 'STOP_STREAM') {
+      if (ctx.obsRevalidationConfirmed === false) {
+        if (params.confirmationTokenId) {
+          this.grants.delete(params.confirmationTokenId);
+        }
+        return {
+          decision: 'STATE_UNKNOWN',
+          actionId: params.actionId,
+          operationClass: opClass,
+          reasonCode: 'OBS_CONFIRM_REVALIDATION_FAILED',
+          message: 'No se pudo revalidar en vivo el estado real de OBS al confirmar StopStream; operación cancelada (0 envíos). Solicita una nueva confirmación.',
+          operationalState: 'STATE_UNKNOWN',
+        };
+      }
       if (opState === 'OBS_DISCONNECTED' || opState === 'OBS_SYNCHRONIZING' || opState === 'STATE_UNKNOWN') {
         return {
           decision: 'STATE_UNKNOWN',
@@ -788,6 +821,11 @@ export class BroadcastGuardian {
         && grant.requiredGraphicsInstanceId !== undefined
         && grant.requiredGraphicsInstanceId !== (ctx.graphicsEngineInstanceId ?? null)
       )
+      || (
+        params.actionId !== 'STOP_STREAM'
+        && grant.requiredGraphicsDataDirHash !== undefined
+        && grant.requiredGraphicsDataDirHash !== (ctx.graphicsEngineDataDirHash ?? null)
+      )
     ) {
       return {
         decision: 'DENY',
@@ -833,6 +871,9 @@ export class BroadcastGuardian {
       ...(binding?.stationRevision !== undefined ? { requiredStationRevision: binding.stationRevision } : {}),
       ...(actionId !== 'STOP_STREAM' && ctx.graphicsEngineInstanceId !== undefined
         ? { requiredGraphicsInstanceId: ctx.graphicsEngineInstanceId }
+        : {}),
+      ...(actionId !== 'STOP_STREAM' && ctx.graphicsEngineDataDirHash !== undefined && ctx.graphicsEngineDataDirHash !== null
+        ? { requiredGraphicsDataDirHash: ctx.graphicsEngineDataDirHash }
         : {}),
       issuedAtMonoMs: nowMono,
       expiresAtMonoMs: nowMono + this.confirmationTtlMs,

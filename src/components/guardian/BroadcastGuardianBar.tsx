@@ -281,7 +281,10 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
       graphicsEngineStale: Boolean(liveTelemetry.graphics.stale),
       graphicsEngineStatusReason: liveTelemetry.graphics.statusReason,
       graphicsEngineInstanceId: liveTelemetry.graphics.instanceId,
+      graphicsEngineDataDirHash: liveTelemetry.graphics.dataDirHash ?? null,
       persistenceBlocked: liveTelemetry.graphics.recoveryBlocked,
+      persistenceStatus: liveTelemetry.graphics.persistenceStatus,
+      recoveryStatus: liveTelemetry.graphics.recoveryAction,
       publishedMediaUrls: new Set<string>(),
       publishedGraphicStates: {},
       stationRevision: liveTelemetry.graphics.publishedRevision ?? 0,
@@ -324,6 +327,8 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
       graphicsEngineStale: runtimeContext.graphicsEngineStale,
       graphicsEngineStatusReason: runtimeContext.graphicsEngineStatusReason,
       persistenceBlocked: runtimeContext.persistenceBlocked,
+      persistenceStatus: runtimeContext.persistenceStatus,
+      recoveryStatus: runtimeContext.recoveryStatus,
       managedGraphicsBoundCount: linkedBrowserSourcesCount,
       audioSources: runtimeContext.audioSources,
       targetFps: runtimeContext.targetFps,
@@ -361,10 +366,15 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
         )
       );
 
-    await Promise.all([
+    const [, obsRevalOk] = await Promise.all([
       requireEngine ? telemetryEngine.revalidateGraphicsEngineNow() : Promise.resolve(null),
-      needsObsRevalidate && diagNow.authenticated ? obsService.revalidateCriticalEvidence() : Promise.resolve(false),
+      needsObsRevalidate && diagNow.authenticated
+        ? obsService.revalidateCriticalEvidence({ force: Boolean(options?.forceObsRevalidation) })
+        : Promise.resolve(!options?.forceObsRevalidation),
     ]);
+    const obsRevalidationConfirmed = options?.forceObsRevalidation
+      ? (diagNow.authenticated && obsRevalOk === true)
+      : undefined;
 
     const freshDiag = obsService.getDiagnostics();
     const freshGraph = obsService.getReconciledGraph();
@@ -377,7 +387,8 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
       obsAuthenticated: freshDiag.authenticated,
       obsSynchronized: freshDiag.synchronized,
       obsGraph: freshGraph,
-      obsStateFreshnessMs: freshDiag.stateFreshnessMs,
+      obsStateFreshnessMs: obsRevalidationConfirmed === false ? null : freshDiag.stateFreshnessMs,
+      obsRevalidationConfirmed,
       streamActive: freshDiag.authenticated && freshGraph.streamActive !== null ? freshGraph.streamActive : null,
       streamReconnecting: Boolean(freshTel.streamReconnecting),
       recordingActive: freshDiag.authenticated && freshGraph.recordingActive !== null ? freshGraph.recordingActive : null,
@@ -390,7 +401,10 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
       graphicsEngineStale: Boolean(freshTel.graphics.stale),
       graphicsEngineStatusReason: freshTel.graphics.statusReason,
       graphicsEngineInstanceId: freshTel.graphics.instanceId,
+      graphicsEngineDataDirHash: freshTel.graphics.dataDirHash ?? null,
       persistenceBlocked: freshTel.graphics.recoveryBlocked,
+      persistenceStatus: freshTel.graphics.persistenceStatus,
+      recoveryStatus: freshTel.graphics.recoveryAction,
       publishedMediaUrls: new Set<string>(),
       publishedGraphicStates: {},
       stationRevision: freshTel.graphics.publishedRevision ?? 0,

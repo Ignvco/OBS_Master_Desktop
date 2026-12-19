@@ -57,6 +57,8 @@ export interface PreflightInput {
   graphicsEngineStale?: boolean;
   graphicsEngineStatusReason?: string;
   persistenceBlocked: boolean;
+  persistenceStatus?: string | null;
+  recoveryStatus?: string | null;
   managedGraphicsBoundCount: number;
   audioSources: Array<{
     sourceName: string;
@@ -161,15 +163,42 @@ export function evaluatePreflight(input: PreflightInput): PreflightReport {
       : `Graphics Engine no vigente (${input.graphicsEngineStatus} · motivo=${gfxReason} · edad=${gfxAgeLabel}).`,
   });
 
-  // 6. Persistence Clean (REQUIRED)
-  const persOk = !input.persistenceBlocked;
+  // 6. Persistence Clean (REQUIRED — 09H-R1: separate unknown/inconsistent recovery contract from confirmed RECOVERY_LOCKED)
+  const hasExplicitPersistence = input.persistenceStatus !== undefined && input.persistenceStatus !== null;
+  const hasExplicitRecovery = input.recoveryStatus !== undefined && input.recoveryStatus !== null;
+  let persStatus: PreflightCheckStatus;
+  let persBlocking: boolean;
+  let persDetail: string;
+
+  if (input.persistenceBlocked) {
+    persStatus = 'FAIL';
+    persBlocking = true;
+    persDetail = 'RECOVERY_LOCKED activo por journal pendiente/corrupto.';
+  } else if (hasExplicitPersistence && input.persistenceStatus === 'CORRUPT') {
+    persStatus = 'FAIL';
+    persBlocking = true;
+    persDetail = 'Almacenamiento reportó corrupción de datos (CORRUPT).';
+  } else if (hasExplicitPersistence && input.persistenceStatus !== 'OK') {
+    persStatus = 'UNKNOWN';
+    persBlocking = true;
+    persDetail = `Estado de persistencia no confirmado (${input.persistenceStatus}); inicio bloqueado sin declarar RECOVERY_LOCKED.`;
+  } else if (hasExplicitRecovery && input.recoveryStatus !== 'CLEAN' && input.recoveryStatus !== 'RECOVERED') {
+    persStatus = 'UNKNOWN';
+    persBlocking = true;
+    persDetail = `Estado de recuperación no confirmado (${input.recoveryStatus}); inicio bloqueado sin declarar RECOVERY_LOCKED.`;
+  } else {
+    persStatus = 'PASS';
+    persBlocking = false;
+    persDetail = 'Almacenamiento atómico íntegro.';
+  }
+
   checks.push({
     checkId: 'persistence_unlocked',
     label: 'Persistencia sin bloqueo de recuperación',
     severity: 'REQUIRED',
-    status: persOk ? 'PASS' : 'FAIL',
-    blocking: !persOk,
-    detail: persOk ? 'Almacenamiento atómico íntegro.' : 'RECOVERY_LOCKED activo por journal pendiente/corrupto.',
+    status: persStatus,
+    blocking: persBlocking,
+    detail: persDetail,
   });
 
   // 7. Virtual Camera (ONLY required in EXTERNAL_PLATFORM_WORKFLOW, never in DIRECT_OBS_YOUTUBE)
