@@ -102,6 +102,17 @@ export default function App() {
   const [auditRefreshKey, setAuditRefreshKey] = useState(0);
   const publishClearCoordinator = useRef(new PublishClearCoordinator());
   const [isProtectedMode, setIsProtectedMode] = useState(true);
+  // 10A-R5: Always-fresh synchronous snapshot of App-level transition guard context (avoid stale closure across awaits).
+  const latestTransitionGuardStateRef = useRef({
+    isProtectedMode,
+    productionProfile,
+    activeSpace,
+  });
+  latestTransitionGuardStateRef.current = {
+    isProtectedMode,
+    productionProfile,
+    activeSpace,
+  };
   const [isConnectionModalOpen, setIsConnectionModalOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [livePending, setLivePending] = useState<string[]>([]);
@@ -462,9 +473,9 @@ export default function App() {
       sceneCollectionName: graph.sceneCollectionName ?? null,
       sceneNames: graph.scenes.map((s) => s.name),
       programScene: graph.currentProgramScene || '',
-      programSceneId: programSceneObj?.id ?? graph.currentProgramScene ?? '',
+      programSceneId: graph.sceneUuids?.[graph.currentProgramScene] ?? programSceneObj?.id ?? graph.currentProgramScene ?? '',
       previewScene: graph.currentPreviewScene || '',
-      previewSceneId: previewSceneObj?.id ?? graph.currentPreviewScene ?? '',
+      previewSceneId: graph.sceneUuids?.[graph.currentPreviewScene] ?? previewSceneObj?.id ?? graph.currentPreviewScene ?? '',
       transitionName,
       activeObsTransitionName: graph.currentTransitionName,
       transitionDurationMs: graph.currentTransitionDurationMs ?? null,
@@ -979,7 +990,24 @@ export default function App() {
     try {
       const ctx = buildProtectedTransitionCtx(active.transitionName);
       const adapter = obsService.createProtectedTransitionAdapter();
-      const result = await broadcastGuardian.confirmAndExecuteProtectedTransition(intentId, adapter, ctx);
+      const result = await broadcastGuardian.confirmAndExecuteProtectedTransition(
+        intentId,
+        adapter,
+        ctx,
+        undefined,
+        {
+          getCurrentContext: () => {
+            const latest = latestTransitionGuardStateRef.current;
+            const liveCtx = buildProtectedTransitionCtx(active.transitionName);
+            return {
+              ...liveCtx,
+              isProtectedMode: latest.isProtectedMode,
+              productionProfile: latest.productionProfile,
+              connected: latest.activeSpace === 'en-vivo' && liveCtx.connected,
+            };
+          },
+        },
+      );
       setTransitionOutcomeBanner(result);
       setLiveFeedback(result.message);
       setAuditRefreshKey((k) => k + 1);

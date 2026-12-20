@@ -48,6 +48,8 @@ export interface ReconciledSceneGraph {
   availableTransitions: string[];
   /** Flat scenes list compatible with legacy OBSScene UI components (includes nested/group items). */
   scenes: OBSScene[];
+  /** Optional OBS v5 sceneUuid mapping keyed by sceneName when reported by OBS Studio. */
+  sceneUuids?: Record<string, string>;
   /** Detailed items per scene including ancestor container path & effective enabled state. */
   detailedByScene: Record<string, ReconciledSceneItem[]>;
   /** Group item lists keyed by group sourceName. */
@@ -64,8 +66,10 @@ export interface OBSGraphFetcher {
   getVersion?: () => Promise<{ obsVersion?: string; obsWebSocketVersion?: string; rpcVersion?: number }>;
   getSceneList: () => Promise<{
     currentProgramSceneName?: string;
+    currentProgramSceneUuid?: string;
     currentPreviewSceneName?: string;
-    scenes?: Array<{ sceneName: string }>;
+    currentPreviewSceneUuid?: string;
+    scenes?: Array<{ sceneName: string; sceneUuid?: string }>;
   }>;
   getSceneItemList: (sceneName: string) => Promise<{ sceneItems?: any[] }>;
   getGroupSceneItemList?: (sceneName: string) => Promise<{ sceneItems?: any[] }>;
@@ -108,6 +112,7 @@ export function createEmptyReconciledGraph(generation = 0): ReconciledSceneGraph
     sceneCollectionName: null,
     availableTransitions: [],
     scenes: [],
+    sceneUuids: {},
     detailedByScene: {},
     groupItems: {},
     incompleteContainers: [],
@@ -178,6 +183,20 @@ export async function reconcileOBSGraph(
   const sceneNames: string[] = Array.isArray(sceneList?.scenes)
     ? sceneList.scenes.map((s) => s.sceneName).filter((n): n is string => typeof n === 'string' && n.length > 0)
     : [];
+  const sceneUuids: Record<string, string> = {};
+  if (Array.isArray(sceneList?.scenes)) {
+    for (const s of sceneList.scenes) {
+      if (typeof s?.sceneName === 'string' && s.sceneName && typeof s?.sceneUuid === 'string' && s.sceneUuid) {
+        sceneUuids[s.sceneName] = s.sceneUuid;
+      }
+    }
+  }
+  if (typeof sceneList?.currentProgramSceneName === 'string' && typeof sceneList?.currentProgramSceneUuid === 'string' && sceneList.currentProgramSceneUuid) {
+    sceneUuids[sceneList.currentProgramSceneName] = sceneList.currentProgramSceneUuid;
+  }
+  if (typeof sceneList?.currentPreviewSceneName === 'string' && typeof sceneList?.currentPreviewSceneUuid === 'string' && sceneList.currentPreviewSceneUuid) {
+    sceneUuids[sceneList.currentPreviewSceneName] = sceneList.currentPreviewSceneUuid;
+  }
   const sceneNameSet = new Set(sceneNames);
 
   // Fetch top-level items for all scenes
@@ -479,6 +498,7 @@ export async function reconcileOBSGraph(
     sceneCollectionName,
     availableTransitions,
     scenes,
+    sceneUuids,
     detailedByScene,
     groupItems,
     incompleteContainers,

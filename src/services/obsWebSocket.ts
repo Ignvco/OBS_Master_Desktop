@@ -251,6 +251,15 @@ export class OBSWebSocketService {
   private lastSyncOutcome: OBSSyncOutcome | null = null;
   private lastCommandOutcome: { requestType: string; outcome: OBSCommandOutcome; at: string } | null = null;
   private uncertainCommands = new Set<string>();
+  // 10A-R5: Tracks intermediate foreign OBS operational events during an active protected transition confirmation.
+  private activeTransitionGuard: {
+    generation: number;
+    clientSessionId: string;
+    expectedSelfTransitionName: string | null;
+    selfTransitionRevisionCount: number;
+    foreignEventDetected: boolean;
+    lastForeignEventType: string | null;
+  } | null = null;
 
   public logs: OBSLogEntry[] = [];
 
@@ -866,6 +875,10 @@ export class OBSWebSocketService {
     }
 
     this.rejectAllPendingRequests('Conexión OBS reemplazada por nueva sesión.', true);
+    if (this.activeTransitionGuard) {
+      this.activeTransitionGuard.foreignEventDetected = true;
+      this.activeTransitionGuard.lastForeignEventType = 'new_connection_generation';
+    }
     this.status.videoSettings = null;
     this.status.videoSettingsStatus = 'UNVERIFIED';
     this.status.videoSettingsReason = 'Nueva sesión OBS en curso';
@@ -961,6 +974,10 @@ export class OBSWebSocketService {
         this.syncInFlight = null;
         this.graph.stale = true;
         this.graph.synchronized = false;
+        if (this.activeTransitionGuard) {
+          this.activeTransitionGuard.foreignEventDetected = true;
+          this.activeTransitionGuard.lastForeignEventType = 'socket_closed';
+        }
         this.notifyGuardianInvalidate('obs_socket_closed');
 
         this.resolveHandshake(generation, false);
@@ -1184,7 +1201,11 @@ export class OBSWebSocketService {
             };
           }
           this.addLog('error', `Error en petición OBS ${d.requestType || pending.requestType}: ${comment}`);
-          pending.reject(new Error(comment));
+          const rpcError = new Error(comment) as Error & { obsStatusCode?: number };
+          if (typeof statusObj?.code === 'number') {
+            rpcError.obsStatusCode = statusObj.code;
+          }
+          pending.reject(rpcError);
         }
         break;
       }
@@ -1206,8 +1227,56 @@ export class OBSWebSocketService {
   // Event-Driven State Synchronization & Invalidation (04.10)
   // ---------------------------------------------------------------------------
 
+  private observeTransitionGuardEvent(generation: number, eventType: string, eventData: Record<string, any>) {
+    const guard = this.activeTransitionGuard;
+    if (!guard || guard.generation !== generation || guard.clientSessionId !== this.clientSessionId) return;
+
+    if (eventType === 'CurrentSceneTransitionChanged') {
+      const nextName = typeof eventData.transitionName === 'string' ? eventData.transitionName : null;
+      if (
+        guard.expectedSelfTransitionName !== null
+        && nextName === guard.expectedSelfTransitionName
+        && guard.selfTransitionRevisionCount === 0
+      ) {
+        guard.selfTransitionRevisionCount += 1;
+        return;
+      }
+      guard.foreignEventDetected = true;
+      guard.lastForeignEventType = eventType;
+      return;
+    }
+
+    switch (eventType) {
+      case 'CurrentProgramSceneChanged':
+      case 'CurrentPreviewSceneChanged':
+      case 'SceneTransitionStarted':
+      case 'SceneTransitionEnded':
+      case 'CurrentSceneTransitionDurationChanged':
+      case 'SceneTransitionListChanged':
+      case 'StudioModeStateChanged':
+      case 'CurrentSceneCollectionChanged':
+      case 'CurrentProfileChanged':
+      case 'SceneListChanged':
+      case 'SceneNameChanged':
+      case 'SceneItemCreated':
+      case 'SceneItemRemoved':
+      case 'SceneItemListReindexed':
+      case 'SceneItemEnableStateChanged':
+      case 'ExitStarted':
+        guard.foreignEventDetected = true;
+        guard.lastForeignEventType = eventType;
+        break;
+      default:
+        break;
+    }
+  }
+
   private handleOBSEvent(generation: number, eventType: string, eventData: Record<string, any>) {
     if (generation !== this.activeGeneration) return;
+
+    // 10A-R5: Observe foreign operational events immediately (even if a background sync is in flight)
+    // so intermediate round-trips (e.g. Preview A -> B -> A) or external transitions can never go unseen.
+    this.observeTransitionGuardEvent(generation, eventType, eventData);
 
     // Buffer events received mid-synchronization so initial snapshot never silently misses a change
     if (this.syncInFlight) {
@@ -1220,6 +1289,9 @@ export class OBSWebSocketService {
         if (typeof eventData.sceneName === 'string' && eventData.sceneName) {
           this.status.currentProgramScene = eventData.sceneName;
           this.graph.currentProgramScene = eventData.sceneName;
+          if (typeof eventData.sceneUuid === 'string' && eventData.sceneUuid) {
+            this.graph.sceneUuids = { ...(this.graph.sceneUuids ?? {}), [eventData.sceneName]: eventData.sceneUuid };
+          }
           this.graph.transitionInProgress = false;
           this.graph.revision += 1;
           this.addLog('info', `Escena al Aire cambiada a: ${eventData.sceneName}`);
@@ -1231,6 +1303,9 @@ export class OBSWebSocketService {
         if (typeof eventData.sceneName === 'string' && eventData.sceneName) {
           this.status.currentPreviewScene = eventData.sceneName;
           this.graph.currentPreviewScene = eventData.sceneName;
+          if (typeof eventData.sceneUuid === 'string' && eventData.sceneUuid) {
+            this.graph.sceneUuids = { ...(this.graph.sceneUuids ?? {}), [eventData.sceneName]: eventData.sceneUuid };
+          }
           this.graph.revision += 1;
           this.addLog('info', `Escena en Preview cambiada a: ${eventData.sceneName}`);
           this.notify();
@@ -2206,6 +2281,10 @@ export class OBSWebSocketService {
     }
 
     this.rejectAllPendingRequests('Desconectado manualmente', false);
+    if (this.activeTransitionGuard) {
+      this.activeTransitionGuard.foreignEventDetected = true;
+      this.activeTransitionGuard.lastForeignEventType = 'manual_disconnect';
+    }
     this.graph = createEmptyReconciledGraph(this.activeGeneration);
     this.status.videoSettings = null;
     this.status.videoSettingsStatus = 'UNVERIFIED';
@@ -2255,12 +2334,17 @@ export class OBSWebSocketService {
   }
 
   /**
-   * Builds a session-pinned OBS WebSocket v5 adapter for Option B protected transitions (10A-R4).
+   * Builds a session-pinned OBS WebSocket v5 adapter for Option B protected transitions (10A-R4 / 10A-R5).
    * - Enforces exact session/generation pinning before & after every RPC (never writes to next session).
-   * - Live read-only revalidation via GetStudioModeEnabled, GetSceneList, GetSceneTransitionList,
-   *   plus optional GetCurrentSceneTransition & GetSceneCollectionList.
-   * - Never retries or queues TriggerStudioModeTransition on disconnect/timeout; distinguishes lost ACK
-   *   (uncertain: true) from explicit OBS rejection.
+   * - Live read-only revalidation runs GetSceneList LAST (after GetStudioModeEnabled, GetSceneTransitionList,
+   *   GetCurrentSceneTransition, and GetSceneCollectionList) so Program/Preview cannot drift stale across
+   *   later awaits.
+   * - Never falls back to cached sceneCollectionName or currentTransitionDurationMs as fresh proof;
+   *   distinguishes optional unsupported (OBS status code 204) from read/transport failures.
+   * - Tracks intermediate foreign OBS operational events (including Preview round-trips back to the original
+   *   scene name) while permitting only our own single self-initiated CurrentSceneTransitionChanged event.
+   * - Enforces synchronous (zero-await) final checks right before SetCurrentSceneTransition and
+   *   TriggerStudioModeTransition; never retries or queues TriggerStudioModeTransition on disconnect/timeout.
    * - Verifies effective Program after transition with bounded read-only polling (never declares success on bare ACK).
    */
   public createProtectedTransitionAdapter(options?: {
@@ -2270,6 +2354,16 @@ export class OBSWebSocketService {
     const pinnedGeneration = this.activeGeneration;
     const pinnedSessionId = this.clientSessionId;
     const pollMs = Math.max(30, options?.postVerifyPollMs ?? 75);
+
+    const guard = {
+      generation: pinnedGeneration,
+      clientSessionId: pinnedSessionId,
+      expectedSelfTransitionName: null as string | null,
+      selfTransitionRevisionCount: 0,
+      foreignEventDetected: false,
+      lastForeignEventType: null as string | null,
+    };
+    this.activeTransitionGuard = guard;
 
     const assertPinned = (op: string): void => {
       if (
@@ -2284,6 +2378,11 @@ export class OBSWebSocketService {
       }
     };
 
+    const isOptionalUnsupportedError = (err: unknown): boolean => {
+      const code = (err as { obsStatusCode?: unknown } | null)?.obsStatusCode;
+      return code === 204;
+    };
+
     return {
       isConnected: () => Boolean(this.status.connected),
       getSessionState: () => ({
@@ -2292,33 +2391,27 @@ export class OBSWebSocketService {
         obsGraphRevision: this.graph.revision,
         studioMode: this.graph.studioMode,
         currentProgramScene: this.graph.currentProgramScene,
+        currentProgramSceneId: this.graph.sceneUuids?.[this.graph.currentProgramScene] ?? undefined,
         currentPreviewScene: this.graph.currentPreviewScene,
+        currentPreviewSceneId: this.graph.sceneUuids?.[this.graph.currentPreviewScene] ?? undefined,
         currentTransitionName: this.graph.currentTransitionName,
         currentTransitionDurationMs: this.graph.currentTransitionDurationMs ?? null,
         sceneCollectionName: this.graph.sceneCollectionName ?? null,
         transitionInProgress: this.graph.transitionInProgress,
+        foreignEventDetected: guard.foreignEventDetected,
+        selfTransitionRevisionCount: guard.selfTransitionRevisionCount,
       }),
       revalidateLiveState: async () => {
         assertPinned('revalidateLiveState');
+
+        // 1. Studio Mode
         const studioRes = await this.sendRequest<{ studioModeEnabled?: boolean }>('GetStudioModeEnabled');
         assertPinned('GetStudioModeEnabled');
         if (typeof studioRes?.studioModeEnabled !== 'boolean') {
           throw new Error('GetStudioModeEnabled no devolvió studioModeEnabled booleano.');
         }
 
-        const sceneListRes = await this.sendRequest<{
-          currentProgramSceneName?: string;
-          currentPreviewSceneName?: string;
-          scenes?: Array<{ sceneName?: string }>;
-        }>('GetSceneList');
-        assertPinned('GetSceneList');
-        if (!sceneListRes || !Array.isArray(sceneListRes.scenes)) {
-          throw new Error('GetSceneList malformado durante revalidación.');
-        }
-        const scenes = sceneListRes.scenes
-          .map((s) => (typeof s?.sceneName === 'string' ? s.sceneName : ''))
-          .filter(Boolean);
-
+        // 2. Available Transitions & Current Transition Name
         const transRes = await this.sendRequest<{
           currentSceneTransitionName?: string;
           transitions?: Array<{ transitionName?: string }>;
@@ -2332,7 +2425,8 @@ export class OBSWebSocketService {
         const currentTransitionName =
           typeof transRes?.currentSceneTransitionName === 'string' ? transRes.currentSceneTransitionName : null;
 
-        let currentTransitionDurationMs: number | null = this.graph.currentTransitionDurationMs ?? null;
+        // 3. Current Transition Duration (NEVER return cached duration as fresh proof; only 204 is optional unsupported)
+        let currentTransitionDurationMs: number | null = null;
         try {
           const curTr = await this.sendRequest<{ transitionDuration?: number | null }>('GetCurrentSceneTransition');
           assertPinned('GetCurrentSceneTransition');
@@ -2340,11 +2434,11 @@ export class OBSWebSocketService {
             currentTransitionDurationMs = Math.round(curTr.transitionDuration);
           }
         } catch (err: any) {
-          if (/Sesión OBS interrumpida|generación cambiada/i.test(String(err?.message))) throw err;
-          /* Optional in minimal mocks */
+          if (!isOptionalUnsupportedError(err)) throw err;
         }
 
-        let sceneCollectionName: string | null = this.graph.sceneCollectionName ?? null;
+        // 4. Scene Collection (NEVER return cached collection as fresh proof; only 204 is optional unsupported)
+        let sceneCollectionName: string | null = null;
         try {
           const colRes = await this.sendRequest<{ currentSceneCollectionName?: string }>('GetSceneCollectionList');
           assertPinned('GetSceneCollectionList');
@@ -2352,17 +2446,50 @@ export class OBSWebSocketService {
             sceneCollectionName = colRes.currentSceneCollectionName.trim();
           }
         } catch (err: any) {
-          if (/Sesión OBS interrumpida|generación cambiada/i.test(String(err?.message))) throw err;
-          /* Optional in minimal mocks */
+          if (!isOptionalUnsupportedError(err)) throw err;
         }
+
+        // 5. GetSceneList LAST so Program/Preview/scenes are read as close to write dispatch as possible
+        const sceneListRes = await this.sendRequest<{
+          currentProgramSceneName?: string;
+          currentProgramSceneUuid?: string;
+          currentPreviewSceneName?: string;
+          currentPreviewSceneUuid?: string;
+          scenes?: Array<{ sceneName?: string; sceneUuid?: string }>;
+        }>('GetSceneList');
+        assertPinned('GetSceneList');
+        if (!sceneListRes || !Array.isArray(sceneListRes.scenes)) {
+          throw new Error('GetSceneList malformado durante revalidación.');
+        }
+        const scenes = sceneListRes.scenes
+          .map((s) => (typeof s?.sceneName === 'string' ? s.sceneName : ''))
+          .filter(Boolean);
+        const currentProgramSceneName = typeof sceneListRes.currentProgramSceneName === 'string' ? sceneListRes.currentProgramSceneName : '';
+        const currentPreviewSceneName = typeof sceneListRes.currentPreviewSceneName === 'string' ? sceneListRes.currentPreviewSceneName : '';
+        const progEntry = sceneListRes.scenes.find((s) => s?.sceneName === currentProgramSceneName);
+        const prevEntry = sceneListRes.scenes.find((s) => s?.sceneName === currentPreviewSceneName);
+        const currentProgramSceneId =
+          typeof sceneListRes.currentProgramSceneUuid === 'string' && sceneListRes.currentProgramSceneUuid
+            ? sceneListRes.currentProgramSceneUuid
+            : typeof progEntry?.sceneUuid === 'string' && progEntry.sceneUuid
+              ? progEntry.sceneUuid
+              : undefined;
+        const currentPreviewSceneId =
+          typeof sceneListRes.currentPreviewSceneUuid === 'string' && sceneListRes.currentPreviewSceneUuid
+            ? sceneListRes.currentPreviewSceneUuid
+            : typeof prevEntry?.sceneUuid === 'string' && prevEntry.sceneUuid
+              ? prevEntry.sceneUuid
+              : undefined;
 
         return {
           clientSessionId: this.clientSessionId,
           obsConnectionGeneration: this.activeGeneration,
           obsGraphRevision: this.graph.revision,
           studioModeEnabled: studioRes.studioModeEnabled,
-          currentProgramSceneName: typeof sceneListRes.currentProgramSceneName === 'string' ? sceneListRes.currentProgramSceneName : '',
-          currentPreviewSceneName: typeof sceneListRes.currentPreviewSceneName === 'string' ? sceneListRes.currentPreviewSceneName : '',
+          currentProgramSceneName,
+          currentProgramSceneId,
+          currentPreviewSceneName,
+          currentPreviewSceneId,
           scenes,
           currentTransitionName,
           availableTransitions,
@@ -2371,7 +2498,12 @@ export class OBSWebSocketService {
         };
       },
       setCurrentSceneTransition: async (transitionName: string) => {
+        // Synchronous final local check (ZERO awaits before sendRequest)
         assertPinned('SetCurrentSceneTransition');
+        if (guard.foreignEventDetected) {
+          throw new Error(`Evento OBS ajeno (${guard.lastForeignEventType ?? 'desconocido'}) detectado justo antes de SetCurrentSceneTransition.`);
+        }
+        guard.expectedSelfTransitionName = transitionName;
         await this.sendRequest('SetCurrentSceneTransition', { transitionName });
         assertPinned('post-SetCurrentSceneTransition');
         this.status.currentTransitionName = transitionName;
@@ -2379,10 +2511,23 @@ export class OBSWebSocketService {
         this.notify();
       },
       triggerStudioModeTransition: async () => {
+        // Synchronous final local check (ZERO awaits before sendRequest)
         try {
           assertPinned('TriggerStudioModeTransition');
         } catch (err: any) {
           return { acked: false, uncertain: false, reason: String(err?.message || 'Sesión OBS interrumpida') };
+        }
+        if (guard.foreignEventDetected) {
+          return {
+            acked: false,
+            uncertain: false,
+            reason: `Evento OBS ajeno (${guard.lastForeignEventType ?? 'desconocido'}) detectado justo antes de TriggerStudioModeTransition.`,
+          };
+        }
+        // Disarm event guard synchronously right before dispatching TriggerStudioModeTransition
+        // (subsequent SceneTransitionStarted/CurrentProgramSceneChanged belong to this trigger)
+        if (this.activeTransitionGuard === guard) {
+          this.activeTransitionGuard = null;
         }
         try {
           await this.sendRequest('TriggerStudioModeTransition');
@@ -2447,6 +2592,11 @@ export class OBSWebSocketService {
       reconcileReadOnly: async () => {
         if (this.status.connected && this.hasActiveControl(this.activeGeneration)) {
           await this.syncWithOBS(this.activeGeneration);
+        }
+      },
+      dispose: () => {
+        if (this.activeTransitionGuard === guard) {
+          this.activeTransitionGuard = null;
         }
       },
     };

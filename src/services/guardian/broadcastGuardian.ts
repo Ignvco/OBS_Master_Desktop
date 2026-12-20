@@ -552,7 +552,9 @@ export interface ProtectedTransitionLiveState {
   obsGraphRevision: number;
   studioModeEnabled: boolean;
   currentProgramSceneName: string;
+  currentProgramSceneId?: string | null;
   currentPreviewSceneName: string;
+  currentPreviewSceneId?: string | null;
   scenes: string[];
   currentTransitionName: string | null;
   availableTransitions: string[];
@@ -568,11 +570,17 @@ export interface ProtectedTransitionAdapter {
     obsGraphRevision: number;
     studioMode: boolean | null;
     currentProgramScene: string;
+    currentProgramSceneId?: string | null;
     currentPreviewScene: string;
+    currentPreviewSceneId?: string | null;
     currentTransitionName: string | null;
     currentTransitionDurationMs: number | null;
     sceneCollectionName: string | null;
     transitionInProgress: boolean;
+    /** True if any non-self-transition OBS event arrived since adapter creation (detects intermediate drift even on name round-trip). */
+    foreignEventDetected?: boolean;
+    /** Number of self-initiated CurrentSceneTransitionChanged events observed for the target transition. */
+    selfTransitionRevisionCount?: number;
   };
   revalidateLiveState: () => Promise<ProtectedTransitionLiveState>;
   setCurrentSceneTransition: (transitionName: string) => Promise<void>;
@@ -587,6 +595,7 @@ export interface ProtectedTransitionAdapter {
     | { verdict: 'UNCERTAIN'; reason: string }
   >;
   reconcileReadOnly?: () => Promise<void>;
+  dispose?: () => void;
 }
 
 export interface ProtectedTransitionExecutionResult {
@@ -616,6 +625,7 @@ export class BroadcastGuardian {
   private activeTransitionIntent: ProtectedTransitionIntent | null = null;
   private transitionExecutionInFlight: Promise<ProtectedTransitionExecutionResult> | null = null;
   private transitionIntentSeq = 0;
+  private emergencyClearSeq = 0;
   private readonly auditedTransitionIntents = new Set<string>();
   private readonly uncertainOutcomes = new Set<string>();
   private readonly auditTrail: OperatorAuditEntry[] = [];
@@ -1577,9 +1587,10 @@ export class BroadcastGuardian {
   }
 
   /**
-   * Step 2 of Option B (10A-R4): Single-use confirmation consumption, live OBS revalidation,
-   * conditional SetCurrentSceneTransition with self-transition-only acceptance, at-most-once
-   * TriggerStudioModeTransition (no retry/queue), bounded effective Program verification,
+   * Step 2 of Option B (10A-R4 / 10A-R5): Single-use confirmation consumption, live OBS revalidation,
+   * synchronous local+live+TTL checks after EVERY await and immediately before EVERY write (0 awaits
+   * between final check and dispatch), self-transition-only revision acceptance, partial-effect reporting
+   * without blind revert, at-most-once TriggerStudioModeTransition, bounded Program verification,
    * and exactly ONE final correlated audit entry per intent.
    */
   public async confirmAndExecuteProtectedTransition(
@@ -1587,6 +1598,9 @@ export class BroadcastGuardian {
     adapter: ProtectedTransitionAdapter,
     currentCtx: ProtectedTransitionContextSnapshot,
     nowMonoMs = nowMonotonicMs(),
+    options?: {
+      getCurrentContext?: () => ProtectedTransitionContextSnapshot;
+    },
   ): Promise<ProtectedTransitionExecutionResult> {
     if (this.transitionExecutionInFlight) {
       return {
@@ -1629,63 +1643,258 @@ export class BroadcastGuardian {
     // Atomic single-use consumption + exclusive execution lock
     intent.state = 'CONFIRMING';
     this.activeTransitionIntent = null;
+    const clearSeqAtStart = this.emergencyClearSeq;
 
     const run = async (): Promise<ProtectedTransitionExecutionResult> => {
       let transitionSwitched = false;
       let triggerSent = false;
+      let expectedGraphRevision = intent.obsGraphRevision;
+      let allowedSelfTransitionBumpRemaining = 0;
 
-      const checkPinnedSession = (): { ok: true } | { ok: false; code: string; msg: string } => {
-        if (!adapter.isConnected()) {
-          return { ok: false, code: 'OBS_DISCONNECTED', msg: 'Se perdió la conexión con OBS Studio durante la revalidación.' };
+      type CheckVerdict =
+        | { ok: true }
+        | { ok: false; outcome: 'EXPIRED' | 'CANCELLED' | 'INVALIDATED'; code: string; msg: string };
+
+      const checkRevisionMatch = (
+        observedRev: number,
+        expectTransitionActive: boolean,
+        observedTransitionName: string | null,
+        foreignEventDetected?: boolean,
+        selfTransitionRevisionCount?: number,
+      ): CheckVerdict => {
+        if (foreignEventDetected === true) {
+          return {
+            ok: false,
+            outcome: 'INVALIDATED',
+            code: 'FOREIGN_OBS_EVENT_DETECTED',
+            msg: 'Se detectó un evento OBS intermedio ajeno durante la confirmación; operación abortada.',
+          };
         }
+        if (observedRev === expectedGraphRevision) {
+          return { ok: true };
+        }
+        if (
+          expectTransitionActive
+          && allowedSelfTransitionBumpRemaining > 0
+          && observedRev === expectedGraphRevision + 1
+          && observedTransitionName === intent.transitionName
+          && (selfTransitionRevisionCount === undefined || selfTransitionRevisionCount >= 1)
+        ) {
+          expectedGraphRevision += 1;
+          allowedSelfTransitionBumpRemaining = 0;
+          return { ok: true };
+        }
+        return {
+          ok: false,
+          outcome: 'INVALIDATED',
+          code: 'GRAPH_REVISION_CHANGED',
+          msg: `Cambió la revisión del grafo OBS durante la confirmación (#${expectedGraphRevision} -> #${observedRev}); operación abortada.`,
+        };
+      };
+
+      /**
+       * Synchronous full context & TTL gate (ZERO awaits):
+       * Validates monotonic TTL, emergency clear preemption, live App context (profile/modes/view),
+       * AND every decisive field of `adapter.getSessionState()`.
+       */
+      const checkExecutionContext = (expectTransitionActive: boolean): CheckVerdict => {
+        if (this.emergencyClearSeq !== clearSeqAtStart) {
+          return {
+            ok: false,
+            outcome: 'CANCELLED',
+            code: 'CANCELLED_BY_EMERGENCY_CLEAR',
+            msg: 'Transición protegida cancelada porque se activó Despeje de Emergencia.',
+          };
+        }
+        if (nowMonotonicMs() >= intent.expiresAtMonoMs) {
+          return {
+            ok: false,
+            outcome: 'EXPIRED',
+            code: 'TRANSITION_CONFIRMATION_EXPIRED',
+            msg: `Confirmación caducada tras ${Math.round(intent.ttlMs / 1000)} s durante la verificación previa al envío.`,
+          };
+        }
+        if (!adapter.isConnected()) {
+          return {
+            ok: false,
+            outcome: 'INVALIDATED',
+            code: 'OBS_DISCONNECTED',
+            msg: 'Se perdió la conexión con OBS Studio durante la revalidación.',
+          };
+        }
+
+        if (options?.getCurrentContext) {
+          const liveApp = options.getCurrentContext();
+          if (!liveApp.connected || !liveApp.authenticated) {
+            return { ok: false, outcome: 'INVALIDATED', code: 'OBS_DISCONNECTED', msg: 'Contexto local: OBS desconectado o vista cerrada.' };
+          }
+          if (!liveApp.isProtectedMode) {
+            return { ok: false, outcome: 'INVALIDATED', code: 'PROTECTED_MODE_DISABLED', msg: 'Contexto local: se desactivó Modo Protegido.' };
+          }
+          if (!liveApp.studioMode) {
+            return { ok: false, outcome: 'INVALIDATED', code: 'STUDIO_MODE_DISABLED', msg: 'Contexto local: se desactivó Modo Estudio.' };
+          }
+          if (liveApp.productionProfile !== intent.productionProfile) {
+            return { ok: false, outcome: 'INVALIDATED', code: 'PROFILE_CHANGED', msg: 'Contexto local: cambió el perfil de salida de la sesión.' };
+          }
+          if (liveApp.transitionInProgress) {
+            return { ok: false, outcome: 'INVALIDATED', code: 'TRANSITION_IN_PROGRESS', msg: 'Contexto local: hay una transición en curso en OBS.' };
+          }
+          if (liveApp.transitionName !== intent.transitionName) {
+            return { ok: false, outcome: 'INVALIDATED', code: 'TRANSITION_SELECTION_CHANGED', msg: `Contexto local: cambió la transición elegida a «${liveApp.transitionName}».` };
+          }
+        }
+
         const sess = adapter.getSessionState();
         if (sess.clientSessionId !== intent.clientSessionId) {
-          return { ok: false, code: 'SESSION_CHANGED', msg: 'Cambió la sesión cliente de OBS; operación abortada.' };
+          return { ok: false, outcome: 'INVALIDATED', code: 'SESSION_CHANGED', msg: 'Cambió la sesión cliente de OBS; operación abortada.' };
         }
         if (sess.obsConnectionGeneration !== intent.obsConnectionGeneration) {
           return {
             ok: false,
+            outcome: 'INVALIDATED',
             code: 'GENERATION_CHANGED',
             msg: `Cambió la generación OBS (#${intent.obsConnectionGeneration} -> #${sess.obsConnectionGeneration}); operación abortada sin repetir.`,
           };
         }
         if (sess.studioMode !== true) {
-          return { ok: false, code: 'STUDIO_MODE_DISABLED', msg: 'Modo Estudio dejó de estar activo en OBS.' };
+          return { ok: false, outcome: 'INVALIDATED', code: 'STUDIO_MODE_DISABLED', msg: 'Modo Estudio dejó de estar activo en OBS.' };
         }
+        if (sess.transitionInProgress) {
+          return { ok: false, outcome: 'INVALIDATED', code: 'TRANSITION_IN_PROGRESS', msg: 'OBS reporta una transición ya en curso; operación abortada.' };
+        }
+        if (sess.currentProgramScene !== intent.programScene) {
+          return {
+            ok: false,
+            outcome: 'INVALIDATED',
+            code: 'PROGRAM_SCENE_CHANGED',
+            msg: `Estado local OBS: Program cambió a «${sess.currentProgramScene}»; operación abortada.`,
+          };
+        }
+        if (sess.currentProgramSceneId && sess.currentProgramSceneId !== intent.programSceneId) {
+          return {
+            ok: false,
+            outcome: 'INVALIDATED',
+            code: 'PROGRAM_SCENE_ID_CHANGED',
+            msg: `Estado local OBS: cambió el identificador de Program («${intent.programScene}»); operación abortada.`,
+          };
+        }
+        if (sess.currentPreviewScene !== intent.previewScene) {
+          return {
+            ok: false,
+            outcome: 'INVALIDATED',
+            code: 'PREVIEW_SCENE_CHANGED',
+            msg: `Estado local OBS: Preview cambió a «${sess.currentPreviewScene}»; operación abortada.`,
+          };
+        }
+        if (sess.currentPreviewSceneId && sess.currentPreviewSceneId !== intent.previewSceneId) {
+          return {
+            ok: false,
+            outcome: 'INVALIDATED',
+            code: 'PREVIEW_SCENE_ID_CHANGED',
+            msg: `Estado local OBS: cambió el identificador de Preview («${intent.previewScene}»); operación abortada.`,
+          };
+        }
+        if (intent.sceneCollectionName !== null) {
+          if (sess.sceneCollectionName === null) {
+            return {
+              ok: false,
+              outcome: 'INVALIDATED',
+              code: 'SCENE_COLLECTION_UNKNOWN',
+              msg: 'Estado local OBS: la colección de escenas conocida pasó a indeterminada; operación abortada.',
+            };
+          }
+          if (sess.sceneCollectionName !== intent.sceneCollectionName) {
+            return {
+              ok: false,
+              outcome: 'INVALIDATED',
+              code: 'SCENE_COLLECTION_CHANGED',
+              msg: `Estado local OBS: cambió la colección a «${sess.sceneCollectionName}».`,
+            };
+          }
+        }
+        if (expectTransitionActive && sess.currentTransitionName !== intent.transitionName) {
+          return {
+            ok: false,
+            outcome: 'INVALIDATED',
+            code: 'TRANSITION_SWITCH_NOT_CONFIRMED',
+            msg: `Estado local OBS: transición activa «${sess.currentTransitionName || 'desconocida'}» distinta de «${intent.transitionName}».`,
+          };
+        }
+        if (
+          !expectTransitionActive
+          && intent.transitionDurationMs !== null
+          && sess.currentTransitionDurationMs !== null
+          && sess.currentTransitionDurationMs !== intent.transitionDurationMs
+        ) {
+          return {
+            ok: false,
+            outcome: 'INVALIDATED',
+            code: 'TRANSITION_DURATION_CHANGED',
+            msg: 'Estado local OBS: cambió la duración configurada de la transición.',
+          };
+        }
+
+        const revCheck = checkRevisionMatch(
+          sess.obsGraphRevision,
+          expectTransitionActive,
+          sess.currentTransitionName,
+          sess.foreignEventDetected,
+          sess.selfTransitionRevisionCount,
+        );
+        if (!revCheck.ok) return revCheck;
+
         return { ok: true };
       };
 
       const verifyLiveMatchesIntent = (
         live: ProtectedTransitionLiveState,
         expectTransitionActive: boolean,
-      ): { ok: true } | { ok: false; code: string; msg: string } => {
+      ): CheckVerdict => {
         if (live.clientSessionId !== intent.clientSessionId) {
-          return { ok: false, code: 'SESSION_CHANGED', msg: 'Revalidación OBS: cambió la sesión activa.' };
+          return { ok: false, outcome: 'INVALIDATED', code: 'SESSION_CHANGED', msg: 'Revalidación OBS: cambió la sesión activa.' };
         }
         if (live.obsConnectionGeneration !== intent.obsConnectionGeneration) {
-          return { ok: false, code: 'GENERATION_CHANGED', msg: 'Revalidación OBS: cambió la generación de conexión.' };
+          return { ok: false, outcome: 'INVALIDATED', code: 'GENERATION_CHANGED', msg: 'Revalidación OBS: cambió la generación de conexión.' };
         }
         if (!live.studioModeEnabled) {
-          return { ok: false, code: 'STUDIO_MODE_DISABLED', msg: 'Revalidación OBS: Modo Estudio desactivado.' };
+          return { ok: false, outcome: 'INVALIDATED', code: 'STUDIO_MODE_DISABLED', msg: 'Revalidación OBS: Modo Estudio desactivado.' };
         }
-        if (
-          intent.sceneCollectionName !== null
-          && live.sceneCollectionName !== null
-          && live.sceneCollectionName !== intent.sceneCollectionName
-        ) {
-          return { ok: false, code: 'SCENE_COLLECTION_CHANGED', msg: `Revalidación OBS: cambió la colección a «${live.sceneCollectionName}».` };
+        if (intent.sceneCollectionName !== null) {
+          if (live.sceneCollectionName === null) {
+            return {
+              ok: false,
+              outcome: 'INVALIDATED',
+              code: 'SCENE_COLLECTION_UNKNOWN',
+              msg: `Revalidación OBS: la colección conocida «${intent.sceneCollectionName}» pasó a desconocida.`,
+            };
+          }
+          if (live.sceneCollectionName !== intent.sceneCollectionName) {
+            return {
+              ok: false,
+              outcome: 'INVALIDATED',
+              code: 'SCENE_COLLECTION_CHANGED',
+              msg: `Revalidación OBS: cambió la colección a «${live.sceneCollectionName}».`,
+            };
+          }
         }
         if (live.currentProgramSceneName !== intent.programScene) {
-          return { ok: false, code: 'PROGRAM_SCENE_CHANGED', msg: `Revalidación OBS: Program cambió a «${live.currentProgramSceneName}».` };
+          return { ok: false, outcome: 'INVALIDATED', code: 'PROGRAM_SCENE_CHANGED', msg: `Revalidación OBS: Program cambió a «${live.currentProgramSceneName}».` };
+        }
+        if (live.currentProgramSceneId && live.currentProgramSceneId !== intent.programSceneId) {
+          return { ok: false, outcome: 'INVALIDATED', code: 'PROGRAM_SCENE_ID_CHANGED', msg: `Revalidación OBS: cambió el identificador UUID de Program («${live.currentProgramSceneName}»).` };
         }
         if (live.currentPreviewSceneName !== intent.previewScene) {
-          return { ok: false, code: 'PREVIEW_SCENE_CHANGED', msg: `Revalidación OBS: Preview cambió a «${live.currentPreviewSceneName}».` };
+          return { ok: false, outcome: 'INVALIDATED', code: 'PREVIEW_SCENE_CHANGED', msg: `Revalidación OBS: Preview cambió a «${live.currentPreviewSceneName}».` };
+        }
+        if (live.currentPreviewSceneId && live.currentPreviewSceneId !== intent.previewSceneId) {
+          return { ok: false, outcome: 'INVALIDATED', code: 'PREVIEW_SCENE_ID_CHANGED', msg: `Revalidación OBS: cambió el identificador UUID de Preview («${live.currentPreviewSceneName}»).` };
         }
         if (!live.scenes.includes(intent.programScene) || !live.scenes.includes(intent.previewScene)) {
-          return { ok: false, code: 'SCENE_NOT_IN_INVENTORY', msg: 'Revalidación OBS: Program o Preview ya no existen en la colección.' };
+          return { ok: false, outcome: 'INVALIDATED', code: 'SCENE_NOT_IN_INVENTORY', msg: 'Revalidación OBS: Program o Preview ya no existen en la colección.' };
         }
         if (!live.availableTransitions.includes(intent.transitionName)) {
-          return { ok: false, code: 'TRANSITION_UNAVAILABLE', msg: `Revalidación OBS: la transición «${intent.transitionName}» ya no está disponible.` };
+          return { ok: false, outcome: 'INVALIDATED', code: 'TRANSITION_UNAVAILABLE', msg: `Revalidación OBS: la transición «${intent.transitionName}» ya no está disponible.` };
         }
         if (
           !expectTransitionActive
@@ -1693,27 +1902,54 @@ export class BroadcastGuardian {
           && live.currentTransitionDurationMs !== null
           && live.currentTransitionDurationMs !== intent.transitionDurationMs
         ) {
-          return { ok: false, code: 'TRANSITION_DURATION_CHANGED', msg: 'Revalidación OBS: cambió la duración de la transición.' };
+          return { ok: false, outcome: 'INVALIDATED', code: 'TRANSITION_DURATION_CHANGED', msg: 'Revalidación OBS: cambió la duración de la transición.' };
         }
         if (expectTransitionActive && live.currentTransitionName !== intent.transitionName) {
           return {
             ok: false,
+            outcome: 'INVALIDATED',
             code: 'TRANSITION_SWITCH_NOT_CONFIRMED',
             msg: `Revalidación OBS: la transición activa es «${live.currentTransitionName || 'desconocida'}» en lugar de «${intent.transitionName}».`,
           };
         }
+
+        const sessNow = adapter.getSessionState();
+        const revCheck = checkRevisionMatch(
+          live.obsGraphRevision,
+          expectTransitionActive,
+          live.currentTransitionName,
+          sessNow.foreignEventDetected,
+          sessNow.selfTransitionRevisionCount,
+        );
+        if (!revCheck.ok) return revCheck;
+
         return { ok: true };
       };
 
+      const abortWithCheck = (check: Exclude<CheckVerdict, { ok: true }>): ProtectedTransitionExecutionResult => {
+        if (transitionSwitched) {
+          void adapter.reconcileReadOnly?.().catch(() => undefined);
+          return this.finalizeTransitionIntent(
+            intent,
+            'PARTIAL',
+            `PARTIAL_${check.code}`,
+            `Efecto parcial: transición cambiada a «${intent.transitionName}», pero se abortó TriggerStudioModeTransition (${check.msg}). Sin revertir automáticamente.`,
+            { transitionSwitched: true, triggerSent: false },
+          );
+        }
+        return this.finalizeTransitionIntent(
+          intent,
+          check.outcome,
+          check.code,
+          `${check.msg} (0 escrituras enviadas).`,
+          { transitionSwitched: false, triggerSent: false },
+        );
+      };
+
       try {
-        // 1. Live read-only revalidation BEFORE any write
-        const sessBefore = checkPinnedSession();
-        if (!sessBefore.ok) {
-          return this.finalizeTransitionIntent(intent, 'INVALIDATED', sessBefore.code, sessBefore.msg);
-        }
-        if (nowMonotonicMs() >= intent.expiresAtMonoMs) {
-          return this.finalizeTransitionIntent(intent, 'EXPIRED', 'TRANSITION_CONFIRMATION_EXPIRED', 'Confirmación caducada al momento de revalidar.');
-        }
+        // 1. Synchronous gate + live read-only revalidation BEFORE any write
+        const beforeCheck = checkExecutionContext(false);
+        if (!beforeCheck.ok) return abortWithCheck(beforeCheck);
 
         let liveBefore: ProtectedTransitionLiveState;
         try {
@@ -1727,45 +1963,68 @@ export class BroadcastGuardian {
           );
         }
 
+        // Compare synchronous local session + TTL FIRST, then live read immediately after await
+        const postReadCheck = checkExecutionContext(false);
+        if (!postReadCheck.ok) return abortWithCheck(postReadCheck);
         const matchBefore = verifyLiveMatchesIntent(liveBefore, false);
-        if (!matchBefore.ok) {
-          return this.finalizeTransitionIntent(intent, 'INVALIDATED', matchBefore.code, `${matchBefore.msg} (0 escrituras enviadas).`);
-        }
+        if (!matchBefore.ok) return abortWithCheck(matchBefore);
 
         // 2. Conditional SetCurrentSceneTransition ONLY when the selected transition is not already active
         if (liveBefore.currentTransitionName !== intent.transitionName) {
-          const sessBeforeSwitch = checkPinnedSession();
-          if (!sessBeforeSwitch.ok) {
-            return this.finalizeTransitionIntent(intent, 'INVALIDATED', sessBeforeSwitch.code, `${sessBeforeSwitch.msg} (0 escrituras enviadas).`);
-          }
+          // Final synchronous gate right before SetCurrentSceneTransition (0 awaits between check and dispatch)
+          const preSetCheck = checkExecutionContext(false);
+          if (!preSetCheck.ok) return abortWithCheck(preSetCheck);
+
           try {
             await adapter.setCurrentSceneTransition(intent.transitionName);
             transitionSwitched = true;
           } catch (err: any) {
             void adapter.reconcileReadOnly?.().catch(() => undefined);
+            const errMsg = this.sanitizeTransitionText(err?.message || 'error en SetCurrentSceneTransition');
+            const isUncertain = /timeout|tiempo|cerrad|desconect|OUTCOME_UNKNOWN|sesión/i.test(errMsg);
             return this.finalizeTransitionIntent(
               intent,
-              'REJECTED',
-              'SET_TRANSITION_FAILED',
-              `No se pudo seleccionar la transición «${intent.transitionName}» en OBS: ${this.sanitizeTransitionText(err?.message)}`,
+              isUncertain ? 'OUTCOME_UNKNOWN' : 'REJECTED',
+              isUncertain ? 'SET_TRANSITION_OUTCOME_UNKNOWN' : 'SET_TRANSITION_FAILED',
+              isUncertain
+                ? `Resultado incierto al seleccionar transición «${intent.transitionName}» (${errMsg}). Reconciliando por lectura; sin Trigger ni reintentos.`
+                : `No se pudo seleccionar la transición «${intent.transitionName}» en OBS: ${errMsg}`,
               { transitionSwitched: false, triggerSent: false },
             );
           }
 
-          // Revalidate after our own SetCurrentSceneTransition BEFORE sending TriggerStudioModeTransition.
-          // Accepts ONLY the expected self-initiated transition evolution on the exact same session/generation/Program/Preview!
-          const sessAfterSwitch = checkPinnedSession();
-          if (!sessAfterSwitch.ok) {
-            void adapter.reconcileReadOnly?.().catch(() => undefined);
-            return this.finalizeTransitionIntent(
-              intent,
-              'PARTIAL',
-              `PARTIAL_${sessAfterSwitch.code}`,
-              `Efecto parcial: la transición se cambió a «${intent.transitionName}», pero no se ejecutó el paso a Program (${sessAfterSwitch.msg}).`,
-              { transitionSwitched: true, triggerSent: false },
-            );
+          // Reconcile the expected revision advance caused ONLY by our own SetCurrentSceneTransition
+          const postSetSess = adapter.getSessionState();
+          if (postSetSess.foreignEventDetected === true) {
+            return abortWithCheck({
+              ok: false,
+              outcome: 'INVALIDATED',
+              code: 'FOREIGN_OBS_EVENT_DETECTED',
+              msg: 'Se detectó un evento OBS ajeno durante SetCurrentSceneTransition.',
+            });
+          }
+          if (
+            postSetSess.obsGraphRevision === intent.obsGraphRevision + 1
+            && (postSetSess.selfTransitionRevisionCount === undefined || postSetSess.selfTransitionRevisionCount === 1)
+          ) {
+            expectedGraphRevision = intent.obsGraphRevision + 1;
+            allowedSelfTransitionBumpRemaining = 0;
+          } else if (postSetSess.obsGraphRevision === intent.obsGraphRevision) {
+            expectedGraphRevision = intent.obsGraphRevision;
+            allowedSelfTransitionBumpRemaining = 1;
+          } else {
+            return abortWithCheck({
+              ok: false,
+              outcome: 'INVALIDATED',
+              code: 'GRAPH_REVISION_CHANGED',
+              msg: `Revisión inesperada tras SetCurrentSceneTransition (#${intent.obsGraphRevision} -> #${postSetSess.obsGraphRevision}).`,
+            });
           }
 
+          const afterSetCheck = checkExecutionContext(true);
+          if (!afterSetCheck.ok) return abortWithCheck(afterSetCheck);
+
+          // Live read-only revalidation after SetCurrentSceneTransition and BEFORE TriggerStudioModeTransition
           let liveAfterSwitch: ProtectedTransitionLiveState;
           try {
             liveAfterSwitch = await adapter.revalidateLiveState();
@@ -1780,33 +2039,15 @@ export class BroadcastGuardian {
             );
           }
 
+          const postSwitchReadCheck = checkExecutionContext(true);
+          if (!postSwitchReadCheck.ok) return abortWithCheck(postSwitchReadCheck);
           const matchAfterSwitch = verifyLiveMatchesIntent(liveAfterSwitch, true);
-          if (!matchAfterSwitch.ok) {
-            void adapter.reconcileReadOnly?.().catch(() => undefined);
-            return this.finalizeTransitionIntent(
-              intent,
-              'PARTIAL',
-              `PARTIAL_${matchAfterSwitch.code}`,
-              `Efecto parcial: la transición cambió a «${intent.transitionName}», pero el contexto varió antes del Trigger (${matchAfterSwitch.msg}). No se envió TriggerStudioModeTransition.`,
-              { transitionSwitched: true, triggerSent: false },
-            );
-          }
+          if (!matchAfterSwitch.ok) return abortWithCheck(matchAfterSwitch);
         }
 
-        // 3. Final pinned-session check immediately before at-most-once TriggerStudioModeTransition
-        const sessBeforeTrigger = checkPinnedSession();
-        if (!sessBeforeTrigger.ok) {
-          void adapter.reconcileReadOnly?.().catch(() => undefined);
-          return this.finalizeTransitionIntent(
-            intent,
-            transitionSwitched ? 'PARTIAL' : 'INVALIDATED',
-            transitionSwitched ? `PARTIAL_${sessBeforeTrigger.code}` : sessBeforeTrigger.code,
-            transitionSwitched
-              ? `Efecto parcial: transición cambiada a «${intent.transitionName}», pero se abortó TriggerStudioModeTransition (${sessBeforeTrigger.msg}).`
-              : `${sessBeforeTrigger.msg} (0 escrituras enviadas).`,
-            { transitionSwitched, triggerSent: false },
-          );
-        }
+        // 3. Final synchronous gate with ZERO awaits between check and TriggerStudioModeTransition!
+        const preTriggerCheck = checkExecutionContext(transitionSwitched);
+        if (!preTriggerCheck.ok) return abortWithCheck(preTriggerCheck);
 
         triggerSent = true;
         const trigRes = await adapter.triggerStudioModeTransition();
@@ -1876,6 +2117,8 @@ export class BroadcastGuardian {
           `Error en transición protegida: ${this.sanitizeTransitionText(err?.message)}`,
           { transitionSwitched, triggerSent, effectiveProgramScene: null },
         );
+      } finally {
+        adapter.dispose?.();
       }
     };
 
@@ -2135,7 +2378,9 @@ export class BroadcastGuardian {
     ctx: GuardianContextSnapshot,
     options?: EmergencyClearOptions,
   ): Promise<EmergencyClearReport> {
-    // 10A-R4: Emergency Graphics Clear is always available and immediately cancels any pending protected transition confirmation.
+    // 10A-R4 / 10A-R5: Emergency Graphics Clear is always available and immediately cancels
+    // both PENDING confirmations and any CONFIRMING protected transition before Set/Trigger.
+    this.emergencyClearSeq += 1;
     this.cancelProtectedTransitionIntent(
       'CANCELLED_BY_EMERGENCY_CLEAR',
       'Confirmación de transición protegida cancelada al activar Despeje de Emergencia.',
