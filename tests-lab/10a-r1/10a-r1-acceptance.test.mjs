@@ -34,10 +34,12 @@ const findGroupItem = (obsState, group, name) =>
 // LAB ISOLATION & SAFETY INVARIANTS
 // ============================================================================
 test('10A-R1-00 | Aislamiento de laboratorio: 0 salidas externas y 0 órdenes prohibidas de emisión/grabación', () => {
-  assert.equal(meta.rcVersion, '4.2.0-rc.6');
+  assert.equal(meta.rcVersion, '4.2.0-rc.7');
   assert.equal(meta.blockedExternalNetworkRequests.length, 0);
   assert.equal(meta.forbiddenStreamOrRecordCallsCount, 0);
   assert.ok(meta.totalObsRpcCallsRecorded > 0);
+  assert.ok(Array.isArray(data.fullSimulatorRpcTrace));
+  assert.equal(data.fullSimulatorRpcTrace.length, meta.totalObsRpcCallsRecorded);
 });
 
 // ============================================================================

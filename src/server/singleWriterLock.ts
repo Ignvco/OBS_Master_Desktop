@@ -60,7 +60,7 @@ function readLockFile(lockPath: string): WriterLockRecord | null {
         instanceId: parsed.instanceId,
         pid: parsed.pid,
         service: 'graphics-engine',
-        version: typeof parsed.version === 'string' ? parsed.version : '4.2.0-rc.6',
+        version: typeof parsed.version === 'string' ? parsed.version : '4.2.0-rc.7',
         startedAt: typeof parsed.startedAt === 'string' ? parsed.startedAt : new Date(0).toISOString(),
         heartbeatAt: parsed.heartbeatAt,
         port: typeof parsed.port === 'number' ? parsed.port : null,
@@ -89,7 +89,7 @@ export class SingleWriterLock {
     this.dataDir = resolve(dataDir);
     this.lockPath = join(this.dataDir, WRITER_LOCK_FILE);
     this.instanceId = options?.instanceId ?? randomUUID();
-    this.version = options?.version ?? '4.2.0-rc.6';
+    this.version = options?.version ?? '4.2.0-rc.7';
     this.port = options?.port ?? null;
     this.startedAt = new Date().toISOString();
   }

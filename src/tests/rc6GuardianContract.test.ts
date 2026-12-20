@@ -153,7 +153,7 @@ function makeReadyGuardianContext(overrides?: Partial<GuardianContextSnapshot>):
 // negative rejections (including previous RC releases & obsolete recovery object),
 // and verifies unknown/malformed recovery NEVER declares RECOVERY_LOCKED.
 // ============================================================================
-const PREV_RELEASE = String(PRODUCT_IDENTITY.technicalVersion) === '4.2.0-rc.6' ? '4.2.0-rc.5' : '4.2.0-rc.4';
+const PREV_RELEASE = '4.2.0-rc.5';
 const CONTRACT_CASES: ReadonlyArray<
   readonly [
     id: string,
@@ -164,6 +164,7 @@ const CONTRACT_CASES: ReadonlyArray<
   ]
 > = [
   ['09H-R1-01', `previous release (${PREV_RELEASE} rejected)`, { version: PREV_RELEASE }, 0, false],
+  ['10B-01', 'reject RC.6 engine during RC.7 confirmation', { version: '4.2.0-rc.6' }, 0, false],
   ['09H-R1-02', 'missing uptime', { uptime: undefined }, 0, false],
   ['09H-R1-03', 'missing startedAt', { startedAt: undefined }, 0, false],
   ['09H-R1-04', 'wrong mode', { mode: 'unrelated' }, 0, false],
@@ -742,7 +743,7 @@ test('09H-R1-21 | Revalidación OBS en vivo al confirmar: cambio silencioso de e
   }
 });
 
-test('09H-R1-22 | Compatibilidad directa de actualización RC.4 -> RC.6 sin pasar por RC.5', async () => {
+test('09H-R1-22 | Compatibilidad directa de actualización RC.4 -> RC.7 sin pasos intermedios', async () => {
   const originalFetch = globalThis.fetch;
   const rc4DataDir = fs.mkdtempSync(path.join(tmpRoot, 'rc4-upgrade-'));
   const publishedComponents = {
@@ -794,7 +795,7 @@ test('09H-R1-22 | Compatibilidad directa de actualización RC.4 -> RC.6 sin pasa
   const engine = new TelemetryEngine();
   try {
     const port = await new Promise<number>((resolvePort, rejectPort) => {
-      const timeout = setTimeout(() => rejectPort(new Error('RC.6 engine startup timeout')), 10_000);
+      const timeout = setTimeout(() => rejectPort(new Error('RC.7 engine startup timeout')), 10_000);
       const rl = createInterface({ input: child.stdout! });
       rl.on('line', (line) => {
         try {

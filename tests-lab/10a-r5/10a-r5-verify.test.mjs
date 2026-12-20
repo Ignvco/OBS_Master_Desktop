@@ -14,7 +14,7 @@ const outDir = path.dirname(EVIDENCE_PATH);
 
 describe('10A-R5 Real Sandboxed Electron 45.8.1 Verification', () => {
   it('Safety invariants: 0 forbidden/audio OBS calls, 0 external network requests, exact fullSimulatorRpcTrace parity', () => {
-    assert.equal(report.meta.rcVersion, '4.2.0-rc.6');
+    assert.equal(report.meta.rcVersion, '4.2.0-rc.7');
     assert.equal(report.meta.forbiddenCallsCount, 0);
     assert.equal(report.meta.blockedExternalNetworkRequests.length, 0);
     assert.equal(report.meta.obsRealVideoVerified, false);

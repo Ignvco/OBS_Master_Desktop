@@ -101,7 +101,7 @@ test('09F [01-05, 12-15, 19-20, 22, 26] Session-scoped visibility survives 820+ 
     };
 
     const hInit = await (await fetch(`${base()}/api/station/health`)).json();
-    assert.equal(hInit.version, '4.2.0-rc.6');
+    assert.equal(hInit.version, '4.2.0-rc.7');
     assert.equal(hInit.visibilityState, 'OBS_VISIBILITY_UNKNOWN');
     const rev0 = hInit.publishedRevision;
 
@@ -442,8 +442,8 @@ test('09F [06, 21, 23, 25] Handshake UI accurately reflects all 10 FSM states (n
 
   // B01-RC2-005 identity & credential badge checks (scenario 25)
   assert.equal(PRODUCT_IDENTITY.commercialName, 'OBS MASTER V5.0');
-  assert.equal(PRODUCT_IDENTITY.technicalVersion, '4.2.0-rc.6');
-  assert.equal(PRODUCT_IDENTITY.debianVersion, '4.2.0~rc6');
+  assert.equal(PRODUCT_IDENTITY.technicalVersion, '4.2.0-rc.7');
+  assert.equal(PRODUCT_IDENTITY.debianVersion, '4.2.0~rc7');
 
   const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
   assert.doesNotMatch(html, /V3\.0/);

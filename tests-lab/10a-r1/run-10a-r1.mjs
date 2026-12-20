@@ -1,7 +1,7 @@
 /**
- * OBS MASTER V5.0 — Fase 10A-R1 Real Electron + Real RC.6 UI Functional Reproduction Runner
+ * OBS MASTER V5.0 — Fase 10A-R1 Real Electron + Candidate UI Functional Reproduction Runner
  *
- * Drives the UNMODIFIED RC.6 compiled application (dist/ + compiled Graphics Engine) inside a
+ * Drives the compiled candidate application (dist/ + compiled Graphics Engine) inside a
  * real sandboxed Electron 45.8.1 BrowserWindow with strict loopback network & storage isolation.
  */
 import http from 'node:http';
@@ -26,7 +26,7 @@ fs.mkdirSync(userDataDir, { recursive: true });
 const engineEntry = path.join(WORKTREE, 'desktop-app', 'compiled', 'desktop-app', 'graphicsEngine.js');
 const staticDir = path.join(WORKTREE, 'dist');
 if (!fs.existsSync(engineEntry) || !fs.existsSync(path.join(staticDir, 'index.html'))) {
-  console.error('Missing compiled RC.6 artifacts. Run build and desktop:server first.');
+  console.error('Missing compiled candidate artifacts. Run build and desktop:server first.');
   process.exit(2);
 }
 
@@ -219,6 +219,7 @@ const output = {
     totalObsRpcCallsRecorded: allRpc.length,
   },
   evidence: finalEvidence,
+  fullSimulatorRpcTrace: allRpc,
 };
 
 fs.writeFileSync(path.join(OUT_DIR, 'evidence-10a-r1.json'), JSON.stringify(output, null, 2) + '\n', 'utf8');
