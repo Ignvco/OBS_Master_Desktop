@@ -1256,6 +1256,10 @@ export class OBSWebSocketService {
       case 'StudioModeStateChanged':
       case 'CurrentSceneCollectionChanged':
       case 'CurrentProfileChanged':
+      case 'VideoSettingsChanged':
+      case 'InputNameChanged':
+      case 'InputRemoved':
+      case 'InputSettingsChanged':
       case 'SceneListChanged':
       case 'SceneNameChanged':
       case 'SceneItemCreated':
@@ -2354,6 +2358,8 @@ export class OBSWebSocketService {
     const pinnedGeneration = this.activeGeneration;
     const pinnedSessionId = this.clientSessionId;
     const pollMs = Math.max(30, options?.postVerifyPollMs ?? 75);
+    // Keep the original target's identity even if OBS events replace the live map.
+    const previewUuid = this.graph.sceneUuids?.[this.graph.currentPreviewScene];
 
     const guard = {
       generation: pinnedGeneration,
@@ -2386,6 +2392,10 @@ export class OBSWebSocketService {
     return {
       isConnected: () => Boolean(this.status.connected),
       getSessionState: () => ({
+        evidenceCurrent: this.status.operationallyReady === true
+          && this.graph.synchronized && this.graph.graphComplete && !this.graph.stale
+          && this.lastCriticalVerifyAtMs !== null
+          && Date.now() - this.lastCriticalVerifyAtMs <= OBS_EVIDENCE_TTL_MS,
         clientSessionId: this.clientSessionId,
         obsConnectionGeneration: this.activeGeneration,
         obsGraphRevision: this.graph.revision,
@@ -2553,12 +2563,23 @@ export class OBSWebSocketService {
             return { verdict: 'UNCERTAIN', reason: String(err?.message || 'Sesión perdida al verificar Program') };
           }
           try {
-            const listRes = await this.sendRequest<{ currentProgramSceneName?: string }>('GetSceneList');
+            const listRes = await this.sendRequest<{
+              currentProgramSceneName?: string;
+              currentProgramSceneUuid?: string;
+              scenes?: Array<{ sceneName?: string; sceneUuid?: string }>;
+            }>('GetSceneList');
             assertPinned('post-verifyEffectiveProgramScene');
             const effective = typeof listRes?.currentProgramSceneName === 'string' ? listRes.currentProgramSceneName : '';
             if (effective) {
               lastObserved = effective;
               if (effective === expectedProgramScene) {
+                if (previewUuid) {
+                  const reported = listRes.currentProgramSceneUuid;
+                  const listed = listRes.scenes?.find(s => s.sceneName === effective)?.sceneUuid;
+                  if ((reported || listed) !== previewUuid || (listed && listed !== previewUuid)) {
+                    return { verdict: 'UNCERTAIN', reason: 'El UUID de Program no confirma la escena autorizada.' };
+                  }
+                }
                 this.status.currentProgramScene = effective;
                 this.graph.currentProgramScene = effective;
                 this.graph.transitionInProgress = false;

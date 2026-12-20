@@ -565,6 +565,8 @@ export interface ProtectedTransitionLiveState {
 export interface ProtectedTransitionAdapter {
   isConnected: () => boolean;
   getSessionState: () => {
+    /** The OBS adapter reports graph readiness separately from transport authentication. */
+    evidenceCurrent?: boolean;
     clientSessionId: string;
     obsConnectionGeneration: number;
     obsGraphRevision: number;
@@ -626,6 +628,7 @@ export class BroadcastGuardian {
   private transitionExecutionInFlight: Promise<ProtectedTransitionExecutionResult> | null = null;
   private transitionIntentSeq = 0;
   private emergencyClearSeq = 0;
+  private confirmationRevocationSeq = 0;
   private readonly auditedTransitionIntents = new Set<string>();
   private readonly uncertainOutcomes = new Set<string>();
   private readonly auditTrail: OperatorAuditEntry[] = [];
@@ -1290,6 +1293,8 @@ export class BroadcastGuardian {
    * Revokes all pending confirmations on disconnect, scene collection change, profile switch, or manual cancel.
    */
   public invalidateAllConfirmations(reason = 'CONTEXT_INVALIDATED'): void {
+    // A consumed intent is no longer PENDING, but may still be awaiting OBS reads.
+    this.confirmationRevocationSeq += 1;
     this.grants.clear();
     if (this.activeTransitionIntent && this.activeTransitionIntent.state === 'PENDING') {
       this.finalizeTransitionIntent(
@@ -1644,6 +1649,7 @@ export class BroadcastGuardian {
     intent.state = 'CONFIRMING';
     this.activeTransitionIntent = null;
     const clearSeqAtStart = this.emergencyClearSeq;
+    const revocationAtStart = this.confirmationRevocationSeq;
 
     const run = async (): Promise<ProtectedTransitionExecutionResult> => {
       let transitionSwitched = false;
@@ -1723,10 +1729,20 @@ export class BroadcastGuardian {
           };
         }
 
+        if (this.confirmationRevocationSeq !== revocationAtStart) {
+          return { ok: false, outcome: 'INVALIDATED', code: 'CONTEXT_REVOKED', msg: 'La autorización se invalidó durante la verificación de OBS.' };
+        }
         if (options?.getCurrentContext) {
           const liveApp = options.getCurrentContext();
           if (!liveApp.connected || !liveApp.authenticated) {
             return { ok: false, outcome: 'INVALIDATED', code: 'OBS_DISCONNECTED', msg: 'Contexto local: OBS desconectado o vista cerrada.' };
+          }
+          if (!liveApp.synchronized || !liveApp.graphComplete || liveApp.stale) {
+            return { ok: false, outcome: 'INVALIDATED', code: 'OBS_STATE_INCOMPLETE_OR_STALE', msg: 'OBS perdió la sincronización durante la verificación.' };
+          }
+          const age = liveApp.stateFreshnessMs;
+          if (age === null || !Number.isFinite(age) || age < 0 || age > (liveApp.maxFreshnessMs ?? this.maxFreshnessMs)) {
+            return { ok: false, outcome: 'INVALIDATED', code: 'OBS_STATE_EXPIRED', msg: 'La evidencia del estado de OBS dejó de estar vigente.' };
           }
           if (!liveApp.isProtectedMode) {
             return { ok: false, outcome: 'INVALIDATED', code: 'PROTECTED_MODE_DISABLED', msg: 'Contexto local: se desactivó Modo Protegido.' };
@@ -1746,6 +1762,9 @@ export class BroadcastGuardian {
         }
 
         const sess = adapter.getSessionState();
+        if (sess.evidenceCurrent === false) {
+          return { ok: false, outcome: 'INVALIDATED', code: 'OBS_STATE_INCOMPLETE_OR_STALE', msg: 'El adaptador de OBS ya no tiene un estado vigente.' };
+        }
         if (sess.clientSessionId !== intent.clientSessionId) {
           return { ok: false, outcome: 'INVALIDATED', code: 'SESSION_CHANGED', msg: 'Cambió la sesión cliente de OBS; operación abortada.' };
         }
@@ -1914,6 +1933,11 @@ export class BroadcastGuardian {
         }
 
         const sessNow = adapter.getSessionState();
+        // An OBS-reported UUID must still be available. Never compare a synthetic UI id to a missing UUID.
+        if ((sessNow.currentProgramSceneId && !live.currentProgramSceneId)
+          || (sessNow.currentPreviewSceneId && !live.currentPreviewSceneId)) {
+          return { ok: false, outcome: 'INVALIDATED', code: 'SCENE_ID_UNVERIFIED', msg: 'OBS dejó de identificar una escena con su UUID conocido.' };
+        }
         const revCheck = checkRevisionMatch(
           live.obsGraphRevision,
           expectTransitionActive,
