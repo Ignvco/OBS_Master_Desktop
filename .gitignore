@@ -15,3 +15,8 @@ desktop-app/node_modules/
 desktop-app/dist/
 desktop-app/compiled/
 desktop-app/release/
+
+# Private production credentials and encrypted recovery baselines (never publish)
+obs-credentials.enc
+*.gpg
+OBS-MASTER-*-GOLDEN-BASELINE*/
