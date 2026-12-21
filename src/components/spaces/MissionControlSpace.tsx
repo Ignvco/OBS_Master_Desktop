@@ -129,63 +129,71 @@ export const MissionControlSpace: React.FC<MissionControlSpaceProps> = ({
       : 'OBS directo → YouTube';
 
   return (
-    <div className="rc8-inicio-pilot flex-1 overflow-y-auto w-full">
-      <style data-rc8-inicio-pilot="">{inicioPilotCss}</style>
-      <div className="rc8-inicio-inner">
-        {/* Selector de 4 subpestañas con estética V10 delimitada */}
-        <div className="rc8-subnav-bar">
-          <span className="rc8-section-eyebrow">Estudio de producción · Inicio</span>
+    <div className="flex-1 overflow-y-auto w-full bg-[#0d0e11]">
+      {/* Selector de 4 subpestañas delimitado a .rc8-inicio-pilot */}
+      <div className="rc8-inicio-pilot">
+        <style data-rc8-inicio-pilot="">{inicioPilotCss}</style>
+        <div className="rc8-inicio-inner" style={{ paddingBottom: subTab === 'overview' ? 0 : 12 }}>
+          <div className="rc8-subnav-bar">
+            <span className="rc8-section-eyebrow">Estudio de producción · Inicio</span>
 
-          <div className="rc8-segment" role="group" aria-label="Apartados de Inicio">
-            <button
-              type="button"
-              aria-pressed={subTab === 'overview'}
-              onClick={() => setSubTab('overview')}
-            >
-              <Radio className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>General</span>
-            </button>
+            <div className="rc8-segment" role="group" aria-label="Apartados de Inicio">
+              <button
+                type="button"
+                aria-pressed={subTab === 'overview'}
+                onClick={() => setSubTab('overview')}
+              >
+                <Radio className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>General</span>
+              </button>
 
-            <button
-              type="button"
-              aria-pressed={subTab === 'performance'}
-              onClick={() => setSubTab('performance')}
-            >
-              <Activity className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" />
-              <span>Rendimiento OBS</span>
-              <span className="rc8-segment-badge">{obsStatus.cpuUsagePercent}%</span>
-            </button>
+              <button
+                type="button"
+                aria-pressed={subTab === 'performance'}
+                onClick={() => setSubTab('performance')}
+              >
+                <Activity className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" />
+                <span>Rendimiento OBS</span>
+                <span className="rc8-segment-badge">{obsStatus.cpuUsagePercent}%</span>
+              </button>
 
-            <button
-              type="button"
-              aria-pressed={subTab === 'settings'}
-              onClick={() => setSubTab('settings')}
-            >
-              <Settings2 className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
-              <span>Ajustes OBS</span>
-              <span
-                className={`w-2 h-2 rounded-full ${obsStatus.connected ? 'bg-emerald-400' : 'bg-rose-500'}`}
-                aria-hidden="true"
-              />
-            </button>
+              <button
+                type="button"
+                aria-pressed={subTab === 'settings'}
+                onClick={() => setSubTab('settings')}
+              >
+                <Settings2 className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
+                <span>Ajustes OBS</span>
+                <span
+                  className={`w-2 h-2 rounded-full ${obsStatus.connected ? 'bg-emerald-400' : 'bg-rose-500'}`}
+                  aria-hidden="true"
+                />
+              </button>
 
-            <button
-              type="button"
-              aria-pressed={subTab === 'recovery'}
-              onClick={() => setSubTab('recovery')}
-            >
-              <DatabaseBackup className="w-3.5 h-3.5 text-[#FF6B00]" aria-hidden="true" />
-              <span>Recovery Center</span>
-            </button>
+              <button
+                type="button"
+                aria-pressed={subTab === 'recovery'}
+                onClick={() => setSubTab('recovery')}
+              >
+                <DatabaseBackup className="w-3.5 h-3.5 text-[#FF6B00]" aria-hidden="true" />
+                <span>Recovery Center</span>
+              </button>
+            </div>
           </div>
         </div>
+      </div>
 
-        {/* Subpestañas secundarias preservadas íntegramente */}
-        {subTab === 'performance' ? (
+      {/* Subpestañas secundarias fuera de .rc8-inicio-pilot para evitar cualquier alteración de estilos */}
+      {subTab === 'performance' ? (
+        <div className="p-8 space-y-6 max-w-7xl mx-auto w-full">
           <PerformanceTab obsStatus={obsStatus} onToggleVirtualCam={onToggleVirtualCam} />
-        ) : subTab === 'recovery' ? (
+        </div>
+      ) : subTab === 'recovery' ? (
+        <div className="p-8 space-y-6 max-w-7xl mx-auto w-full">
           <RecoveryCenter obsStatus={obsStatus} />
-        ) : subTab === 'settings' ? (
+        </div>
+      ) : subTab === 'settings' ? (
+        <div className="p-8 space-y-6 max-w-7xl mx-auto w-full">
           <OBSSettingsTab
             obsStatus={obsStatus}
             obsConfig={obsConfig}
@@ -194,9 +202,11 @@ export const MissionControlSpace: React.FC<MissionControlSpaceProps> = ({
             onDisconnect={onDisconnectObs}
             onShowToast={onShowToast}
           />
-        ) : (
-          /* Vista General rediseñada según dirección Bento V10 */
-          <>
+        </div>
+      ) : (
+        /* Vista General rediseñada según dirección Bento V10 */
+        <div className="rc8-inicio-pilot">
+          <div className="rc8-inicio-inner" style={{ paddingTop: 14 }}>
             <div className="rc8-mission-header">
               <div>
                 <h1>Control de producción</h1>
@@ -204,14 +214,25 @@ export const MissionControlSpace: React.FC<MissionControlSpaceProps> = ({
                   Resumen operativo del episodio, estado de estación y accesos inmediatos.
                 </div>
               </div>
-              <button
-                type="button"
-                className="rc8-btn-primary"
-                onClick={() => onNavigate('en-vivo')}
-              >
-                <MonitorPlay className="w-4 h-4" aria-hidden="true" />
-                <span>Ir al Control En Vivo</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  className="rc8-btn-danger"
+                  onClick={onHideAllComponents}
+                  title="Oculta gráficas activas · no detiene la emisión"
+                >
+                  <EyeOff className="w-4 h-4" aria-hidden="true" />
+                  <span>Despejar gráficas</span>
+                </button>
+                <button
+                  type="button"
+                  className="rc8-btn-primary"
+                  onClick={() => onNavigate('en-vivo')}
+                >
+                  <MonitorPlay className="w-4 h-4" aria-hidden="true" />
+                  <span>Ir al Control En Vivo</span>
+                </button>
+              </div>
             </div>
 
             <div className="rc8-bento-grid">
@@ -259,7 +280,7 @@ export const MissionControlSpace: React.FC<MissionControlSpaceProps> = ({
                     className="rc8-btn-secondary"
                     onClick={() => onNavigate('biblioteca')}
                   >
-                    <span>Editar episodio</span>
+                    <span>Episodios en Biblioteca</span>
                   </button>
                 </div>
               </section>
@@ -420,7 +441,7 @@ export const MissionControlSpace: React.FC<MissionControlSpaceProps> = ({
                   </div>
                   <div className="text-xs text-[#aeb4c1] mt-1">
                     {countdown.isRunning
-                      ? 'Temporizador activo · sincronizado con overlay'
+                      ? 'Temporizador activo (estado local)'
                       : 'En pausa · listo para iniciar'}
                   </div>
                 </div>
@@ -577,21 +598,21 @@ export const MissionControlSpace: React.FC<MissionControlSpaceProps> = ({
 
                   <button
                     type="button"
-                    className="rc8-tool-btn is-danger"
-                    onClick={onHideAllComponents}
+                    className="rc8-tool-btn"
+                    onClick={() => setSubTab('settings')}
                   >
-                    <EyeOff className="w-5 h-5 text-rose-300 shrink-0" aria-hidden="true" />
+                    <Settings2 className="w-5 h-5 text-amber-400 shrink-0" aria-hidden="true" />
                     <span>
-                      <b>Despejar gráficas</b>
-                      <small>Oculta gráficas activas · no detiene la emisión</small>
+                      <b>Ajustes OBS</b>
+                      <small>WebSocket, credenciales y diagnóstico de enlace</small>
                     </span>
                   </button>
                 </div>
               </section>
             </div>
-          </>
-        )}
-      </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

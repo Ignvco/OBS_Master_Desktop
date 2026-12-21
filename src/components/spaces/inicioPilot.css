@@ -64,10 +64,10 @@
 .rc8-inicio-pilot .rc8-inicio-inner {
   max-width: 1360px;
   margin: 0 auto;
-  padding: 20px 24px 36px;
+  padding: 16px 24px 28px;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 14px;
 }
 
 /* Top bar with section label & 4-subtab segmented selector */
@@ -224,6 +224,30 @@
   background: var(--ds-control-pressed);
 }
 
+.rc8-inicio-pilot .rc8-btn-danger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: var(--ds-control-height);
+  padding: 8px 14px;
+  border-radius: var(--studio-pill);
+  background: rgba(159, 18, 57, 0.22);
+  border: 1px solid rgba(244, 63, 94, 0.38);
+  color: #fecdd3;
+  font-family: var(--studio-font);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.rc8-inicio-pilot .rc8-btn-danger:hover:not(:disabled) {
+  background: rgba(159, 18, 57, 0.36);
+  border-color: rgba(244, 63, 94, 0.58);
+  color: #ffffff;
+}
+
 /* Bento Grid */
 .rc8-inicio-pilot .rc8-bento-grid {
   display: grid;
@@ -307,7 +331,7 @@
     linear-gradient(135deg, #282b36, #1c1f28);
   border-radius: 24px;
   justify-content: space-between;
-  min-height: 248px;
+  min-height: 214px;
 }
 
 .rc8-inicio-pilot .rc8-episode-top {
