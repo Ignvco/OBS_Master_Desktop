@@ -23,7 +23,7 @@ test('OM-05B Header reproduce los 5 destinos V10, aria-current, episodio inferio
   }
   assert.ok(tsx.includes('aria-current={isActive ? \'page\' : undefined}'), 'Debe exponer aria-current="page"');
   assert.ok(tsx.includes('STDQ Studio'), 'Debe mostrar breadcrumb STDQ Studio');
-  assert.ok(tsx.includes("activeSpace === 'inicio'"), 'Debe mostrar selector de densidad solo donde cambia geometría real');
+  assert.ok(tsx.includes("activeSpace === 'inicio' || activeSpace === 'preparacion'"), 'Debe mostrar selector de densidad solo donde cambia geometría real');
   assert.ok(tsx.includes('disabled={railForced}'), 'Debe deshabilitar botón de contraer cuando la contracción es obligatoria');
   assert.doesNotMatch(tsx, /Ensayo|Simulación|simulada|demostración/, 'Cero etiquetas de simulación en producción');
 });
