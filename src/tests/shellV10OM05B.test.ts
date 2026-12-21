@@ -23,12 +23,14 @@ test('OM-05B Header reproduce los 5 destinos V10, aria-current, episodio inferio
   }
   assert.ok(tsx.includes('aria-current={isActive ? \'page\' : undefined}'), 'Debe exponer aria-current="page"');
   assert.ok(tsx.includes('STDQ Studio'), 'Debe mostrar breadcrumb STDQ Studio');
-  assert.ok(tsx.includes("activeSpace !== 'en-vivo'"), 'Debe ocultar selector de densidad en En Vivo');
+  assert.ok(tsx.includes("activeSpace === 'inicio'"), 'Debe mostrar selector de densidad solo donde cambia geometría real');
+  assert.ok(tsx.includes('disabled={railForced}'), 'Debe deshabilitar botón de contraer cuando la contracción es obligatoria');
   assert.doesNotMatch(tsx, /Ensayo|Simulación|simulada|demostración/, 'Cero etiquetas de simulación en producción');
 });
 
 test('OM-05B App auto-contrae el rail en Content Studio y mantiene En Vivo en densidad balanced', () => {
   const app = fs.readFileSync(appPath, 'utf8');
-  assert.ok(app.includes("railCollapsed || activeSpace === 'content-studio'"), 'Debe contraer rail en Content Studio');
+  assert.ok(app.includes("activeSpace === 'content-studio' || viewportNarrow"), 'Debe forzar contracción en Content Studio o ancho estrecho');
+  assert.ok(app.includes("if (railForced) return;"), 'No debe mutar la preferencia guardada durante contracción forzada');
   assert.ok(app.includes("activeSpace === 'en-vivo' ? 'balanced' : density"), 'Debe forzar densidad balanced en En Vivo');
 });
