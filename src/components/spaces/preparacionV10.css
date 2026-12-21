@@ -1,0 +1,370 @@
+/* OBS MASTER OM-06B · Preparación y Escaleta (presentación fiel a V10).
+   Estrictamente encapsulado bajo .om06b-preparacion; 0 impacto en overlays ni otros espacios. */
+
+.om06b-preparacion {
+  --studio-font: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --studio-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --studio-bg: #0d0e11;
+  --studio-surface: #1b1d22;
+  --studio-inset: #14161b;
+  --studio-line: rgba(255, 255, 255, 0.095);
+  --studio-text: #f5f6fa;
+  --studio-muted: #aeb4c1;
+  --ds-primary: #245fce;
+  --ds-primary-hover: #2869d9;
+  --ds-control: #30333b;
+  --ds-control-hover: #3a3e48;
+  --ds-focus: #9ac1ff;
+  --studio-r-card: 20px;
+  --studio-pill: 999px;
+  --studio-card-shadow: 0 6px 22px rgba(0, 0, 0, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.035);
+
+  font-family: var(--studio-font);
+  background: var(--studio-bg);
+  color: var(--studio-text);
+  color-scheme: dark;
+}
+
+.om06b-preparacion :is(button, input, select, textarea):focus-visible {
+  outline: 2px solid var(--ds-focus);
+  outline-offset: 2px;
+}
+
+.om06b-preparacion .om06b-inner {
+  max-width: 1360px;
+  margin: 0 auto;
+  padding: 16px 24px 36px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.om06b-preparacion .om06b-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.om06b-preparacion .om06b-header h1 {
+  font-size: clamp(24px, 2.2vw, 32px);
+  font-weight: 700;
+  letter-spacing: -0.035em;
+  line-height: 1.12;
+  margin: 0;
+  color: #f5f6fa;
+}
+
+.om06b-preparacion .om06b-segment {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 4px;
+  border-radius: var(--studio-pill);
+  background: var(--studio-inset);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.22);
+}
+
+.om06b-preparacion .om06b-segment button {
+  min-height: 32px;
+  padding: 6px 13px;
+  border-radius: var(--studio-pill);
+  border: 1px solid transparent;
+  background: transparent;
+  color: #b6bbc7;
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.om06b-preparacion .om06b-segment button:hover:not([aria-pressed="true"]) {
+  color: #ffffff;
+  background: #272a31;
+}
+
+.om06b-preparacion .om06b-segment button[aria-pressed="true"] {
+  color: #ffffff;
+  background: linear-gradient(180deg, #454852, #363942);
+  border-color: rgba(255, 255, 255, 0.1);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 2px 5px rgba(0, 0, 0, 0.28);
+}
+
+/* 4 Metric Cards (V10 LabMetricCard) */
+.om06b-preparacion .om06b-metric-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 1024px) {
+  .om06b-preparacion .om06b-metric-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .om06b-preparacion .om06b-metric-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.om06b-preparacion .om06b-metric-card {
+  background: linear-gradient(155deg, #24262c, #1b1d22 75%);
+  border: 1px solid var(--studio-line);
+  border-radius: var(--studio-r-card);
+  box-shadow: var(--studio-card-shadow);
+  padding: 14px 17px;
+  min-height: 118px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.om06b-preparacion .om06b-metric-card.is-emphasis {
+  background:
+    radial-gradient(ellipse at 100% 0%, rgba(144, 132, 157, 0.3), transparent 61%),
+    radial-gradient(ellipse at 10% 90%, rgba(84, 122, 197, 0.31), transparent 70%),
+    linear-gradient(120deg, #273047, #1e2432 65%);
+  border-color: rgba(161, 169, 206, 0.2);
+}
+
+.om06b-preparacion .om06b-metric-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 550;
+  color: #d7dbe4;
+}
+
+.om06b-preparacion .om06b-metric-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: rgba(14, 16, 21, 0.35);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #c4cad8;
+  flex: none;
+}
+
+.om06b-preparacion .om06b-metric-value {
+  font-size: 32px;
+  font-weight: 650;
+  line-height: 1.07;
+  letter-spacing: -0.04em;
+  font-variant-numeric: tabular-nums;
+  color: #f5f6fb;
+}
+
+.om06b-preparacion .om06b-metric-text {
+  font-size: 22px;
+  letter-spacing: -0.02em;
+}
+
+.om06b-preparacion .om06b-metric-detail {
+  font-size: 12px;
+  color: var(--studio-muted);
+  line-height: 1.35;
+}
+
+.om06b-preparacion .om06b-time-input {
+  width: auto;
+  max-width: 100%;
+  font-size: 22px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  padding: 4px 10px;
+  border-radius: 12px;
+  background: var(--studio-inset);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+/* Rundown rows (V10 v4-prep-row) */
+.om06b-preparacion .om06b-row {
+  background: linear-gradient(155deg, #22242a, #1b1d21);
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  border-radius: 18px;
+  padding: 12px 14px;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.14);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.om06b-preparacion .om06b-row-main {
+  display: grid;
+  grid-template-columns: 74px minmax(0, 1.5fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+}
+
+@media (max-width: 980px) {
+  .om06b-preparacion .om06b-row-main {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+}
+
+.om06b-preparacion .om06b-row-time {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-family: var(--studio-mono);
+  font-size: 14px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #f5f6fa;
+}
+
+.om06b-preparacion .om06b-row-time small {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--studio-muted);
+}
+
+.om06b-preparacion .om06b-row-title {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.om06b-preparacion .om06b-row-title strong {
+  font-size: 14px;
+  font-weight: 650;
+  color: #ffffff;
+  overflow-wrap: anywhere;
+}
+
+.om06b-preparacion .om06b-row-title small {
+  font-size: 12px;
+  color: var(--studio-muted);
+}
+
+.om06b-preparacion .om06b-row-scene {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.om06b-preparacion .om06b-row-scene strong {
+  font-family: var(--studio-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: #e2e6f0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.om06b-preparacion .om06b-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.om06b-preparacion .om06b-btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 6px 14px;
+  border-radius: var(--studio-pill);
+  background: var(--ds-primary);
+  border: 1px solid rgba(133, 177, 255, 0.38);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.om06b-preparacion .om06b-btn-primary:hover:not(:disabled) {
+  background: var(--ds-primary-hover);
+}
+
+.om06b-preparacion .om06b-btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 6px 12px;
+  border-radius: var(--studio-pill);
+  background: var(--ds-control);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #e9ecf3;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.om06b-preparacion .om06b-btn-secondary:hover:not(:disabled) {
+  background: var(--ds-control-hover);
+  color: #ffffff;
+}
+
+.om06b-preparacion .om06b-btn-secondary:disabled,
+.om06b-preparacion .om06b-btn-primary:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.om06b-preparacion .om06b-extras {
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.om06b-preparacion .om06b-extras-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+/* Compact density support */
+[data-density="compact"] .om06b-preparacion .om06b-inner {
+  padding: 12px 18px 24px;
+  gap: 11px;
+}
+
+[data-density="compact"] .om06b-preparacion .om06b-metric-card {
+  min-height: 96px;
+  padding: 11px 14px;
+  gap: 6px;
+}
+
+[data-density="compact"] .om06b-preparacion .om06b-metric-value {
+  font-size: 26px;
+}
+
+[data-density="compact"] .om06b-preparacion .om06b-row {
+  padding: 8px 12px;
+  border-radius: 14px;
+}
+
+[data-density="compact"] .om06b-preparacion .om06b-btn-secondary,
+[data-density="compact"] .om06b-preparacion .om06b-btn-primary {
+  min-height: 30px;
+  padding: 4px 10px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .om06b-preparacion button {
+    transition: none !important;
+  }
+}

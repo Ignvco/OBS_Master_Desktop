@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle, ArrowDown, ArrowUp, CheckCircle2, ClipboardCheck, Copy, Edit3,
-  Plus, Save, ShieldAlert, Trash2, X
+  AlertTriangle, ArrowDown, ArrowUp, CheckCircle2, ClipboardCheck, Clock, Copy, Edit3,
+  Layers, Plus, Save, ShieldAlert, Timer, Trash2, X
 } from 'lucide-react';
 import type { ComponentType, EditorialComponentConfig, CustomComponentRegistry, EpisodeData, OBSStatus, RundownBlock } from '../../types';
 import { formatTime } from '../../utils/animationEngine';
@@ -10,6 +10,7 @@ import {
   moveBlock, retimeRundown, updateRundown, validateRundown
 } from '../../utils/preparation';
 import type { ProductionProfile } from '../../services/guardian/guardianTypes';
+import preparacionV10Css from './preparacionV10.css?inline';
 
 interface Props {
   episode: EpisodeData;
@@ -40,6 +41,7 @@ export const PreflightRundownSpace:React.FC<Props> = ({
   episode, components, customComponents, obsStatus, productionProfile, onUpdateEpisode, onUpdateComponent, onSetPreviewScene, onSetProgramScene,
 }) => {
   const [tab,setTab]=useState<'rundown'|'diagnostics'|'prompts'>('rundown');
+  const [expandedActions,setExpandedActions]=useState<string|null>(null);
   const [editing,setEditing]=useState<RundownBlock|null>(null);
   const [editEditorial,setEditEditorial]=useState(false);
   const [draft,setDraft]=useState<EditorialDraft>(()=>cloneEditorial(episode));
@@ -123,67 +125,95 @@ export const PreflightRundownSpace:React.FC<Props> = ({
     onUpdateEpisode({...episode,preparation:{...episode.preparation,startTime:start,manualChecks:{...manualChecks,[id]:checked}}});
   };
 
-  return <div className="flex-1 overflow-y-auto p-5 lg:p-8 w-full text-slate-100 animate-in fade-in duration-200">
-    <div className="max-w-7xl mx-auto space-y-5">
-      <header className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-5">
+  return <div className="om06b-preparacion flex-1 overflow-y-auto w-full text-slate-100">
+    <style data-om06b-preparacion-v10="">{preparacionV10Css}</style>
+    <div className="om06b-inner">
+      <header className="om06b-header">
         <div className="space-y-1">
-          <div className="text-[11px] text-[#FF6B00] font-bold uppercase tracking-[.16em]">Espacio B · Mesa de preproducción</div>
-          <h1 className="text-2xl lg:text-3xl font-extrabold tracking-tight">Preparación</h1>
-          <p className="text-xs text-slate-400">Episodio #{episode.number} · {episode.title}. Planificar no es emitir.</p>
+          <h1>Preparación</h1>
+          <p className="text-xs text-[#aeb4c1]">Episodio #{episode.number} · {episode.title}. Planificar no es emitir.</p>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
-          <span className="rounded-lg border border-white/15 bg-black/30 px-2.5 py-2 text-[11px] font-mono text-slate-300">
+          <span className="rounded-full border border-white/15 bg-black/30 px-3 py-1.5 text-[11px] font-mono text-slate-300">
             PERFIL: {isExternalWorkflow ? 'Flujo Externo' : 'Directo OBS → YouTube'}
           </span>
-          <span className={`rounded-lg border px-3 py-2 text-xs font-semibold ${ready?'text-emerald-300 border-emerald-500/30 bg-emerald-500/10':'text-amber-300 border-amber-500/30 bg-amber-500/10'}`}>{ready?'Preproducción verificada':'Verificaciones pendientes'}</span>
-          <div className="flex items-center rounded-xl bg-white/[.04] border border-white/10 p-1">
-            {([['rundown','Escaleta'],['diagnostics','Pre-vuelo'],['prompts','Guía editorial']] as const).map(([id,title])=><button key={id} onClick={()=>setTab(id)} className={`rounded-lg px-3 py-2 text-xs font-bold ${tab===id?'bg-white/15 text-white':'text-slate-400 hover:text-white'}`}>{title}</button>)}
+          <span className={`rounded-full border px-3 py-1.5 text-xs font-semibold ${ready?'text-emerald-300 border-emerald-500/30 bg-emerald-500/10':'text-amber-300 border-amber-500/30 bg-amber-500/10'}`}>{ready?'Preproducción verificada':'Verificaciones pendientes'}</span>
+          <div className="om06b-segment" role="group" aria-label="Apartados de preparación">
+            {([['rundown','Escaleta'],['diagnostics','Pre-vuelo'],['prompts','Guía editorial']] as const).map(([id,title])=><button key={id} type="button" aria-pressed={tab===id} onClick={()=>setTab(id)}>{title}</button>)}
           </div>
         </div>
       </header>
-      <div role="status" className="rounded-xl border border-white/10 bg-white/[.025] p-3 text-xs text-slate-300">{feedback}</div>
+      <div role="status" className="rounded-xl border border-white/10 bg-[#14161b] px-3.5 py-2.5 text-xs text-slate-300">{feedback}</div>
 
-      {tab==='rundown'&&<div className="space-y-5">
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          <div className={CARD}><div className="text-[11px] text-slate-400 uppercase">Comienzo planificado</div><input aria-label="Hora de comienzo" type="time" step="60" className={`${FIELD} mt-2`} value={start} onChange={e=>{if(isTime(e.target.value))saveBlocks(episode.rundown,e.target.value)}}/><p className="text-[10px] text-slate-500 mt-2">Ajusta todas las horas de la escaleta</p></div>
-          <div className={CARD}><div className="text-[11px] text-slate-400 uppercase">Duración prevista</div><div className="text-2xl font-mono font-bold mt-2">{formatTime(totalDuration)}</div><p className="text-[10px] text-slate-500 mt-2">Planificación, no cronómetro en vivo</p></div>
-          <div className={CARD}><div className="text-[11px] text-slate-400 uppercase">Bloques</div><div className="text-2xl font-bold mt-2">{ordered.length}</div><p className="text-[10px] text-slate-500 mt-2">Reordenables y editables</p></div>
-          <div className={CARD}><div className="text-[11px] text-slate-400 uppercase">Escenas / integridad</div><div className={`text-2xl font-bold mt-2 ${errors.length?'text-amber-300':'text-emerald-300'}`}>{errors.length?`${errors.length} avisos`:'Sin errores'}</div><p className="text-[10px] text-slate-500 mt-2">{liveConnected?'Comprobadas contra OBS':'Conecta OBS real para validar'}</p></div>
+      {tab==='rundown'&&<div className="space-y-4">
+        <div className="om06b-metric-grid">
+          <div className="om06b-metric-card">
+            <div className="om06b-metric-head"><span>Comienzo planificado</span><span className="om06b-metric-icon" aria-hidden="true"><Clock size={16}/></span></div>
+            <div><input aria-label="Hora de comienzo" type="time" step="60" className="om06b-time-input" value={start} onChange={e=>{if(isTime(e.target.value))saveBlocks(episode.rundown,e.target.value)}}/><div className="om06b-metric-detail mt-1">Ajusta todas las horas de la escaleta</div></div>
+          </div>
+          <div className="om06b-metric-card is-emphasis">
+            <div className="om06b-metric-head"><span>Duración prevista</span><span className="om06b-metric-icon" aria-hidden="true"><Timer size={16}/></span></div>
+            <div><div className="om06b-metric-value">{formatTime(totalDuration)}</div><div className="om06b-metric-detail">Planificación, no cronómetro en vivo</div></div>
+          </div>
+          <div className="om06b-metric-card">
+            <div className="om06b-metric-head"><span>Bloques</span><span className="om06b-metric-icon" aria-hidden="true"><Layers size={16}/></span></div>
+            <div><div className="om06b-metric-value">{ordered.length}</div><div className="om06b-metric-detail">{ordered.filter(b=>b.status==='completed').length} completados · reordenables</div></div>
+          </div>
+          <div className="om06b-metric-card">
+            <div className="om06b-metric-head"><span>Escenas / integridad</span><span className="om06b-metric-icon" aria-hidden="true"><ClipboardCheck size={16}/></span></div>
+            <div><div className={`om06b-metric-value om06b-metric-text ${errors.length||!liveConnected?'text-amber-300':'text-emerald-300'}`}>{errors.length?`${errors.length} avisos`:!liveConnected?'Sin validar':'Sin errores'}</div><div className="om06b-metric-detail">{liveConnected?'Comprobadas contra OBS':'Conecta OBS real para validar'}</div></div>
+          </div>
         </div>
         {errors.length>0&&<div className="rounded-xl border border-amber-500/20 bg-amber-500/5 px-4 py-3 text-xs text-amber-200"><strong>Revisar escaleta:</strong> {errors.slice(0,3).join(' · ')}{errors.length>3?'…':''}</div>}
-        <div className="flex flex-wrap gap-3 text-xs rounded-xl border border-white/10 bg-black/20 px-4 py-3">
+        <div className="flex flex-wrap gap-3 text-xs rounded-xl border border-white/10 bg-[#14161b] px-4 py-2.5">
           <span className="text-slate-400">OBS Program: <strong className="text-rose-300">{liveConnected?(obsStatus.currentProgramScene||'Sin escena'):'No conectado'}</strong></span>
           <span className="text-slate-400">OBS Preview: <strong className="text-emerald-300">{liveConnected?(obsStatus.currentPreviewScene||'Sin escena'):'No conectado'}</strong></span>
           <span className="text-slate-500">Coincidencia de escena no significa que un bloque se esté ejecutando.</span>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div><h2 className="text-base font-bold">Orden del programa</h2><p className="text-xs text-slate-400">Las escenas se vinculan con OBS. Las gráficas son referencias de producción; no se activan solas.</p></div>
-          <div className="flex gap-2"><button className={BTN} onClick={()=>{if(window.confirm('¿Reiniciar solamente el progreso de los bloques? No modifica escenas ni diseños.'))saveBlocks(episode.rundown.map(b=>({...b,status:'pending' as const})));}}>Reiniciar progreso</button><button className={ORANGE} onClick={addBlock}><Plus className="w-3.5 h-3.5 inline mr-1"/>Añadir bloque</button></div>
+          <div><h2 className="text-base font-semibold">Orden del programa</h2><p className="text-xs text-[#aeb4c1]">Las escenas se vinculan con OBS. Las gráficas son referencias de producción; no se activan solas.</p></div>
+          <div className="flex gap-2"><button type="button" className="om06b-btn-secondary" onClick={()=>{if(window.confirm('¿Reiniciar solamente el progreso de los bloques? No modifica escenas ni diseños.'))saveBlocks(episode.rundown.map(b=>({...b,status:'pending' as const})));}}>Reiniciar progreso</button><button type="button" className="om06b-btn-primary" onClick={addBlock}><Plus className="w-3.5 h-3.5"/>Añadir bloque</button></div>
         </div>
-        <div className="space-y-2">{ordered.map((block,index)=>{
+        <div className="space-y-2.5">{ordered.map((block,index)=>{
           const validScene=liveConnected&&sceneNames.includes(block.obsSceneTarget);
-          return <div key={block.id} className="rounded-xl border border-white/10 bg-white/[.035] p-3 lg:p-4 flex flex-col gap-3">
-            <div className="flex flex-wrap items-start gap-3 justify-between">
-              <div className="flex items-start gap-3 min-w-0 flex-1">
-                <div className="w-9 h-9 rounded-lg bg-[#FF6B00]/15 text-[#FF995C] flex items-center justify-center font-mono font-bold text-sm">{index+1}</div>
-                <div className="min-w-0 flex-1"><div className="font-semibold text-sm text-white">{block.title}</div><p className="text-xs text-slate-400 mt-0.5">{block.presenter||'Sin conductor asignado'} · {block.timePlanned.slice(0,5)} · {formatTime(block.durationSeconds)}</p>
-                  <div className="flex flex-wrap gap-1.5 mt-2">{(block.graphicComponents||[]).map(type=><span key={type} className="text-[10px] px-2 py-1 rounded-md border border-white/10 bg-white/[.05] text-slate-300">{components[type]?.name||type}</span>)}{(block.customGraphicIds||[]).map(id=><span key={id} className={`text-[10px] px-2 py-1 rounded-md border ${customComponents[id]?'border-orange-500/25 text-orange-200':'border-rose-500/30 text-rose-300'}`}>{customComponents[id]?.name||`Falta gráfica: ${id}`}</span>)}{block.introVideoAttached&&<span className="text-[10px] px-2 py-1 rounded-md border border-purple-500/25 text-purple-300">Intro prevista · verificar reproducción</span>}</div>
-                  {block.notes&&<p className="mt-2 text-xs text-slate-400 whitespace-pre-wrap">{block.notes}</p>}
+          const isExpanded=expandedActions===block.id;
+          return <div key={block.id} className="om06b-row">
+            <div className="om06b-row-main">
+              <div className="om06b-row-time">{block.timePlanned.slice(0,5)}<small>{formatTime(block.durationSeconds)}</small></div>
+              <div className="om06b-row-title">
+                <strong>{block.title}</strong>
+                <small>{block.presenter||'Sin conductor asignado'} · {index+1}/{ordered.length}</small>
+                <div className="mt-0.5"><span className={`text-[10px] font-bold rounded-full px-2.5 py-0.5 ${block.status==='on-air'?'bg-rose-500/15 text-rose-300':block.status==='completed'?'bg-emerald-500/15 text-emerald-300':block.status==='preview'?'bg-sky-500/15 text-sky-300':'bg-white/10 text-slate-400'}`}>{block.status==='on-air'?'Bloque marcado en emisión':block.status==='completed'?'Completado':block.status==='preview'?'Preview preparado':'Pendiente'}</span></div>
+              </div>
+              <div className="om06b-row-scene">
+                <strong title={block.obsSceneTarget||'Sin escena asignada'}>{block.obsSceneTarget||'Sin escena asignada'}</strong>
+                <small className={`text-[11px] ${validScene?'text-emerald-300':'text-amber-300'}`}>{liveConnected?(validScene?'Escena encontrada':'Escena no encontrada'):'Sin verificar'}</small>
+                {liveConnected&&obsStatus.currentProgramScene===block.obsSceneTarget&&<small className="text-[11px] text-rose-300">Coincide con Program</small>}
+              </div>
+              <div className="om06b-row-actions">
+                <button type="button" disabled={pending} className="om06b-btn-secondary" onClick={()=>setEditing(block)}><Edit3 className="w-3.5 h-3.5"/>Editar</button>
+                <button type="button" className="om06b-btn-secondary" aria-expanded={isExpanded} onClick={()=>setExpandedActions(x=>x===block.id?null:block.id)}>{isExpanded?'Menos':'Detalles'}</button>
+                <button type="button" className="om06b-btn-secondary" aria-pressed={block.status==='completed'} onClick={()=>changeStatus(block.id,block.status==='completed'?'pending':'completed')}>{block.status==='completed'?'Reabrir':'Completar'}</button>
+              </div>
+            </div>
+            {isExpanded&&<div className="om06b-extras">
+              <div>
+                <div className="flex flex-wrap gap-1.5">{(block.graphicComponents||[]).map(type=><span key={type} className="text-[10px] px-2 py-1 rounded-md border border-white/10 bg-white/[.05] text-slate-300">{components[type]?.name||type}</span>)}{(block.customGraphicIds||[]).map(id=><span key={id} className={`text-[10px] px-2 py-1 rounded-md border ${customComponents[id]?'border-orange-500/25 text-orange-200':'border-rose-500/30 text-rose-300'}`}>{customComponents[id]?.name||`Falta gráfica: ${id}`}</span>)}{block.introVideoAttached&&<span className="text-[10px] px-2 py-1 rounded-md border border-purple-500/25 text-purple-300">Intro prevista · verificar reproducción</span>}</div>
+                {block.notes&&<p className="mt-2 text-xs text-slate-400 whitespace-pre-wrap">{block.notes}</p>}
+              </div>
+              <div className="om06b-extras-bar">
+                <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Acciones editoriales del bloque">
+                  <button type="button" disabled={pending||index===0} title="Subir bloque" aria-label="Subir bloque" className="om06b-btn-secondary" onClick={()=>saveBlocks(moveBlock(episode.rundown,block.id,-1))}><ArrowUp className="w-3.5 h-3.5"/></button>
+                  <button type="button" disabled={pending||index===ordered.length-1} title="Bajar bloque" aria-label="Bajar bloque" className="om06b-btn-secondary" onClick={()=>saveBlocks(moveBlock(episode.rundown,block.id,1))}><ArrowDown className="w-3.5 h-3.5"/></button>
+                  <button type="button" disabled={pending} className="om06b-btn-secondary" title="Duplicar" aria-label="Duplicar bloque" onClick={()=>saveBlocks([...episode.rundown.slice(0,index+1),{...block,id:newId(),status:'pending'},...episode.rundown.slice(index+1)])}><Copy className="w-3.5 h-3.5"/></button>
+                  <button type="button" disabled={pending} className="om06b-btn-secondary" title="Eliminar" aria-label="Eliminar bloque" onClick={()=>{if(window.confirm(`¿Eliminar «${block.title}» de la escaleta?`)){setExpandedActions(x=>x===block.id?null:x);saveBlocks(episode.rundown.filter(b=>b.id!==block.id));}}}><Trash2 className="w-3.5 h-3.5 text-rose-300"/></button>
+                </div>
+                <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Acciones de emisión del bloque">
+                  <button type="button" disabled={pending||!validScene||!obsStatus.studioMode} title="Requiere conexión OBS y Modo Estudio" className="om06b-btn-secondary" onClick={()=>void goPreview(block)}>Preview</button>
+                  <button type="button" disabled={pending||!validScene} title="Acción real: requiere confirmación y Modo Protegido desactivado" className="rounded-full border border-rose-500/35 bg-rose-500/15 px-3.5 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-35 disabled:cursor-not-allowed" onClick={()=>void goProgram(block)}>Enviar a Program</button>
                 </div>
               </div>
-              <div className="flex items-center gap-2 flex-wrap"><span className={`text-[10px] font-bold rounded-full px-2.5 py-1 ${block.status==='on-air'?'bg-rose-500/15 text-rose-300':block.status==='completed'?'bg-emerald-500/15 text-emerald-300':block.status==='preview'?'bg-sky-500/15 text-sky-300':'bg-white/10 text-slate-400'}`}>{block.status==='on-air'?'Bloque marcado en emisión':block.status==='completed'?'Completado':block.status==='preview'?'Preview preparado':'Pendiente'}</span><span className={`text-[10px] ${validScene?'text-emerald-300':'text-amber-300'}`}>{liveConnected?(validScene?'Escena encontrada':'Escena no encontrada'):'Escena sin verificar'}</span>{liveConnected&&obsStatus.currentProgramScene===block.obsSceneTarget&&<span className="text-[10px] text-rose-300">Coincide con escena en Program</span>}</div>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 border-t border-white/5 pt-3">
-              <span className="text-xs text-slate-400 mr-auto font-mono">{block.obsSceneTarget||'Sin escena asignada'}</span>
-              <button disabled={pending||index===0} title="Subir bloque" className={BTN} onClick={()=>saveBlocks(moveBlock(episode.rundown,block.id,-1))}><ArrowUp className="w-3.5 h-3.5"/></button>
-              <button disabled={pending||index===ordered.length-1} title="Bajar bloque" className={BTN} onClick={()=>saveBlocks(moveBlock(episode.rundown,block.id,1))}><ArrowDown className="w-3.5 h-3.5"/></button>
-              <button disabled={pending} className={BTN} onClick={()=>setEditing(block)}><Edit3 className="w-3.5 h-3.5 inline mr-1"/>Editar</button>
-              <button disabled={pending} className={BTN} title="Duplicar" onClick={()=>saveBlocks([...episode.rundown.slice(0,index+1),{...block,id:newId(),status:'pending'},...episode.rundown.slice(index+1)])}><Copy className="w-3.5 h-3.5"/></button>
-              <button disabled={pending} className={BTN} title="Eliminar" onClick={()=>{if(window.confirm(`¿Eliminar «${block.title}» de la escaleta?`))saveBlocks(episode.rundown.filter(b=>b.id!==block.id))}}><Trash2 className="w-3.5 h-3.5 text-rose-300"/></button>
-              <button disabled={pending||!validScene||!obsStatus.studioMode} title="Requiere conexión OBS y Modo Estudio" className={BTN} onClick={()=>void goPreview(block)}>Preview</button>
-              <button disabled={pending||!validScene} title="Acción real: requiere confirmación y Modo Protegido desactivado" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300 hover:bg-rose-500/20 disabled:opacity-30" onClick={()=>void goProgram(block)}>Enviar a Program</button>
-              <button className={BTN} onClick={()=>changeStatus(block.id,block.status==='completed'?'pending':'completed')}>{block.status==='completed'?'Reabrir':'Completar'}</button>
-            </div>
+            </div>}
           </div>;
         })}</div>
       </div>}

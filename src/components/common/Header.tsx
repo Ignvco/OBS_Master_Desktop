@@ -161,7 +161,7 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
 
         <div className="work-top-actions">
-          {onToggleDensity && activeSpace === 'inicio' && (
+          {onToggleDensity && (activeSpace === 'inicio' || activeSpace === 'preparacion') && (
             <button
               type="button"
               className="v9-density-control"
