@@ -822,3 +822,26 @@
     transition: none !important;
   }
 }
+
+/* Densidad compacta V10 controlada desde el shell (nunca en En Vivo) */
+[data-density="compact"] .rc8-inicio-pilot .rc8-inicio-inner {
+  padding: 12px 18px 22px;
+  gap: 10px;
+}
+
+[data-density="compact"] .rc8-inicio-pilot .rc8-bento-grid {
+  gap: 10px;
+}
+
+[data-density="compact"] .rc8-inicio-pilot .rc8-card {
+  padding: 13px 15px;
+  gap: 10px;
+}
+
+[data-density="compact"] .rc8-inicio-pilot .rc8-episode-card {
+  min-height: 184px;
+}
+
+[data-density="compact"] .rc8-inicio-pilot .rc8-episode-body h2 {
+  font-size: clamp(22px, 2.4vw, 32px);
+}

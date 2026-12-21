@@ -16,6 +16,7 @@ import { SharedStation } from './services/sharedStation';
 import { LibraryService } from './services/libraryService';
 import { obsService } from './services/obsWebSocket';
 import { Header } from './components/common/Header';
+import shellV10Css from './components/common/shellV10.css?inline';
 import { ConnectionModal } from './components/common/ConnectionModal';
 import { NotificationToast, ToastMessage } from './components/common/NotificationToast';
 import {
@@ -76,6 +77,28 @@ export default function App() {
       ? 'en-vivo'
       : 'inicio';
   const [activeSpace, setActiveSpace] = useState<NavigationSpace>(initialSpace);
+  const [railCollapsed, setRailCollapsed] = useState<boolean>(() => {
+    try { return JSON.parse(localStorage.getItem('om-v10-rail') || 'false') === true; } catch { return false; }
+  });
+  const [density, setDensity] = useState<'balanced' | 'compact'>(() => {
+    try { return localStorage.getItem('om-v10-density') === 'compact' ? 'compact' : 'balanced'; } catch { return 'balanced'; }
+  });
+  const effectiveRailCollapsed = railCollapsed || activeSpace === 'content-studio';
+  const effectiveDensity = activeSpace === 'en-vivo' ? 'balanced' : density;
+  const handleToggleRail = () => {
+    setRailCollapsed((prev) => {
+      const next = !prev;
+      try { localStorage.setItem('om-v10-rail', JSON.stringify(next)); } catch {}
+      return next;
+    });
+  };
+  const handleToggleDensity = () => {
+    setDensity((prev) => {
+      const next = prev === 'compact' ? 'balanced' : 'compact';
+      try { localStorage.setItem('om-v10-density', next); } catch {}
+      return next;
+    });
+  };
   const [studioFocusGraphic,setStudioFocusGraphic]=useState<string|null>(null);
   const [episode, setEpisode] = useState<EpisodeData>(() => StorageService.loadEpisode());
   const [components, setComponents] = useState<Record<ComponentType, EditorialComponentConfig>>(() =>
@@ -1106,8 +1129,13 @@ export default function App() {
   };
 
   return (
-    <div className="flex flex-col h-screen w-screen bg-[#090A0E] text-slate-100 overflow-hidden font-sans">
-      {/* Apple HIG Header Navigation */}
+    <div
+      className={`om05b-shell ${effectiveRailCollapsed ? 'compact-rail' : ''}`}
+      data-space={activeSpace}
+      data-density={effectiveDensity}
+    >
+      <style data-om05b-shell-v10="">{shellV10Css}</style>
+      {/* Studio Pro V10 Shell Navigation (Left Rail + Top Band) */}
       <Header
         activeSpace={activeSpace}
         onNavigate={setActiveSpace}
@@ -1117,10 +1145,15 @@ export default function App() {
         onOpenConnectionModal={() => setIsConnectionModalOpen(true)}
         onToggleVirtualCam={handleToggleVirtualCam}
         episodeNumber={episode.number}
+        episodeTitle={episode.title}
+        collapsed={effectiveRailCollapsed}
+        onCollapse={handleToggleRail}
+        density={effectiveDensity}
+        onToggleDensity={handleToggleDensity}
       />
 
       {/* Main Workspace Frame */}
-      <div className="flex-1 flex overflow-hidden relative">
+      <div className="lab-workspace">
         <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs font-mono text-slate-400">Cargando espacio de producción…</div>}>
         {activeSpace === 'inicio' && (
           <MissionControlSpace
