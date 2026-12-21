@@ -83,9 +83,19 @@ export default function App() {
   const [density, setDensity] = useState<'balanced' | 'compact'>(() => {
     try { return localStorage.getItem('om-v10-density') === 'compact' ? 'compact' : 'balanced'; } catch { return 'balanced'; }
   });
-  const effectiveRailCollapsed = railCollapsed || activeSpace === 'content-studio';
+  const [viewportNarrow, setViewportNarrow] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth <= 900 : false,
+  );
+  useEffect(() => {
+    const onResize = () => setViewportNarrow(window.innerWidth <= 900);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+  const railForced = activeSpace === 'content-studio' || viewportNarrow;
+  const effectiveRailCollapsed = railCollapsed || railForced;
   const effectiveDensity = activeSpace === 'en-vivo' ? 'balanced' : density;
   const handleToggleRail = () => {
+    if (railForced) return;
     setRailCollapsed((prev) => {
       const next = !prev;
       try { localStorage.setItem('om-v10-rail', JSON.stringify(next)); } catch {}
@@ -1147,6 +1157,7 @@ export default function App() {
         episodeNumber={episode.number}
         episodeTitle={episode.title}
         collapsed={effectiveRailCollapsed}
+        railForced={railForced}
         onCollapse={handleToggleRail}
         density={effectiveDensity}
         onToggleDensity={handleToggleDensity}

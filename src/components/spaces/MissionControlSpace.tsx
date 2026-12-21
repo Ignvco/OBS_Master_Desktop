@@ -135,8 +135,6 @@ export const MissionControlSpace: React.FC<MissionControlSpaceProps> = ({
         <style data-rc8-inicio-pilot="">{inicioPilotCss}</style>
         <div className="rc8-inicio-inner" style={{ paddingBottom: subTab === 'overview' ? 0 : 12 }}>
           <div className="rc8-subnav-bar">
-            <span className="rc8-section-eyebrow">Estudio de producción · Inicio</span>
-
             <div className="rc8-segment" role="group" aria-label="Apartados de Inicio">
               <button
                 type="button"
@@ -206,14 +204,9 @@ export const MissionControlSpace: React.FC<MissionControlSpaceProps> = ({
       ) : (
         /* Vista General rediseñada según dirección Bento V10 */
         <div className="rc8-inicio-pilot">
-          <div className="rc8-inicio-inner" style={{ paddingTop: 14 }}>
+          <div className="rc8-inicio-inner" style={{ paddingTop: 6 }}>
             <div className="rc8-mission-header">
-              <div>
-                <h1>Control de producción</h1>
-                <div className="rc8-mission-subtitle">
-                  Resumen operativo del episodio, estado de estación y accesos inmediatos.
-                </div>
-              </div>
+              <h1>Control de producción</h1>
               <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   type="button"
@@ -247,7 +240,6 @@ export const MissionControlSpace: React.FC<MissionControlSpaceProps> = ({
 
                 <div className="rc8-episode-brand" aria-hidden="true">
                   <img src="/assets/stdq-logo-oficial.png" alt="" />
-                  <span>SI TE DIJERA QUE?</span>
                 </div>
 
                 <div className="rc8-episode-body">
@@ -374,8 +366,8 @@ export const MissionControlSpace: React.FC<MissionControlSpaceProps> = ({
                 </button>
               </section>
 
-              {/* Bloque 3: Preparación */}
-              <section className="rc8-card rc8-span-4" aria-label="Progreso de preparación">
+              {/* Bloque 3: Preparación (2 columnas amplias con Cuenta regresiva, fiel a V10) */}
+              <section className="rc8-card rc8-span-6" aria-label="Progreso de preparación">
                 <div className="rc8-card-head">
                   <h2>Preparación</h2>
                   <span className="rc8-card-icon" aria-hidden="true">
@@ -427,7 +419,7 @@ export const MissionControlSpace: React.FC<MissionControlSpaceProps> = ({
               </section>
 
               {/* Bloque 4: Cuenta Regresiva */}
-              <section className="rc8-card rc8-span-4" aria-label="Cuenta regresiva">
+              <section className="rc8-card rc8-span-6" aria-label="Cuenta regresiva">
                 <div className="rc8-card-head">
                   <h2>Cuenta regresiva</h2>
                   <span className="rc8-card-icon" aria-hidden="true">

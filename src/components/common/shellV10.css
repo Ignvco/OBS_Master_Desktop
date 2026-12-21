@@ -19,7 +19,7 @@
   --studio-card-shadow: 0 6px 22px rgba(0, 0, 0, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.035);
   --ds-duration: 140ms;
   --ds-ease: cubic-bezier(0.2, 0.75, 0.25, 1);
-  --rail-width: 212px;
+  --rail-width: 204px;
 
   display: grid;
   grid-template-columns: var(--rail-width) minmax(0, 1fr);
@@ -51,11 +51,18 @@
   display: flex;
   flex-direction: column;
   min-width: 0;
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
   background: linear-gradient(180deg, #141519, #101115);
   border-right: 1px solid rgba(255, 255, 255, 0.05);
-  gap: 28px;
+  gap: 24px;
   user-select: none;
+}
+
+@media (max-width: 1280px) {
+  .om05b-shell:not(.compact-rail) {
+    --rail-width: 177px;
+  }
 }
 
 .om05b-shell .work-rail.rail-compact {

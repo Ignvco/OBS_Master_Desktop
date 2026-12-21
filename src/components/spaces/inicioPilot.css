@@ -75,10 +75,9 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding-bottom: 14px;
-  border-bottom: 1px solid var(--studio-line);
+  justify-content: flex-end;
+  gap: 10px;
+  padding-bottom: 4px;
 }
 
 .rc8-inicio-pilot .rc8-section-eyebrow {
@@ -299,11 +298,13 @@
 
 /* Spans */
 .rc8-inicio-pilot .rc8-span-7 { grid-column: span 7; }
+.rc8-inicio-pilot .rc8-span-6 { grid-column: span 6; }
 .rc8-inicio-pilot .rc8-span-5 { grid-column: span 5; }
 .rc8-inicio-pilot .rc8-span-4 { grid-column: span 4; }
 
-@media (max-width: 1120px) {
+@media (max-width: 980px) {
   .rc8-inicio-pilot .rc8-span-7,
+  .rc8-inicio-pilot .rc8-span-6,
   .rc8-inicio-pilot .rc8-span-5 {
     grid-column: span 12;
   }
@@ -361,35 +362,28 @@
 
 .rc8-inicio-pilot .rc8-episode-brand {
   position: absolute;
-  top: 44px;
-  right: 22px;
+  top: 50%;
+  right: 24px;
+  transform: translateY(-50%);
   display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 6px;
-  opacity: 0.9;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.94;
   pointer-events: none;
   z-index: 1;
 }
 
 .rc8-inicio-pilot .rc8-episode-brand img {
-  width: 64px;
-  height: 64px;
+  width: 108px;
+  height: 108px;
   object-fit: contain;
-  border-radius: 14px;
-}
-
-.rc8-inicio-pilot .rc8-episode-brand span {
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.14em;
-  color: rgba(245, 246, 250, 0.55);
+  border-radius: 16px;
 }
 
 .rc8-inicio-pilot .rc8-episode-body {
   position: relative;
   z-index: 2;
-  max-width: calc(100% - 88px);
+  max-width: calc(100% - 132px);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -398,7 +392,7 @@
 
 .rc8-inicio-pilot .rc8-episode-body h2 {
   font-family: var(--studio-display);
-  font-size: clamp(26px, 2.8vw, 38px);
+  font-size: clamp(28px, 3.1vw, 40px);
   font-weight: 700;
   line-height: 1.08;
   letter-spacing: -0.035em;

@@ -27,6 +27,7 @@ interface HeaderProps {
   episodeNumber: number;
   episodeTitle?: string;
   collapsed?: boolean;
+  railForced?: boolean;
   onCollapse?: () => void;
   density?: 'balanced' | 'compact';
   onToggleDensity?: () => void;
@@ -51,6 +52,7 @@ export const Header: React.FC<HeaderProps> = ({
   episodeNumber,
   episodeTitle,
   collapsed = false,
+  railForced = false,
   onCollapse = () => {},
   density = 'balanced',
   onToggleDensity,
@@ -124,9 +126,22 @@ export const Header: React.FC<HeaderProps> = ({
           <button
             type="button"
             className="work-collapse"
-            onClick={onCollapse}
-            aria-label={collapsed ? 'Expandir navegación' : 'Contraer navegación'}
-            title={collapsed ? 'Expandir navegación' : 'Contraer navegación'}
+            disabled={railForced}
+            onClick={() => { if (!railForced) onCollapse(); }}
+            aria-label={
+              railForced
+                ? 'Navegación contraída automáticamente en este espacio o ancho'
+                : collapsed
+                ? 'Expandir navegación'
+                : 'Contraer navegación'
+            }
+            title={
+              railForced
+                ? 'Navegación contraída automáticamente para maximizar el área de trabajo'
+                : collapsed
+                ? 'Expandir navegación'
+                : 'Contraer navegación'
+            }
           >
             {collapsed ? (
               <PanelLeftOpen size={18} aria-hidden="true" />
@@ -146,7 +161,7 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
 
         <div className="work-top-actions">
-          {onToggleDensity && activeSpace !== 'en-vivo' && (
+          {onToggleDensity && activeSpace === 'inicio' && (
             <button
               type="button"
               className="v9-density-control"
