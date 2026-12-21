@@ -29,3 +29,15 @@ test('Piloto Inicio conserva semántica RC.7 de isReady y no introduce rótulos 
   assert.ok(tsx.includes('OBSSettingsTab'), 'Debe mantener accesible OBSSettingsTab');
   assert.ok(tsx.includes('RecoveryCenter'), 'Debe mantener accesible RecoveryCenter');
 });
+
+test('Piloto Inicio R3: Despejar gráficas único, etiquetas precisas y subpestañas fuera de .rc8-inicio-pilot', () => {
+  const tsx = fs.readFileSync(tsxPath, 'utf8');
+  const clearMatches = tsx.match(/Despejar gráficas/g) || [];
+  assert.equal(clearMatches.length, 1, 'Despejar gráficas no debe duplicarse');
+  assert.ok(tsx.includes('Episodios en Biblioteca'), 'El botón hacia Biblioteca debe rotular el destino con precisión');
+  assert.doesNotMatch(tsx, /sincronizado con overlay/, 'No debe afirmar sincronización confirmada sin evidencia');
+  assert.ok(
+    tsx.includes('Subpestañas secundarias fuera de .rc8-inicio-pilot'),
+    'PerformanceTab, OBSSettingsTab y RecoveryCenter deben renderizarse fuera de .rc8-inicio-pilot',
+  );
+});
