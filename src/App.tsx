@@ -1130,6 +1130,7 @@ export default function App() {
             customComponents={publishedCustomComponents}
             countdown={countdown}
             components={publishedComponents}
+            productionProfile={productionProfile}
             onNavigate={setActiveSpace}
             onStartCountdown={handleStartCountdown}
             onPauseCountdown={handlePauseCountdown}
