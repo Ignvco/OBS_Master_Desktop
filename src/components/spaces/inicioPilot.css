@@ -64,10 +64,10 @@
 .rc8-inicio-pilot .rc8-inicio-inner {
   max-width: 1360px;
   margin: 0 auto;
-  padding: 16px 24px 28px;
+  padding: 10px 20px 24px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 10px;
 }
 
 /* Top bar with section label & 4-subtab segmented selector */
@@ -251,7 +251,7 @@
 .rc8-inicio-pilot .rc8-bento-grid {
   display: grid;
   grid-template-columns: repeat(12, minmax(0, 1fr));
-  gap: 14px;
+  gap: 12px;
 }
 
 .rc8-inicio-pilot .rc8-card {
@@ -259,10 +259,10 @@
   border: 1px solid var(--studio-line);
   border-radius: var(--studio-r-card);
   box-shadow: var(--studio-card-shadow);
-  padding: 18px 20px;
+  padding: 14px 16px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 10px;
   min-width: 0;
 }
 
@@ -332,7 +332,7 @@
     linear-gradient(135deg, #282b36, #1c1f28);
   border-radius: 24px;
   justify-content: space-between;
-  min-height: 214px;
+  min-height: 196px;
 }
 
 .rc8-inicio-pilot .rc8-episode-top {
@@ -488,11 +488,11 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  min-height: 30px;
+  min-height: 26px;
   font-size: 13px;
   color: var(--studio-muted);
   border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-  padding: 4px 0;
+  padding: 2px 0;
 }
 
 .rc8-inicio-pilot .rc8-stat-row:last-child {
@@ -559,7 +559,7 @@
 /* Card 3: Readiness / Preparation */
 .rc8-inicio-pilot .rc8-big-metric {
   font-family: var(--studio-display);
-  font-size: 38px;
+  font-size: 34px;
   font-weight: 650;
   line-height: 1.05;
   letter-spacing: -0.04em;
@@ -605,7 +605,7 @@
 /* Card 4: Countdown */
 .rc8-inicio-pilot .rc8-clock-display {
   font-family: var(--studio-mono);
-  font-size: 40px;
+  font-size: 34px;
   font-weight: 700;
   line-height: 1.05;
   letter-spacing: -0.03em;
