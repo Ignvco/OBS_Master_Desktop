@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { matchingLiveSources, listBindableSources, liveBindingReport } from '../../utils/liveSources';
+import { LiveGraphicsCatalog } from './LiveGraphicsCatalog';
+import type { GraphicIntent } from '../../utils/liveCatalog';
+import { listBindableSources, liveBindingReport } from '../../utils/liveSources';
 import { 
   EpisodeData, 
   OBSStatus, 
@@ -47,7 +49,7 @@ interface BroadcastControlSpaceProps {
   onSetPreviewScene: (sceneName: string) => void;
   onSetProgramScene: (sceneName: string) => void;
   onExecuteTransition: (transitionType?: string) => void;
-  onToggleComponentVisibility: (type: string, sourceName?: string) => void;
+  onToggleComponentVisibility: (type: string, sourceName: string, intent: GraphicIntent) => void;
   onHideAllComponents: () => Promise<EmergencyClearReport>;
   onReplayGraphic:(id:string,sourceName?:string)=>void;
   onEditGraphic:(id:string)=>void;
@@ -60,6 +62,7 @@ interface BroadcastControlSpaceProps {
 
 export const BroadcastControlSpace: React.FC<BroadcastControlSpaceProps> = ({
   episode,
+  countdown,
   obsStatus,
   components,
   customComponents,
@@ -96,17 +99,13 @@ export const BroadcastControlSpace: React.FC<BroadcastControlSpaceProps> = ({
     try { return JSON.parse(localStorage.getItem('stdq_live_source_links_v1') || '{}'); }
     catch { return {}; }
   });
-  const [editLinks, setEditLinks] = useState(false);
-  const [creatingSource,setCreatingSource]=useState<string|null>(null);
   const [selectedTransition, setSelectedTransition] = useState('');
-  const [detailGraphic,setDetailGraphic]=useState<string|null>(null);
   const program = obsStatus.scenes.find(scene => scene.name === obsStatus.currentProgramScene);
   const programSources = program?.sources || [];
   const bindableSources = listBindableSources(programSources);
   const availableTransitions = obsStatus.availableTransitions || [];
   const report=liveBindingReport(programSources,[...Object.values(components),...Object.values(customComponents)],
     config=>config.instanceId?(config.obsSourceLinks?.[obsStatus.currentProgramScene]||''):(links[`${obsStatus.currentProgramScene}::${config.type}`]||''));
-  const [showOnlyLinked,setShowOnlyLinked]=useState(false);
 
   const activeTransition = availableTransitions.includes(selectedTransition) ? selectedTransition
     : availableTransitions.includes(obsStatus.currentTransitionName || '') ? obsStatus.currentTransitionName!
@@ -187,22 +186,22 @@ export const BroadcastControlSpace: React.FC<BroadcastControlSpaceProps> = ({
     });
   };
 
-  const componentLabels: { type: ComponentType; label: string; icon: string }[] = [
-    { type: 'lower-third', label: 'Lower Third', icon: '👤' },
-    { type: 'banner', label: 'Banner Frase', icon: '💬' },
-    { type: 'question', label: 'Pregunta', icon: '❓' },
-    { type: 'chapter', label: 'Capítulo', icon: '🏷️' },
-    { type: 'section', label: 'Sección', icon: '📌' },
-    { type: 'quote', label: 'Cita', icon: '📜' },
-    { type: 'scripture', label: 'Versículo', icon: '📖' },
-    { type: 'social-pill', label: 'Social Pill', icon: '💊' },
-    { type: 'social', label: 'Redes Box', icon: '📱' },
-    { type: 'logo-bug', label: 'Mosca Logo', icon: '✨' },
-    { type: 'ticker', label: 'Ticker Info', icon: '🔴' },
-    { type: 'editorial', label: 'Editorial', icon: '📰' },
-    { type: 'waiting', label: 'Pantalla Espera', icon: '⏳' },
-    { type: 'break', label: 'Pantalla Pausa', icon: '☕' },
-    { type: 'outro', label: 'Pantalla Cierre', icon: '🎬' },
+  const componentLabels: { type: ComponentType; label: string }[] = [
+    { type: 'lower-third', label: 'Lower Third' },
+    { type: 'banner', label: 'Banner Frase' },
+    { type: 'question', label: 'Pregunta' },
+    { type: 'chapter', label: 'Capítulo' },
+    { type: 'section', label: 'Sección' },
+    { type: 'quote', label: 'Cita' },
+    { type: 'scripture', label: 'Versículo' },
+    { type: 'social-pill', label: 'Social Pill' },
+    { type: 'social', label: 'Redes Box' },
+    { type: 'logo-bug', label: 'Mosca Logo' },
+    { type: 'ticker', label: 'Ticker Info' },
+    { type: 'editorial', label: 'Editorial' },
+    { type: 'waiting', label: 'Pantalla Espera' },
+    { type: 'break', label: 'Pantalla Pausa' },
+    { type: 'outro', label: 'Pantalla Cierre' },
   ];
 
   const handleSceneSelect = (sceneName: string) => {
@@ -225,10 +224,10 @@ export const BroadcastControlSpace: React.FC<BroadcastControlSpaceProps> = ({
   const signal = !connected ? 'Sin conexión' : obsStatus.isSimulated ? 'Simulación' : 'Conectado';
   const direct = connected && !studioMode;
   const linkedGraphics = [...Object.values(components), ...Object.values(customComponents)];
-  const visibleGraphics = connected && program ? linkedGraphics.filter(config => {
-    const matches = matchingLiveSources(programSources, config, config.type, linkedSource(config));
-    return config.visibleInOBS && matches.length === 1 && matches[0].enabled && matches[0].type === 'browser_source';
-  }) : [];
+  const catalog = [
+    ...componentLabels.map(({type,label})=>({id:type as string,label,config:components[type]})),
+    ...Object.entries(customComponents).map(([id,config])=>({id,label:config.name,config})),
+  ].filter(item=>!!item.config).map(item=>({...item,linked:linkedSource(item.config)}));
 
   return (
     <div className="om07-live">
@@ -384,98 +383,13 @@ export const BroadcastControlSpace: React.FC<BroadcastControlSpaceProps> = ({
             <span>Verifica la señal en el monitor de OBS.</span>
           </div>
         </div>
-        <section className="om07-panel om07-catalog" aria-label="Gráficas del programa">
-          <div className="om07-catalog-head">
-            <h2>Gráficas del programa</h2>
-            <button type="button" onClick={() => setEditLinks(!editLinks)} aria-expanded={editLinks}>
-              {editLinks ? 'Cerrar vínculos' : 'Vincular fuentes OBS'}
-            </button>
-          </div>
-          <div className="om07-tally" role="status">
-            <strong>En Program</strong>
-            {!connected || !program ? 'Visibilidad desconocida' : pendingComponents.length
-              ? `Actualizando · ${pendingComponents.length} en curso`
-              : visibleGraphics.map(g => g.name).join(' · ') || 'Sin gráficas visibles'}
-          </div>
-          {connected && program && <div className="live-connection-summary" role="status" aria-live="polite">
-            <span><strong>{report.verified}</strong> detectadas</span>
-            <span><strong>{report.live}</strong> fuentes visibles</span>
-            <span className={report.missing?'text-amber-300':''}><strong>{report.missing}</strong> sin vincular</span>
-            {report.ambiguous>0&&<span className="text-rose-300"><strong>{report.ambiguous}</strong> ambiguas</span>}
-            <label><input type="checkbox" checked={showOnlyLinked} onChange={e=>setShowOnlyLinked(e.target.checked)}/> Solo detectadas</label>
-          </div>}
-          <div className="om07-tiles">
-            {[...componentLabels, ...Object.values(customComponents).map(config=>({type:config.instanceId!,label:config.name,icon:'✦'}))].map((c) => {
-              const config = customComponents[c.type] || components[c.type as ComponentType];
-              if (!config) return null;
-              if(connected && program && showOnlyLinked && matchingLiveSources(programSources,config,config.type,linkedSource(config)).length!==1)return null;
-              const linked = linkedSource(config);
-              // Custom graphics MUST be explicitly linked to the browser source with their own URL.
-              const matches = matchingLiveSources(programSources, config, config.type, linked);
-              const source = matches.length === 1 && matches[0].type === 'browser_source' ? matches[0] : null;
-              const pending = pendingComponents.includes(c.type);
-              const unavailable = !obsStatus.connected || !program || !source;
-              const isLive = obsStatus.connected && !!config.visibleInOBS && !!source?.enabled;
-              const status = !obsStatus.connected ? 'OBS DESCONECTADO'
-                : !program ? 'SIN ESCENA PROGRAM'
-                : !source ? matches.length > 1 ? 'VÍNCULO AMBIGUO' : 'FUENTE NO VINCULADA'
-                : pending ? 'APLICANDO…'
-                : isLive ? 'VISIBLE EN PROGRAM'
-                : config.visibleInOBS && !source.enabled ? 'FUENTE OBS DESACTIVADA'
-                : 'OCULTO';
-              return (
-                <div key={c.type} className="min-w-0">
-                  <button
-                    type="button"
-                    disabled={unavailable || pending || transitionPending || scenePending}
-                    onClick={() => onToggleComponentVisibility(c.type, linked || source?.name)}
-                    title={source ? `${source.name} · ${obsStatus.currentProgramScene}` : 'Vincula esta gráfica con una fuente de navegador de la escena Program'}
-                    className={`w-full flex flex-col justify-between min-h-[100px] p-3 rounded-xl border text-left transition-all disabled:opacity-50 disabled:cursor-not-allowed ${
-                      isLive ? 'bg-rose-500/15 border-rose-500/50 text-white shadow-lg shadow-rose-500/15'
-                      : 'bg-white/[0.02] border-white/5 hover:border-white/15 text-slate-300'
-                    }`}
-                  >
-                    <span className="flex justify-between items-center w-full"><span className="text-base" aria-hidden="true">{c.icon}</span>
-                    <span className={`w-2.5 h-2.5 rounded-full ${isLive ? 'bg-rose-500' : unavailable ? 'bg-amber-400' : 'bg-slate-700'}`} /></span>
-                    <span className="text-xs font-bold text-white leading-tight mt-2">{c.label}</span>
-                    <span className="text-[10px] text-slate-400 mt-1">{status}</span>
-                  </button>
-                  <div className="live-graphic-actions">
-                    <button type="button" onClick={()=>onEditGraphic(c.type)} title="Abrir esta gráfica en Content Studio">Editar</button>
-                    <button type="button" onClick={()=>setDetailGraphic(old=>old===c.type?null:c.type)} aria-expanded={detailGraphic===c.type}>Detalles</button>
-                    <button type="button" disabled={!isLive||pending} title="Reproducir la animación publicada sin cambiar su diseño" onClick={()=>onReplayGraphic(c.type,linked||source?.name)}>↻ Motion</button>
-                  </div>
-                  {detailGraphic===c.type && <div className="live-graphic-details">
-                    <div><span>Animación</span><strong>{config.animation.preset}</strong></div>
-                    <div><span>Entrada / Salida</span><strong>{config.animation.entryDurationMs} / {config.animation.exitDurationMs} ms</strong></div>
-                    <div><span>Capas libres</span><strong>{config.layers?.length??0}</strong></div>
-                    <div><span>Fuente OBS</span><strong className="break-all">{source?.name||'Sin vínculo válido'}</strong></div>
-                  </div>}
-                  {config.instanceId && !linked && !source && obsStatus.connected && program && <button type="button" disabled={!!creatingSource} className="text-[10px] w-full mt-1 py-2 border border-orange-400/30 rounded-lg text-orange-200 bg-orange-400/10 hover:bg-orange-400/20 disabled:opacity-40"
-                    onClick={async()=>{
-                      if(!window.confirm(`¿Crear una fuente Browser Source para «${config.name}» en la escena «${program.name}»? La fuente quedará DESACTIVADA.`))return;
-                      setCreatingSource(config.instanceId!);
-                      try{const source=await onCreateCustomSource(config.instanceId!,program.name);changeLink(config.instanceId!,source);}
-                      catch(err){window.alert(err instanceof Error?err.message:'No se pudo crear la fuente.');}
-                      finally{setCreatingSource(null);}
-                    }}>{creatingSource===config.instanceId?'Creando fuente…':'Crear fuente OBS'}</button>}
-                  {editLinks && <select
-                    aria-label={`Fuente OBS para ${c.label}`}
-                    className="w-full mt-1 bg-slate-900 border border-white/20 rounded-lg text-[11px] p-2 text-white"
-                    value={linked || ''}
-                    onChange={event => changeLink(c.type, event.target.value)}
-                    disabled={!program || pending}
-                  >
-                    <option value="">Detección automática por URL OBS</option>
-                    {linked && !bindableSources.some(item => item.name === linked) && <option value={linked} disabled>Vínculo perdido: {linked}</option>}
-                    {bindableSources.map(item => <option key={item.id} value={item.name}>{item.name}</option>)}
-                  </select>}
-                </div>
-              );
-            })}
-          </div>
-          {editLinks && <p className="text-xs text-amber-200">Si una gráfica aparece como «Fuente no vinculada», agrégala como fuente de navegador a la escena de OBS o selecciona su nombre exacto. Los vínculos se guardan localmente por escena.</p>}
-        </section>
+        <LiveGraphicsCatalog items={catalog} sources={bindableSources} countdown={countdown}
+          scene={connected ? program?.name : undefined} connected={connected}
+          pending={pendingComponents} locked={sceneBusy || emergencyClearBusy || !!pendingTransitionIntent}
+          onToggle={onToggleComponentVisibility} onEdit={onEditGraphic} onReplay={onReplayGraphic}
+          onLink={changeLink}
+          onCreate={async(id,scene)=>changeLink(id,await onCreateCustomSource(id,scene))}
+        />
       </div>
       <div className="om07-feedback" role="status" aria-live="polite">{liveFeedback}</div>
 

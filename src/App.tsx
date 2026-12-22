@@ -52,6 +52,7 @@ const BroadcastOverlayRenderer = lazy(() =>
   import('./components/overlays/BroadcastOverlayRenderer').then((m) => ({ default: m.BroadcastOverlayRenderer })),
 );
 import { matchingLiveSources } from './utils/liveSources';
+import { intentMatches, type GraphicIntent } from './utils/liveCatalog';
 import {addCustomGraphic,createCustomGraphic,createBlankGraphic,removeCustomGraphic,isCustomRegistry,CUSTOM_ID_PATTERN,matchesCustomOverlayUrl,customOverlayPath,defaultCustomSourceName} from './utils/componentRegistry';
 
 export default function App() {
@@ -379,7 +380,7 @@ export default function App() {
 
   // Handlers for components & OBS
   /** A graphic is ON AIR only after its real OBS source and bridge respond. */
-  const handleToggleComponentVisibility = async (type: ComponentType | string, selectedSource?: string) => {
+  const handleToggleComponentVisibility = async (type: ComponentType | string, selectedSource?: string, intent?: GraphicIntent) => {
     if (pendingLive.current.has(type)) return;
     if (publishClearCoordinator.current.isClearInFlight()) {
       showToast('warning', 'Despeje de emergencia en curso', 'Espera a que finalice el despeje antes de cambiar visibilidad.');
@@ -409,7 +410,22 @@ export default function App() {
       if (publishClearCoordinator.current.getClearEpoch() !== clearEpochAtStart || publishClearCoordinator.current.isClearInFlight()) {
         throw new Error('Operación cancelada por despeje de emergencia en curso.');
       }
+      if (intent && isCustom) {
+        // Browser URL lookup yielded control. Reject a changed scene, binding or publication.
+        const latest = obsService.getStatus();
+        const program = latest.scenes.find(s => s.name === latest.currentProgramScene);
+        const current = matchingLiveSources(program?.sources ?? [], comp, comp.type, selectedSource);
+        if (!latest.connected || program?.name !== scene.name || current.length !== 1 ||
+            current[0].id !== source.id || current[0].enabled !== source.enabled ||
+            publishedCustomRef.current[type] !== comp) {
+          throw new Error('El estado cambió durante la verificación. Revisa la gráfica antes de continuar.');
+        }
+      }
       const willBeVisible = !(comp.visibleInOBS && source.enabled);
+      // A stale Retirar click must never show a graphic or operate on another scene.
+      if (intent && !intentMatches(intent, scene.name, comp.visibleInOBS && source.enabled)) {
+        throw new Error('Program o la visibilidad cambió. Revisa la gráfica antes de continuar.');
+      }
       const updatedConfig = { ...comp, visibleInOBS: willBeVisible, updatedAt: new Date().toISOString() };
       const updated = isCustom
         ? addCustomGraphic(publishedCustomRef.current, updatedConfig)
