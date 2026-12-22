@@ -154,7 +154,7 @@ export default function App() {
   const [scenePending, setScenePending] = useState(false);
   const sceneBusy = useRef(false);
   const transitionBusy = useRef(false);
-  const [liveFeedback, setLiveFeedback] = useState('Conecta OBS y prepara una escena para comenzar.');
+  const [liveFeedback, setLiveFeedback] = useState('');
   const [componentSaveStatus, setComponentSaveStatus] = useState<'saved'|'saving'|'error'>('saved');
   const componentRevision = useRef(0);
   const componentsRef = useRef(components);
