@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   AlertTriangle, ArrowDown, ArrowUp, CheckCircle2, ClipboardCheck, Clock, Copy, Edit3,
   Layers, Plus, Save, ShieldAlert, Timer, Trash2, X
@@ -43,6 +43,11 @@ export const PreflightRundownSpace:React.FC<Props> = ({
   const [tab,setTab]=useState<'rundown'|'diagnostics'|'prompts'>('rundown');
   const [expandedActions,setExpandedActions]=useState<string|null>(null);
   const [editing,setEditing]=useState<RundownBlock|null>(null);
+  const [blockError,setBlockError]=useState('');
+  const openBlockEditor=(block:RundownBlock)=>{
+    setBlockError('');
+    setEditing(block);
+  };
   const [editEditorial,setEditEditorial]=useState(false);
   const [draft,setDraft]=useState<EditorialDraft>(()=>cloneEditorial(episode));
   const [pending,setPending]=useState(false);
@@ -77,24 +82,42 @@ export const PreflightRundownSpace:React.FC<Props> = ({
   const saveBlocks=(blocks:RundownBlock[], time=start)=>onUpdateEpisode(updateRundown(episode,blocks,time));
   const addBlock=()=>{
     const value:RundownBlock={id:newId(),order:ordered.length+1,timePlanned:'00:00:00',title:'Nuevo segmento',presenter:'',durationSeconds:300,obsSceneTarget:'',graphicComponents:[],notes:'',status:'pending'};
-    setEditing(value);
+    openBlockEditor(value);
   };
   const saveBlock=(event:React.FormEvent)=>{
     event.preventDefault(); if(!editing)return;
     const nextTitle=editing.title.trim();
-    if(!nextTitle||!Number.isFinite(editing.durationSeconds)||editing.durationSeconds<=0||editing.durationSeconds>14400){setFeedback('Revisa título y duración (1 a 14.400 segundos).');return;}
-    if(!editing.obsSceneTarget.trim()){setFeedback('Selecciona la escena de OBS; no se aceptan escenas vacías.');return;}
+    if(!nextTitle||!Number.isFinite(editing.durationSeconds)||editing.durationSeconds<=0||editing.durationSeconds>14400){setBlockError('Revisa título y duración (1 a 14.400 segundos).');return;}
+    if(!editing.obsSceneTarget.trim()){setBlockError('Selecciona la escena de OBS; no se aceptan escenas vacías.');return;}
     const exists=episode.rundown.some(b=>b.id===editing.id);
     saveBlocks(exists?episode.rundown.map(b=>b.id===editing.id?{...editing,title:nextTitle}:b):[...episode.rundown,{...editing,title:nextTitle}]);
     setEditing(null); setFeedback(`Bloque «${nextTitle}» guardado. Horarios recalculados.`);
   };
   const changeStatus=(id:string,status:RundownBlock['status'])=>saveBlocks(markBlockStatus(episode.rundown,id,status));
+  // A scene reply may arrive after editorial edits or after leaving Preparación.
+  const committedEpisode=useRef<EpisodeData|null>(null);
+  useLayoutEffect(()=>{
+    committedEpisode.current=episode;
+    return ()=>{committedEpisode.current=null;};
+  },[episode]);
+
+  const applySceneStatus=(requested:RundownBlock,status:'preview'|'on-air')=>{
+    const current=committedEpisode.current;
+    if(!current || current.id!==episode.id)return false;
+    const target=current.rundown.find(b=>b.id===requested.id);
+    if(!target || target.obsSceneTarget!==requested.obsSceneTarget || target.status!==requested.status){
+      setFeedback('OBS confirmó la escena, pero el bloque cambió. Revisa la escaleta.');
+      return false;
+    }
+    onUpdateEpisode(updateRundown(current,markBlockStatus(current.rundown,target.id,status)));
+    return true;
+  };
   const goPreview=async(block:RundownBlock)=>{
     if(busy.current)return;
     if(!liveConnected||!obsStatus.studioMode||!sceneNames.includes(block.obsSceneTarget)){setFeedback('No se puede preparar Preview: conecta OBS, habilita Modo Estudio y verifica la escena.');return;}
     busy.current=true;setPending(true);
     try {if(await onSetPreviewScene(block.obsSceneTarget)){
-      saveBlocks(markBlockStatus(episode.rundown,block.id,'preview'));
+      if(!applySceneStatus(block,'preview'))return;
       setFeedback(`Escena «${block.obsSceneTarget}» preparada en Preview. Ninguna gráfica se ha activado.`);
     } else setFeedback('OBS no confirmó el cambio de Preview.');}
     finally {busy.current=false;setPending(false);}
@@ -104,7 +127,7 @@ export const PreflightRundownSpace:React.FC<Props> = ({
     if(!window.confirm(`¿Enviar «${block.obsSceneTarget}» a PROGRAM?\nEsto cambiará la señal real de OBS. Las gráficas previstas NO se activarán automáticamente.`))return;
     busy.current=true;setPending(true);
     try{if(await onSetProgramScene(block.obsSceneTarget)){
-      saveBlocks(markBlockStatus(episode.rundown,block.id,'on-air'));
+      if(!applySceneStatus(block,'on-air'))return;
       setFeedback(`Escena «${block.obsSceneTarget}» confirmada por OBS. Bloque ${block.order} marcado al aire.`);
     }else setFeedback('OBS no confirmó el cambio o Modo Protegido impidió la operación.');}
     finally{busy.current=false;setPending(false);}
@@ -191,7 +214,7 @@ export const PreflightRundownSpace:React.FC<Props> = ({
                 {liveConnected&&obsStatus.currentProgramScene===block.obsSceneTarget&&<small className="text-[11px] text-rose-300">Coincide con Program</small>}
               </div>
               <div className="om06b-row-actions">
-                <button type="button" disabled={pending} className="om06b-btn-secondary" onClick={()=>setEditing(block)}><Edit3 className="w-3.5 h-3.5"/>Editar</button>
+                <button type="button" disabled={pending} className="om06b-btn-secondary" onClick={()=>openBlockEditor(block)}><Edit3 className="w-3.5 h-3.5"/>Editar</button>
                 <button type="button" className="om06b-btn-secondary" aria-expanded={isExpanded} onClick={()=>setExpandedActions(x=>x===block.id?null:block.id)}>{isExpanded?'Menos':'Detalles'}</button>
                 <button type="button" className="om06b-btn-secondary" aria-pressed={block.status==='completed'} onClick={()=>changeStatus(block.id,block.status==='completed'?'pending':'completed')}>{block.status==='completed'?'Reabrir':'Completar'}</button>
               </div>
@@ -271,7 +294,7 @@ export const PreflightRundownSpace:React.FC<Props> = ({
     {editing&&(() => {
       const isExistingBlock = episode.rundown.some(b=>b.id===editing.id);
       const modalTitle = isExistingBlock ? 'Editar bloque' : 'Añadir bloque';
-      return <div role="dialog" aria-modal="true" aria-label={modalTitle} className="om06c-dialog-backdrop"><form onSubmit={saveBlock} className="om06c-dialog max-w-xl"><div className="flex justify-between items-center"><h3 className="text-base font-semibold text-white">{modalTitle}</h3><button type="button" className="om06b-btn-secondary" onClick={()=>setEditing(null)} aria-label="Cerrar"><X className="w-4 h-4"/></button></div>
+      return <div role="dialog" aria-modal="true" aria-label={modalTitle} className="om06c-dialog-backdrop"><form onChange={()=>setBlockError('')} onSubmit={saveBlock} className="om06c-dialog max-w-xl"><div className="flex justify-between items-center"><h3 className="text-base font-semibold text-white">{modalTitle}</h3><button type="button" className="om06b-btn-secondary" onClick={()=>setEditing(null)} aria-label="Cerrar"><X className="w-4 h-4"/></button></div>
       <label className="block text-xs text-[#aeb4c1]">Título<input className="om06c-field mt-1" value={editing.title} maxLength={200} required onChange={e=>setEditing({...editing,title:e.target.value})}/></label>
       <div className="grid grid-cols-2 gap-3"><label className="text-xs text-[#aeb4c1]">Conductor<input className="om06c-field mt-1" value={editing.presenter} onChange={e=>setEditing({...editing,presenter:e.target.value})}/></label><label className="text-xs text-[#aeb4c1]">Duración (segundos)<input className="om06c-field mt-1" type="number" min={1} max={14400} required value={editing.durationSeconds} onChange={e=>setEditing({...editing,durationSeconds:Number(e.target.value)})}/></label></div>
       <label className="block text-xs text-[#aeb4c1]">Escena en OBS{liveConnected?<select className="om06c-field mt-1" value={editing.obsSceneTarget} onChange={e=>setEditing({...editing,obsSceneTarget:e.target.value})}><option value="">Selecciona escena</option>{!sceneNames.includes(editing.obsSceneTarget)&&editing.obsSceneTarget&&<option value={editing.obsSceneTarget}>{editing.obsSceneTarget} (no detectada)</option>}{sceneNames.map(name=><option key={name} value={name}>{name}</option>)}</select>:<input className="om06c-field mt-1" placeholder="Nombre exacto de escena" value={editing.obsSceneTarget} onChange={e=>setEditing({...editing,obsSceneTarget:e.target.value})}/>}<span className="block text-[11px] text-slate-400 mt-1">Con OBS conectado selecciona una escena real; desconectado puedes planificar su nombre y verificarlo más tarde.</span></label>
@@ -283,7 +306,7 @@ export const PreflightRundownSpace:React.FC<Props> = ({
         <input type="checkbox" className="accent-[#245fce]" checked={(editing.customGraphicIds||[]).includes(g.instanceId!)} onChange={e=>setEditing({...editing,customGraphicIds:e.target.checked?[...(editing.customGraphicIds||[]),g.instanceId!]:(editing.customGraphicIds||[]).filter(id=>id!==g.instanceId)})}/>{g.name}
       </label>)}</div></div>}
       </div>
-      <div role="status" className="text-xs text-amber-200">{feedback}</div>
+      <div role="status" className="text-xs text-amber-200">{blockError}</div>
       <div className="om06c-dialog-footer"><button type="button" className="om06b-btn-secondary" onClick={()=>setEditing(null)}>Cancelar</button><button type="submit" className="om06b-btn-primary">Guardar bloque</button></div>
     </form></div>;
     })()}
