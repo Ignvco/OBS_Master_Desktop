@@ -929,7 +929,7 @@ export default function App() {
       setLiveFeedback(`Program: escena «${sceneName}» confirmada por OBS.`);
       return true;
     } catch (err: any) {
-      showToast('error', 'No cambió la escena', err.message);
+      showToast('error', 'Program sin confirmar', err.message);
       setLiveFeedback(`Error al enviar escena: ${err.message}`);
       return false;
     } finally { sceneBusy.current = false; setScenePending(false); }
@@ -943,7 +943,7 @@ export default function App() {
       setLiveFeedback(`Preview: «${sceneName}» preparado.`);
       return true;
     } catch (err: any) {
-      showToast('error', 'No se preparó Preview', err.message);
+      showToast('error', 'Preview sin confirmar', err.message);
       setLiveFeedback(`Error de Preview: ${err.message}`);
       return false;
     } finally { sceneBusy.current = false; setScenePending(false); }
