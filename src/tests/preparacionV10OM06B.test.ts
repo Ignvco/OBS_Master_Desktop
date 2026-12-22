@@ -25,3 +25,11 @@ test('OM-06B PreflightRundownSpace preserva semántica Sin validar, Detalles por
   assert.ok(tsx.includes('aria-label="Acciones editoriales del bloque"'), 'Debe agrupar acciones editoriales por separado');
   assert.ok(tsx.includes('aria-label="Acciones de emisión del bloque"'), 'Debe agrupar acciones de emisión por separado');
 });
+
+test('OM-06C Pre-vuelo, Guía editorial y formularios diferencian Añadir/Editar bloque y preservan confirmaciones', () => {
+  const tsx = fs.readFileSync(tsxPath, 'utf8');
+  assert.ok(tsx.includes("const modalTitle = isExistingBlock ? 'Editar bloque' : 'Añadir bloque';"), 'Debe diferenciar Añadir bloque de Editar bloque en título y aria-label');
+  assert.ok(tsx.includes('aria-label={modalTitle}'), 'El diálogo debe usar aria-label diferenciado');
+  assert.ok(tsx.includes('confirmación humana'), 'Pre-vuelo debe distinguir confirmación humana');
+  assert.ok(tsx.includes('Detecciones de OBS (no certificaciones)'), 'Debe mantener aviso de no certificación en detecciones OBS');
+});
