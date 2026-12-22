@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { LiveRunTools } from './LiveRunTools';
 import { LiveGraphicsCatalog } from './LiveGraphicsCatalog';
 import type { GraphicIntent } from '../../utils/liveCatalog';
 import { listBindableSources, liveBindingReport } from '../../utils/liveSources';
@@ -93,6 +94,7 @@ export const BroadcastControlSpace: React.FC<BroadcastControlSpaceProps> = ({
   onReplayGraphic,
   onEditGraphic,
   onToggleStudioMode,
+  onStartCountdown, onPauseCountdown, onResetCountdown,
 }) => {
   // Links belong to a specific OBS scene; never map a graphic to the webcam by accident.
   const [links, setLinks] = useState<Record<string, string>>(() => {
@@ -238,6 +240,7 @@ export const BroadcastControlSpace: React.FC<BroadcastControlSpaceProps> = ({
           <p>Episodio {episode.number} · {episode.title}</p>
         </div>
         <div className="om07-tools">
+          <LiveRunTools blocks={episode.rundown} clock={countdown} start={onStartCountdown} pause={onPauseCountdown} reset={onResetCountdown} />
           <button type="button" disabled={!connected || sceneBusy} aria-pressed={studioMode}
             onClick={onToggleStudioMode}>
             Modo Estudio {studioMode ? 'ON' : 'OFF'}<span aria-hidden="true" className="om07-switch" />
