@@ -89,7 +89,7 @@ export class SingleWriterLock {
     this.dataDir = resolve(dataDir);
     this.lockPath = join(this.dataDir, WRITER_LOCK_FILE);
     this.instanceId = options?.instanceId ?? randomUUID();
-    this.version = options?.version ?? '4.2.0-rc.7';
+    this.version = options?.version ?? '4.2.0-rc.8';
     this.port = options?.port ?? null;
     this.startedAt = new Date().toISOString();
   }

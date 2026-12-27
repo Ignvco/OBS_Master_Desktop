@@ -5,6 +5,7 @@
   --studio-font: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
   --studio-display: var(--studio-font);
   --studio-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --workspace-heading: clamp(24px, 2.2vw, 32px);
   --studio-bg: #0d0e11;
   --studio-rail: #111216;
   --studio-surface: #1b1d22;
@@ -462,6 +463,24 @@
 @media (prefers-reduced-motion: reduce) {
   .om05b-shell .work-nav button,
   .om05b-shell .work-top-actions > button {
+    transition: none !important;
+  }
+}
+
+.om05b-shell :is(.rc8-mission-header, .om06b-header, .om07-head, .om09d) h1 {
+  font-family: var(--studio-display);
+  font-size: var(--workspace-heading);
+  font-weight: 700;
+  letter-spacing: -0.035em;
+  line-height: 1.12;
+  color: var(--studio-text);
+}
+.om05b-shell :is(button,a,input,textarea,select,summary,[role=button]):focus-visible {
+  outline: 2px solid var(--ds-focus);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .om05b-shell :is(button,a,input,textarea,select,summary,[role=button]) {
     transition: none !important;
   }
 }

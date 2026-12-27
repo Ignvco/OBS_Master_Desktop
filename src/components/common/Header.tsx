@@ -77,7 +77,7 @@ export const Header: React.FC<HeaderProps> = ({
           className="work-brand"
           onClick={() => onNavigate('inicio')}
           aria-label="OBS MASTER, inicio"
-          title="OBS MASTER V5.0 · 4.2.0-rc.7"
+          title="OBS MASTER V5.0 · 4.2.0-rc.8"
         >
           <span className="work-mark">
             <img src="/assets/stdq-logo-oficial.png" alt="" />

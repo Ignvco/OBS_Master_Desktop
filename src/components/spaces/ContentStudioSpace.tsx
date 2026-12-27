@@ -850,6 +850,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
   return (
     <div ref={shell} data-pane={pane} data-compact={compact} className="om8c stdq-studio-shell flex-1 flex overflow-hidden w-full h-[calc(100vh-4rem)] select-none">
       <style>{studioCss}</style>
+      <h1 className="sr-only">Content Studio</h1>
       {compact && !focusMode && <nav aria-label="Paneles de Content Studio">
         {(['left','canvas','right'] as const).map((id,i)=><button type="button" key={id}
           aria-pressed={pane===id} onClick={()=>{setPane(id);if(id==="canvas")requestAnimationFrame(()=>workspaceRef.current?.scrollIntoView({block:"center"}));}}>{['Gráficas','Lienzo','Inspector'][i]}</button>)}
@@ -976,7 +977,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
           <div className="studio-topbar-primary">
             <div className="flex items-center gap-3 min-w-0">
               <div className="studio-app-mark"><Sparkles size={15}/></div>
-              <div className="min-w-0"><div className="studio-eyebrow">CONTENT STUDIO <span className="mx-1.5 opacity-40">/</span> V4.2</div>
+              <div className="min-w-0"><div className="studio-eyebrow">CONTENT STUDIO</div>
                 <div className="text-sm font-semibold text-white truncate" title={selectedConfig.name}>{selectedConfig.name}</div></div>
               {selectedCustomId && <button type="button" className="studio-subtle-action" onClick={async()=>{
                 const name=await askName('Nombre de esta gráfica independiente',selectedConfig.name);
