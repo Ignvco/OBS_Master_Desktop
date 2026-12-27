@@ -1,3 +1,4 @@
+import {fontChoices,FontAvailability} from './FontAvailability';
 import {TextFitNotice} from './TextFitNotice';
 import {shapePresets} from '../../utils/creativeStyles';
 import {inspectorContext} from '../../utils/inspectorContext';
@@ -141,8 +142,9 @@ export const SmartInspector:React.FC<Props>=({canvas,config,ids,onUpdate,onOpenA
             <TextFitNotice root={canvas} layer={custom} onFit={v=>patch('fontSize',v)}/>
             <label>Familia tipográfica<select className={field} value={custom.fontFamily||''} onChange={e=>patch('fontFamily',e.target.value||undefined)}>
               <option value="">Heredar del lienzo</option>
-              {['Plus Jakarta Sans','Barlow Condensed','Playfair Display','Space Grotesk','JetBrains Mono','sans-serif','serif','monospace'].map(f=><option key={f}>{f}</option>)}
+              {fontChoices.map(f=><option key={f}>{f}</option>)}
             </select></label>
+          <FontAvailability family={custom.fontFamily} weight={custom.fontWeight}/>
             <div className="grid grid-cols-2 gap-2">
               <NumericControl label="Interlineado" value={custom.lineHeight??1.5} min={.6} max={3} step={.05} unit="×" onChange={v=>patch('lineHeight',v)}/>
               <NumericControl label="Espaciado" value={custom.letterSpacing??-0.176} min={-20} max={80} step={.5} onChange={v=>patch('letterSpacing',v)}/>

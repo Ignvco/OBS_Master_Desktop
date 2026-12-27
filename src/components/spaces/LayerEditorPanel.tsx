@@ -1,3 +1,4 @@
+import {fontChoices,FontAvailability} from '../studio/FontAvailability';
 import {useUploadTarget} from '../../hooks/useUploadTarget';
 import React, { useState } from 'react';
 import type { EditorialComponentConfig, GraphicLayer, LayerOverride } from '../../types';
@@ -203,8 +204,9 @@ export const LayerEditorPanel: React.FC<Props> = ({config,readOnly=false,selecte
         <strong className="text-[10px] tracking-wider uppercase text-white">Tipografía · Capa independiente</strong>
         <label><span className={cap}>Familia</span><select className={field} value={chosenCustom.fontFamily||''} onChange={e=>updateCustom({fontFamily:e.target.value||undefined})}>
           <option value="">Heredar del lienzo</option>
-          {['Plus Jakarta Sans','Barlow Condensed','Playfair Display','Space Grotesk','JetBrains Mono','sans-serif','serif','monospace'].map(font=><option key={font}>{font}</option>)}
+          {fontChoices.map(font=><option key={font}>{font}</option>)}
         </select></label>
+          <FontAvailability family={chosenCustom.fontFamily} weight={chosenCustom.fontWeight}/>
         <div className="grid grid-cols-2 gap-2">
           <NumericControl label="Tamaño" value={chosenCustom.fontSize??34} min={8} max={500} onChange={v=>num('fontSize',v)}/>
           <NumericControl label="Tracking" value={chosenCustom.letterSpacing??-0.176} min={-20} max={80} step={.5} onChange={v=>updateCustom({letterSpacing:v})}/>

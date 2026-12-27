@@ -128,6 +128,8 @@ export async function generateAllSboms(outDir) {
       distComponents.push({
         type: 'file',
         name: `${src.prefix}${rel}`,
+        ...(src.prefix==='dist/' && rel.startsWith('fonts/') && rel.endsWith('.woff2')
+          ? {licenses:[{license:{id:'OFL-1.1'}}]} : {}),
         version: desktopPkg.version,
         hashes: [{ alg: 'SHA-256', content: sha256 }],
         properties: [{ name: 'obs-master:bytes', value: String(bytes.length) }],
