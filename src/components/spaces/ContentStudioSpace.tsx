@@ -66,6 +66,7 @@ import {
   Search, Command, Keyboard, AlignHorizontalJustifyCenter, AlignVerticalJustifyCenter, Focus, MonitorPlay, Group, Ungroup, CopyPlus, AlignStartVertical, AlignEndVertical, AlignStartHorizontal, AlignEndHorizontal, Columns3, Rows3, ImagePlus
 } from 'lucide-react';
 import { BROADCAST_SAFE_ZONES } from '../../utils/animationEngine';
+import {rehearsalTimes} from "../../utils/studioPreview";
 import {customOverlayPath} from '../../utils/componentRegistry';
 import type {PublicationHistory} from '../../utils/publicationEngine';
 
@@ -240,19 +241,23 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
   const [snapEnabled,setSnapEnabled]=useState(initialWorkspace.snap);
   const [snapGuides,setSnapGuides]=useState<Guide[]>([]);
   const [timelineReplay,setTimelineReplay]=useState(0);
-  const [previewPhase,setPreviewPhase]=useState<'show'|'hide'>('show');
+  const [previewPhase,setPreviewPhase]=useState<'idle'|'show'|'hide'>('idle');
+  const timing=rehearsalTimes(canvasConfig);
   const sequenceTimers=useRef<ReturnType<typeof setTimeout>[]>([]);
   const clearSequence=()=>{sequenceTimers.current.forEach(clearTimeout);sequenceTimers.current=[];};
-  useEffect(()=>()=>{sequenceTimers.current.forEach(clearTimeout);},[]);
+  const stopPreview=()=>{
+    clearSequence();
+    setPreviewPhase('idle');
+    setTimelineReplay(v=>v+1);
+  };
+  useEffect(()=>clearSequence,[]);
   const playPreview=(includeExit=false)=>{
     clearSequence();
     setPreviewPhase('show');
     setTimelineReplay(v=>v+1);
     if(includeExit){
-      const settings=selectedConfig.animation;
-      const untilExit=Math.max(0,settings.delayMs)+Math.max(0,settings.entryDurationMs)+1400;
-      sequenceTimers.current.push(setTimeout(()=>setPreviewPhase('hide'),untilExit));
-      sequenceTimers.current.push(setTimeout(()=>setPreviewPhase('show'),untilExit+Math.max(100,settings.exitDurationMs)+200));
+      sequenceTimers.current.push(setTimeout(()=>setPreviewPhase('hide'),timing.untilExit));
+      sequenceTimers.current.push(setTimeout(stopPreview,timing.total+200));
     }
   };
   const history=historyRef.current.get(selectionKey);
@@ -281,7 +286,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
   const elementRef = useRef<HTMLDivElement>(null);
   useLayerTimeline(elementRef,canvasConfig,timelineReplay,timelineReplay>0 && previewPhase==='show');
   const previewMotion=componentMotionProps(canvasConfig.animation);
-  useEffect(()=>{setSelectedLayerId(null);setSelectedIds([]);setLayerRect(null);clearSequence();setPreviewPhase('show');setTimelineReplay(v=>v+1);},[selectedType,selectedCustomId]);
+  useEffect(()=>{setSelectedLayerId(null);setSelectedIds([]);setLayerRect(null);stopPreview();},[selectedType,selectedCustomId,comparePublished]);
   const [activeInspectorTab, setActiveInspectorTab] = useState<'smart' | 'content' | 'design' | 'geometry' | 'animation' | 'branding' | 'broadcast' | 'layers'>('smart');
   const context=inspectorContext(selectedConfig,selectedIds);
   const layerScope=context.entries.length>0 && (activeInspectorTab==='smart'||activeInspectorTab==='layers');
@@ -814,6 +819,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
   };
 
   const handleAnimationChange = (key: keyof AnimationSettings, value: any) => {
+    if(previewPhase!=='idle')stopPreview();
     handleUpdate({
       animation: {
         ...selectedConfig.animation,
@@ -1245,13 +1251,13 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
               ref={elementRef}
               title="Arrastrar el componente para moverlo"
             >
-              <AnimatePresence initial={false}>
-              {previewPhase==='show' && (
+              <AnimatePresence key={timelineReplay} initial={previewPhase!=='idle'}>
+              {previewPhase!=='hide' && (
                 <Motion.div
                   key={motionReplayKey(selectedType,timelineReplay)}
 
                   className="absolute origin-top-left"
-                  initial={previewMotion.initial}
+                  initial={previewPhase==='idle'?false:previewMotion.initial}
                   animate={previewMotion.animate}
                   exit={previewMotion.exit}
                   transition={previewMotion.transition}
@@ -1421,7 +1427,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
             onOpenAdvanced={()=>setActiveInspectorTab('layers')} onEditText={startInlineEdit} onClearSelection={()=>selectIds([])}/>}
           {activeInspectorTab === 'layers' && (!layerScope||singleEditable) && (
             <LayerEditorPanel config={selectedConfig} selectedId={selectedIds.length===1?selectedLayerId:null} onSelect={selectOne} onSelectNewLayer={id=>selectIds([id])}
-              onUpdate={handleUpdate} onBranding={()=>setActiveInspectorTab('branding')} onReplay={()=>setTimelineReplay(v=>v+1)} />
+              onUpdate={handleUpdate} onBranding={()=>setActiveInspectorTab('branding')} onReplay={()=>playPreview(false)} />
           )}
           {/* TAB 1: CONTENIDO */}
           {activeInspectorTab === 'content' && (
@@ -1559,6 +1565,18 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
                   <button type="button" onClick={()=>playPreview(false)} className="rounded-lg bg-white/10 hover:bg-white/20 text-white px-2 py-2 text-[11px] font-semibold flex items-center justify-center gap-1"><Play size={13}/> Probar entrada</button>
                   <button type="button" onClick={()=>playPreview(true)} className="rounded-lg bg-[#FF6B00] hover:bg-[#f07721] text-white px-2 py-2 text-[11px] font-semibold flex items-center justify-center gap-1"><PlayCircle size={13}/> Entrada + salida</button>
                 </div>
+                <div className="space-y-2 text-[11px] text-slate-200 tabular-nums" data-rehearsal={previewPhase}>
+                  <div className="flex items-center justify-between">
+                    <span>Ensayo local · {(timing.total/1000).toFixed(2)} s</span>
+                    <button type="button" className="rounded-lg bg-white/10 px-3 py-2 disabled:opacity-50"
+                      disabled={previewPhase==='idle'} onClick={stopPreview}>Detener ensayo</button>
+                  </div>
+                  <div className="flex h-2 overflow-hidden rounded-full" aria-hidden="true">
+                    {[timing.delay,timing.entry,timing.hold,timing.exit].map((ms,i)=>
+                      <span key={i} style={{width:(100*ms/timing.total)+'%',background:['#64748b','#60a5fa','#34d399','#fb923c'][i]}}/>)}
+                  </div>
+                  <p>Retraso {timing.delay} · Entrada {timing.entry} · Permanencia {timing.hold} · Salida {timing.exit} ms</p>
+                </div>
                 {publishedSelected?.visibleInOBS && <p className="text-amber-200 text-[11px]">La animación publicada sigue al aire. Los cambios de Motion de este borrador solo se verán tras una nueva publicación.</p>}
               </div>
 
@@ -1588,7 +1606,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
                     type="number"
                     step="50"
                     value={selectedConfig.animation.entryDurationMs}
-                    onChange={(e) => handleAnimationChange('entryDurationMs', Number(e.target.value))}
+                    onChange={(e) => handleAnimationChange('entryDurationMs', Math.max(0,Number(e.target.value)))}
                     className="w-full px-3 py-2 text-xs rounded-xl glass-input text-white font-mono"
                   />
                 </div>
@@ -1599,7 +1617,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
                     type="number"
                     step="50"
                     value={selectedConfig.animation.exitDurationMs}
-                    onChange={(e) => handleAnimationChange('exitDurationMs', Number(e.target.value))}
+                    onChange={(e) => handleAnimationChange('exitDurationMs', Math.max(0,Number(e.target.value)))}
                     className="w-full px-3 py-2 text-xs rounded-xl glass-input text-white font-mono"
                   />
                 </div>
