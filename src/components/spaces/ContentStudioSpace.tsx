@@ -101,6 +101,20 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
   focusGraphicId,
 }) => {
   // Preferences affect this editor only, never the broadcast component or Browser Source.
+  const [request,setRequest]=useState<{title:string;initial:string;resolve:(value:string|null)=>void}|null>(null);
+  const askName=(title:string,initial:string)=>new Promise<string|null>(resolve=>setRequest({title,initial,resolve}));
+  const stage=useRef<HTMLElement>(null);
+  useEffect(()=>{
+    const node=stage.current;
+    if(!node)return;
+    const center=()=>{
+      const shell=node.parentElement!;
+      shell.scrollLeft=Math.max(0,node.getBoundingClientRect().left-shell.getBoundingClientRect().left+shell.scrollLeft-(shell.clientWidth-node.clientWidth)/2);
+    };
+    center();
+    window.addEventListener('resize',center);
+    return ()=>window.removeEventListener('resize',center);
+  },[]);
   const [initialWorkspace] = useState<WorkspacePreferences>(()=>{
     try { return resolveWorkspacePreferences(JSON.parse(localStorage.getItem('stdq-content-workspace-v1')||'null')); }
     catch { return {...DEFAULT_WORKSPACE_PREFERENCES}; }
@@ -159,11 +173,11 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
     if(action!=='save'&&!selected)return;
     let name: string|undefined;
     if(action==='save'){
-      const value=window.prompt('Nombre de esta versión (opcional)',`Diseño ${new Date().toLocaleString('es-CL')}`);
+      const value=await askName('Nombre de esta versión (opcional)',`Diseño ${new Date().toLocaleString('es-CL')}`);
       if(value===null)return;name=value;
     }
     if(action==='rename'){
-      const value=window.prompt('Nuevo nombre de la versión',selected?.label||`Versión ${selected?.version}`);
+      const value=await askName('Nuevo nombre de la versión',selected?.label||`Versión ${selected?.version}`);
       if(value===null)return;name=value;
     }
     if(action==='restore-draft'&&!window.confirm('¿Recuperar esta versión SOLO AL BORRADOR? No modifica lo publicado ni genera versiones. El borrador actual se reemplazará.'))return;
@@ -772,13 +786,27 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
   };
 
   return (
-    <div className="stdq-studio-shell flex-1 flex overflow-hidden w-full h-[calc(100vh-4rem)] select-none">
+    <div style={{overflow:"auto"}} className="stdq-studio-shell flex-1 flex overflow-hidden w-full h-[calc(100vh-4rem)] select-none">
+      {request && <dialog ref={node=>{if(node&&!node.open)node.showModal();}} aria-labelledby="studio-name-title"
+        className="m-auto rounded-2xl p-5 border border-white/15 bg-[#191b21] text-white backdrop:bg-black/60"
+        style={{width:'min(420px,92vw)'}} onKeyDown={e=>e.stopPropagation()}
+        onClose={()=>{request.resolve(null);setRequest(null);}}>
+        <form onSubmit={e=>{e.preventDefault();request.resolve(String(new FormData(e.currentTarget).get('name')));setRequest(null);}}>
+          <label id="studio-name-title" htmlFor="studio-name">{request.title}</label>
+          <input autoFocus id="studio-name" name="name" defaultValue={request.initial} maxLength={72}
+            onKeyDown={e=>{if(e.key==="Enter"&&!e.nativeEvent.isComposing){e.preventDefault();e.currentTarget.form?.requestSubmit();}}} onFocus={e=>e.currentTarget.select()} className="block w-full my-4 rounded-lg bg-black/30 p-3 border border-white/20"/>
+          <div className="flex justify-end gap-4">
+            <button type="button" onClick={e=>e.currentTarget.closest('dialog')?.close()}>Cancelar</button>
+            <button type="submit" className="rounded-full bg-blue-600 px-4 py-2">Guardar</button>
+          </div>
+        </form>
+      </dialog>}
       <StudioCommandPalette open={commandOpen} onClose={()=>setCommandOpen(false)} commands={commands}/>
 
       {/* ======================================================== */}
       {/* 1. LEFT PANEL: COMPONENT LIBRARY & LAYERS                */}
       {/* ======================================================== */}
-      {!focusMode && <aside aria-label="Biblioteca de componentes y capas" style={{width:panelWidths.left}} className="glass-panel border-r border-white/10 flex flex-col shrink-0 overflow-hidden">
+      {!focusMode && <aside aria-label="Biblioteca de componentes y capas" style={{minHeight:610,width:panelWidths.left}} className="glass-panel border-r border-white/10 flex flex-col shrink-0 overflow-hidden">
         <div className="p-4 border-b border-white/10">
           <div className="flex items-center gap-2">
             <Layers className="w-4 h-4 text-[#FF6B00]" />
@@ -875,7 +903,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
       {/* ======================================================== */}
       {/* 2. CENTER PANEL: 16:9 HIGH-DPI CANVAS & CONTROLS         */}
       {/* ======================================================== */}
-      <main aria-label="Lienzo de diseño y previsualización" className="flex-1 flex flex-col overflow-hidden bg-[#07080A]">
+      <main ref={stage} style={{minWidth:650,minHeight:660}} aria-label="Lienzo de diseño y previsualización" className="flex-1 flex flex-col overflow-hidden bg-[#07080A]">
         {/* Canvas Toolbar */}
         <div className="studio-topbar shrink-0" aria-label="Estado y publicación del estudio">
           <div className="studio-topbar-primary">
@@ -883,8 +911,8 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
               <div className="studio-app-mark"><Sparkles size={15}/></div>
               <div className="min-w-0"><div className="studio-eyebrow">CONTENT STUDIO <span className="mx-1.5 opacity-40">/</span> V4.2</div>
                 <div className="text-sm font-semibold text-white truncate" title={selectedConfig.name}>{selectedConfig.name}</div></div>
-              {selectedCustomId && <button type="button" className="studio-subtle-action" onClick={()=>{
-                const name=window.prompt('Nombre de esta gráfica independiente',selectedConfig.name);
+              {selectedCustomId && <button type="button" className="studio-subtle-action" onClick={async()=>{
+                const name=await askName('Nombre de esta gráfica independiente',selectedConfig.name);
                 if(name?.trim())handleUpdate({name:name.trim().slice(0,72)});
               }}>Renombrar</button>}
               <span className="hidden 2xl:inline studio-resolution-label">1920 × 1080</span>
@@ -1155,13 +1183,14 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
               onPointerMove={previewOnly||comparePublished?undefined:updateTransform}
               onPointerUp={stopTransform}
               onPointerCancel={stopTransform}
+              ref={elementRef}
               title="Arrastrar el componente para moverlo"
             >
               <AnimatePresence initial={false}>
               {previewPhase==='show' && (
                 <Motion.div
                   key={motionReplayKey(selectedType,timelineReplay)}
-                  ref={elementRef}
+
                   className="absolute origin-top-left"
                   initial={previewMotion.initial}
                   animate={previewMotion.animate}
@@ -1274,7 +1303,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
       {/* ======================================================== */}
       {!focusMode && <div role="separator" aria-orientation="vertical" aria-label="Ajustar ancho inspector" title="Arrastra para cambiar el ancho del Inspector" className="studio-panel-divider"
         onPointerDown={e=>beginPanelDrag(e,'right')} onPointerMove={movePanelDrag} onPointerUp={endPanelDrag} onPointerCancel={endPanelDrag}/>}
-      {!focusMode && <aside aria-label="Inspector de propiedades" style={{width:panelWidths.right}} className="glass-panel studio-inspector-shell border-l border-white/10 flex flex-col shrink-0 min-w-0 overflow-y-auto overflow-x-hidden">
+      {!focusMode && <aside aria-label="Inspector de propiedades" style={{minHeight:610,width:panelWidths.right}} className="glass-panel studio-inspector-shell border-l border-white/10 flex flex-col shrink-0 min-w-0 overflow-y-auto overflow-x-hidden">
         {/* Inspector Tab Bar */}
         <div className="studio-inspector-header" aria-label="Herramientas de edición">
           <div className="studio-inspector-heading"><span>HERRAMIENTAS</span><span className="studio-inspector-hint">Selecciona un panel</span></div>

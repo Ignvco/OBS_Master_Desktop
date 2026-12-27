@@ -6,6 +6,7 @@ const field='min-w-0 w-full bg-transparent text-white font-mono text-xs tabular-
 export const NumericControl:React.FC<{
   label:string;value:number;onChange:(value:number)=>void;min?:number;max?:number;step?:number;unit?:string;precision?:number;
 }> = ({label,value,onChange,min=-100000,max=100000,step=1,unit='px',precision=2}) => {
+  const cancelling=useRef(false);
   const [draft,setDraft]=useState(String(value));
   const [focused,setFocused]=useState(false);
   const scrubRef=useRef<{pointer:number;start:number;value:number;last:number}|null>(null);
@@ -31,13 +32,14 @@ export const NumericControl:React.FC<{
       <button type="button" title={`Reducir ${label}`} className="p-2 text-slate-500 hover:text-white hover:bg-white/10" onClick={()=>adjust(value-step)}><Minus size={11}/></button>
       <input type="text" inputMode="decimal" aria-label={label} className={`${field} text-center`} value={draft}
         onFocus={()=>setFocused(true)} onChange={e=>setDraft(e.target.value)}
-        onBlur={commit} onKeyDown={e=>{if(e.key==='Enter'){e.currentTarget.blur();}if(e.key==='Escape'){setDraft(String(value));e.currentTarget.blur();}}}/>
+        onBlur={()=>{if(!cancelling.current)commit();cancelling.current=false;}} onKeyDown={e=>{if(e.key==='Enter'){e.currentTarget.blur();}if(e.key==='Escape'){e.stopPropagation();cancelling.current=true;setDraft(String(value));setFocused(false);e.currentTarget.blur();}}}/>
       <button type="button" title={`Aumentar ${label}`} className="p-2 text-slate-500 hover:text-white hover:bg-white/10" onClick={()=>adjust(value+step)}><Plus size={11}/></button>
     </div>
   </div>;
 };
 const swatches=['#FF6B00','#F04E37','#FFC857','#FFFFFF','#08090A','#1C1D21','#794BFF','#5DD5CF'];
 export const ColorControl:React.FC<{label:string;value:string;onChange:(value:string)=>void;transparent?:boolean}> = ({label,value,onChange,transparent=false})=>{
+  const cancelling=useRef(false);
   const [draft,setDraft]=useState(value);
   const [editing,setEditing]=useState(false);
   useEffect(()=>{if(!editing)setDraft(value);},[value,editing]);
@@ -47,7 +49,7 @@ export const ColorControl:React.FC<{label:string;value:string;onChange:(value:st
     <span className="text-[10px] uppercase tracking-wide font-semibold text-slate-400">{label}</span>
     <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#11151d] h-10 p-1.5">
       <input type="color" aria-label={`Selector de color: ${label}`} title="Seleccionar color" value={valid?value:'#FF6B00'} onChange={e=>{setDraft(e.target.value);onChange(e.target.value);}} className="h-7 w-9 rounded cursor-pointer bg-transparent border-0 p-0"/>
-      <input type="text" spellCheck={false} aria-label={`HEX de ${label}`} value={draft} className={`${field} uppercase`} onFocus={()=>setEditing(true)} onChange={e=>setDraft(e.target.value)} onBlur={commit} onKeyDown={e=>{if(e.key==='Enter')e.currentTarget.blur();if(e.key==='Escape'){setDraft(value);e.currentTarget.blur();}}}/>
+      <input type="text" spellCheck={false} aria-label={`HEX de ${label}`} value={draft} className={`${field} uppercase`} onFocus={()=>setEditing(true)} onChange={e=>setDraft(e.target.value)} onBlur={()=>{if(!cancelling.current)commit();cancelling.current=false;}} onKeyDown={e=>{if(e.key==='Enter')e.currentTarget.blur();if(e.key==='Escape'){e.stopPropagation();cancelling.current=true;setDraft(value);setEditing(false);e.currentTarget.blur();}}}/>
       {transparent && <button type="button" title="Sin fondo" onClick={()=>onChange('transparent')} className="text-slate-500 hover:text-white p-1"><RotateCcw size={13}/></button>}
     </div>
     <div className="flex flex-wrap gap-1" aria-label={`Paleta rápida de ${label}`}>
