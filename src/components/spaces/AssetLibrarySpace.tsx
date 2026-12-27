@@ -22,7 +22,7 @@ interface Props {
   countdown: CountdownState;
   onUpdateEpisode: (episode: EpisodeData) => void;
   onUpdateComponent: (component: EditorialComponentConfig) => void;
-  onRestoreSnapshot: (snapshot: BroadcastStateSnapshot) => void;
+  onRestoreSnapshot: (snapshot: BroadcastStateSnapshot) => Promise<void>;
   onShowToast: (type: 'success'|'warning'|'error'|'info', title: string, message?: string) => void;
 }
 
@@ -208,31 +208,37 @@ export const AssetLibrarySpace: React.FC<Props> = ({
       if (parsed.library && !isLibrary(parsed.library)) throw new Error('El catálogo incluido no es válido.');
       if (parsed.customComponents !== undefined && !isCustomRegistry(parsed.customComponents)) throw new Error('El registro de gráficas personalizadas no es válido.');
       if (!window.confirm('¿Restaurar la estación y reemplazar la configuración actual? Se creará primero un respaldo local.')) return;
-      StorageService.createBackup(episode, components, countdown, library);
-      if (parsed.library) {
-        const result = await LibraryService.replace(parsed.library);
-        setLibrary(result);
-      }
       const snapshot: BroadcastStateSnapshot = { timestamp: parsed.timestamp || new Date().toISOString(), episode: parsed.episode,
         components: parsed.components, customComponents:parsed.customComponents, countdown: parsed.countdown, library: parsed.library };
-      onRestoreSnapshot(snapshot);
-      await LibraryService.saveEpisode(snapshot.episode);
-      setBackups(StorageService.getBackups()); setSelectedId(snapshot.episode.id);
-      onShowToast('success', 'Respaldo restaurado', 'Comprueba los medios vinculados: el JSON no contiene archivos binarios.');
+      await applyBackup(snapshot);
     } catch (err: any) { onShowToast('error', 'No se pudo importar', err.message); }
     finally { if (importRef.current) importRef.current.value = ''; }
   }
 
   async function restoreBackup(snapshot: BroadcastStateSnapshot) {
     if (!window.confirm(`¿Restaurar la estación guardada el ${new Date(snapshot.timestamp).toLocaleString('es-CL')}?`)) return;
-    StorageService.createBackup(episode, components, countdown, library);
-    if (snapshot.library) {
-      const result = await act(() => LibraryService.replace(snapshot.library!), 'Catálogo recuperado', setLibrary);
-      if (!result) return;
-    }
-    onRestoreSnapshot(snapshot); setSelectedId(snapshot.episode.id);
-    setBackups(StorageService.getBackups());
-    onShowToast('success', 'Estación restaurada', 'Se restauraron episodio, gráficas y temporizador.');
+    await applyBackup(snapshot);
+  }
+
+  const restoring = useRef(false);
+  async function applyBackup(snapshot: BroadcastStateSnapshot) {
+    if (busy || restoring.current) return;
+    restoring.current = true;
+    try {
+      await act(async () => {
+        StorageService.createBackup(episode, components, countdown, library);
+        setBackups(StorageService.getBackups());
+        await onRestoreSnapshot(snapshot);
+        const restored = await LibraryService.read();
+        if (!restored.episodes.some(item => item.id === snapshot.episode.id)) {
+          throw new Error('El catálogo no confirmó el episodio restaurado.');
+        }
+        return restored;
+      }, 'Estación restaurada', restored => {
+        setLibrary(restored);
+        setSelectedId(snapshot.episode.id);
+      });
+    } finally { restoring.current = false; }
   }
 
   function createBackup() {

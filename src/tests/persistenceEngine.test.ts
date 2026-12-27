@@ -414,3 +414,43 @@ test('02/03 REV-02-01 recoverPendingTransactions preserves corrupted journal and
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('OM09B: rejects invalid restores and rolls back the catalog on station write failure', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'om09b-'));
+  const file = join(dir, 'station.json');
+  const episode = { id: 'ep-a', number: 1, season: 1, title: 'Inicial', subtitle: '', date: '',
+    description: '', hosts: [], tags: [], phrases: [], questions: [], scriptures: [], quotes: [], tickerNews: [], rundown: [] };
+  const srv = await startIsolatedServer(dir, dir);
+  try {
+    const origin = 'http://127.0.0.1:' + srv.port;
+    const patch = (body: unknown) => fetch(origin + '/api/station/state', {
+      method: 'PATCH', headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const read = async (key: string) => (await (await fetch(origin + '/api/station/' + key)).json())[key];
+    const payload = { restoreLibrary: true, episode, draftComponents: {} };
+    assert.equal((await patch(payload)).status, 200);
+    const before = await read('library');
+    assert.ok(before.episodes.some((e: any) => e.id === episode.id));
+    const next = { ...payload, restoreLibrary: { ...before, episodes: [] }, episode: { ...episode, id: 'ep-b', title: 'Nuevo' } };
+    for (const invalid of [{ countdown: {} }, { components: {} }, { draftCustomComponents: [] }, { restoreLibrary: {} }]) {
+      assert.equal((await patch({ ...next, ...invalid })).status, 400);
+    }
+    assert.deepEqual(await read('library'), before);
+    // Force rename to fail only for this temporary station, after catalog replacement.
+    const original = readFileSync(file);
+    rmSync(file);
+    mkdirSync(file);
+    const failed = await patch(next);
+    assert.ok(failed.status >= 500, String(failed.status));
+    assert.deepEqual(await read('library'), before);
+    assert.equal((await read('state')).episode.id, episode.id);
+    rmSync(file, { recursive: true });
+    writeFileSync(file, original);
+    assert.equal((await patch(next)).status, 200);
+    assert.deepEqual((await read('library')).episodes, [next.episode]);
+    assert.equal((await read('state')).episode.id, next.episode.id);
+  } finally {
+    await srv.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

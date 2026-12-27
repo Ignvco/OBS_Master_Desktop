@@ -116,7 +116,7 @@ export class SharedStation {
     return payload.state ?? null;
   }
 
-  static publish(patch: SharedStationState, options?: { expectedRevision?: number; expectedEpoch?: string }): Promise<void> {
+  static publish(patch: SharedStationState & { restoreLibrary?: true | import('../types').LibraryCatalog }, options?: { expectedRevision?: number; expectedEpoch?: string }): Promise<void> {
     const operation = this.writeQueue.then(async () => {
       // REV-02-03: Never silently advance lastRevision after a 409 conflict; require explicit read/reconciliation
       // unless caller explicitly supplies a fresh expectedRevision.

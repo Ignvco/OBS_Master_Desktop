@@ -910,13 +910,9 @@ export default function App() {
       .catch(err => showToast('warning', 'Episodio activo actualizado, pero no archivado', err.message));
   };
 
-  const handleRestoreSnapshot = (snapshot: BroadcastStateSnapshot) => {
-    StorageService.restoreSnapshot(snapshot);
-    // Library restoration is handled by Biblioteca before invoking this callback.
-    // Avoid running a second asynchronous replace that could overwrite newer edits.
-    void LibraryService.saveEpisode(snapshot.episode).catch(err =>
-      showToast('warning', 'Episodio recuperado, pero el catálogo no confirmó el guardado', err.message)
-    );
+  const handleRestoreSnapshot = async (snapshot: BroadcastStateSnapshot) => {
+    await episodeSaveQueue.current;
+    await StorageService.restoreSnapshot(snapshot);
     setEpisode(snapshot.episode);
     if (snapshot.customComponents && isCustomRegistry(snapshot.customComponents)) {
       customRef.current=snapshot.customComponents;
