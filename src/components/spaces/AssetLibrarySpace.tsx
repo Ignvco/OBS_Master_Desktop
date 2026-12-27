@@ -1,5 +1,5 @@
 import libraryStyle from './libraryV10.css?inline';
-import { exploreAssets, type ResourceFilter, type ResourceStatus, type ResourceSort } from "../../utils/libraryExplorer";
+import { assetPage, exploreAssets, type ResourceFilter, type ResourceStatus, type ResourceSort } from "../../utils/libraryExplorer";
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Archive, ArrowDownToLine, Check, CheckCircle2, ChevronRight, CircleAlert,
@@ -98,12 +98,18 @@ export const AssetLibrarySpace: React.FC<Props> = ({
   const [tab, setTab] = useState<'episodes'|'assets'|'backups'>('episodes');
   const [isLoading, setIsLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [search, setSearch] = useState('');
+  const [search, updateSearch] = useState('');
+  const [requestedPage, setPage] = useState(1);
+  function setSearch(value: string) {
+    updateSearch(value);
+    setPage(1);
+  }
   const [typeFilter, setTypeFilter] = useState<ResourceFilter>('all');
   const [resourceStatus,setResourceStatus]=useState<ResourceStatus>('all');
   const [resourceSort,setResourceSort]=useState<ResourceSort>('recent');
   const [selectedAssetId,setSelectedAssetId]=useState<string>('');
   const linkedIds=episode.assetIds||[];
+  const linked = new Set(linkedIds);
 
   const [selectedId, setSelectedId] = useState<string>('');
   const [draft, setDraft] = useState<EpisodeData | null>(null);
@@ -208,7 +214,13 @@ export const AssetLibrarySpace: React.FC<Props> = ({
       for (const file of Array.from(files)) {
         if (file.size > 150 * 1024 * 1024) throw new Error(`${file.name}: máximo 150 MB por archivo`);
         const result = await LibraryService.upload(file);
-        setLibrary(result.library); completed++;
+        setLibrary(result.library);
+        setSearch('');
+        setResourceSort('recent');
+        setTypeFilter('all');
+        setResourceStatus('all');
+        setSelectedAssetId(result.asset.id);
+        completed++;
       }
       onShowToast('success', `${completed} recurso(s) incorporados`, 'Guardados en .stdq-runtime/media.');
     } catch (err: any) { onShowToast('error', 'Error al importar recurso', `${err.message}. Se guardaron ${completed} archivos.`); }
@@ -305,7 +317,12 @@ export const AssetLibrarySpace: React.FC<Props> = ({
 
   const filteredEpisodes = library.episodes.filter(e => `${e.title} ${e.subtitle} ${e.number} ${(e.tags || []).join(' ')}`.toLowerCase().includes(search.toLowerCase()));
   const filteredAssets=exploreAssets(library.assets,search,typeFilter,resourceStatus,resourceSort,linkedIds);
-  const selectedAsset=filteredAssets.find(a=>a.id===selectedAssetId)??filteredAssets[0];
+  const { page, pages, items } = assetPage(filteredAssets, requestedPage);
+  const selectedAsset=items.find(a=>a.id===selectedAssetId)??items[0];
+  function navigatePage(next: number) {
+    setPage(next);
+    setSelectedAssetId('');
+  }
   const resourceTypes: {value:ResourceFilter;label:string}[]=[{value:'all',label:'Todos'},{value:'image',label:'Imágenes'},{value:'video',label:'Videos'},{value:'audio',label:'Audio'},{value:'svg',label:'Vectores'}];
   const typeLabel:Record<MediaAsset['type'],string>={image:'Imagen',video:'Video',audio:'Audio',svg:'Vector'};
   const previewAsset=(asset:MediaAsset,detail=false)=>asset.isMissing?<div className="v9-resource-placeholder"><CircleAlert size={detail?28:22}/><span>Archivo no encontrado</span></div>:(asset.type==='image'||asset.type==='svg')?<img src={detail?asset.url:(asset.url)} alt={asset.name} className="h-full w-full object-contain"/>:asset.type==='video'?(detail?<video src={asset.url} controls preload="metadata" className="h-full w-full object-contain"/>:<div className="v9-resource-placeholder"><Clapperboard size={32}/><span>Video</span></div>):detail?<div className="v9-resource-placeholder"><FileImage size={28}/><audio src={asset.url} controls preload="none" className="w-full max-w-[260px]"/></div>:<div className="v9-resource-placeholder"><FileImage size={28}/><span>Audio</span></div>;
@@ -382,19 +399,26 @@ export const AssetLibrarySpace: React.FC<Props> = ({
               <input ref={fileRef} className="hidden" multiple type="file" accept="image/png,image/jpeg,image/webp,video/mp4,video/webm,audio/mpeg,audio/wav,audio/x-wav" onChange={e=>void uploadFiles(e.target.files)}/>
             </div>
             <div className="v9-explorer-filters">
-              <Segmented label="Tipo de recurso" value={typeFilter} options={resourceTypes.filter(t=>t.value!=='svg'||library.assets.some(a=>a.type==='svg')).map(t=>({...t,count:library.assets.filter(a=>t.value==='all'||a.type===t.value).length}))} onChange={setTypeFilter}/>
-              <div className="v9-explorer-selects"><select aria-label="Estado del recurso" className={field} value={resourceStatus} onChange={e=>setResourceStatus(e.target.value as ResourceStatus)}><option value="all">Todos los estados</option><option value="linked">En episodio activo</option><option value="missing">Sin archivo</option></select>
-                <select aria-label="Ordenar recursos" className={field} value={resourceSort} onChange={e=>setResourceSort(e.target.value as ResourceSort)}><option value="recent">Más recientes</option><option value="name">Nombre A–Z</option><option value="size">Mayor tamaño</option></select>
+              <Segmented label="Tipo de recurso" value={typeFilter} options={resourceTypes.filter(t=>t.value!=='svg'||library.assets.some(a=>a.type==='svg')).map(t=>({...t,count:library.assets.filter(a=>t.value==='all'||a.type===t.value).length}))} onChange={type=>{setTypeFilter(type);setPage(1)}}/>
+              <div className="v9-explorer-selects"><select aria-label="Estado del recurso" className={field} value={resourceStatus} onChange={e=>{setResourceStatus(e.target.value as ResourceStatus);setPage(1)}}><option value="all">Todos los estados</option><option value="linked">En episodio activo</option><option value="missing">Sin archivo</option></select>
+                <select aria-label="Ordenar recursos" className={field} value={resourceSort} onChange={e=>{setResourceSort(e.target.value as ResourceSort);setPage(1)}}><option value="recent">Más recientes</option><option value="name">Nombre A–Z</option><option value="size">Mayor tamaño</option></select>
                 <Segmented disabled={busy} label="Vista de recursos" value={library.settings.assetView} options={[{value:'grid',label:'Tarjetas',icon:<LayoutGrid size={14}/>},{value:'list',label:'Lista',icon:<List size={14}/>}]} onChange={view=>void updateSettings({...library.settings,assetView:view})}/>
               </div>
             </div>
           </section>
           {missingAssets > 0 && <div className="flex gap-2 rounded-xl border border-amber-500/20 bg-amber-500/5 p-3 text-xs text-amber-300"><CircleAlert size={16}/> {missingAssets} recurso(s) sin archivo físico. Vuelve a cargar los medios correspondientes.</div>}
-          <div className="v9-explorer-results"><span role="status">{filteredAssets.length} de {library.assets.length} {library.assets.length===1?'recurso':'recursos'} · Vinculados al episodio: {library.assets.filter(a=>linkedIds.includes(a.id)).length}</span>{(search||typeFilter!=='all'||resourceStatus!=='all')&&<button className={subtleButton} onClick={()=>{setSearch('');setTypeFilter('all');setResourceStatus('all')}}><X size={13}/> Limpiar filtros</button>}</div>
+          <div className="v9-explorer-results"><span role="status">{filteredAssets.length} de {library.assets.length} {library.assets.length===1?'recurso':'recursos'} · Vinculados al episodio: {library.assets.filter(a=>linked.has(a.id)).length}</span>{(search||typeFilter!=='all'||resourceStatus!=='all')&&<button className={subtleButton} onClick={()=>{setSearch('');setTypeFilter('all');setResourceStatus('all')}}><X size={13}/> Limpiar filtros</button>}</div>
+          {pages > 1 && <nav aria-label="Páginas de recursos" className="lib-pages">
+            <button className={subtleButton} disabled={page===1} onClick={()=>navigatePage(page-1)}>Anterior</button>
+            <select className={field} aria-label="Página de recursos" value={page} onChange={e=>navigatePage(Number(e.target.value))}>
+              {Array.from({length:pages},(_,i)=><option key={i} value={i+1}>Página {i+1} de {pages}</option>)}
+            </select>
+            <button className={subtleButton} disabled={page===pages} onClick={()=>navigatePage(page+1)}>Siguiente</button>
+          </nav>}
           {filteredAssets.length===0?<div className={`${panel} v9-assets-empty`}><FolderOpen size={30}/><h3>{library.assets.length?'No hay coincidencias':'Aún no hay recursos'}</h3><p>{library.assets.length?'Prueba otros filtros o cambia la búsqueda.':'Importa imágenes, videos o audio para comenzar.'}</p><button className={library.assets.length?subtleButton:primaryButton} onClick={()=>library.assets.length?(setSearch(''),setTypeFilter('all'),setResourceStatus('all')):fileRef.current?.click()}>{library.assets.length?'Restablecer filtros':'Importar recursos'}</button></div>:
           <div className="v9-explorer-body">
             <div className={library.settings.assetView==='grid'?'v9-asset-grid':'v9-asset-list'} role="group" aria-label="Recursos disponibles">
-              {filteredAssets.map(asset=><button key={asset.id} type="button" aria-pressed={selectedAsset?.id===asset.id} onClick={()=>setSelectedAssetId(asset.id)} className="v9-asset-card" aria-label={asset.name} title={asset.name}>
+              {items.map(asset=><button key={asset.id} type="button" aria-pressed={selectedAsset?.id===asset.id} onClick={()=>setSelectedAssetId(asset.id)} className="v9-asset-card" aria-label={asset.name} title={asset.name}>
                 <div className="v9-asset-thumb">{previewAsset(asset)}<span className="v9-asset-type">{typeLabel[asset.type]}</span>{linkedIds.includes(asset.id)&&<span className="v9-asset-linked" title="Vinculado al episodio"><Check size={13}/></span>}</div>
                 <div className="v9-asset-info"><strong title={asset.name}>{asset.name}</strong><small>{formatSize(asset.sizeBytes)} · {dateLabel(asset.uploadedAt)}</small><div className="v9-asset-tags">{asset.isMissing&&<span className="v9-missing-tag">Sin archivo</span>}{(asset.tags||[]).slice(0,3).map(t=><span key={t}>{t}</span>)}</div></div>
                 {library.settings.assetView==='list'&&<ChevronRight size={16}/>}

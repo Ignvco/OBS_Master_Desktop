@@ -106,3 +106,5 @@
 .om09d .lib-panel :is(code,p){overflow-wrap:anywhere}
 .om09d .v9-explorer-results{flex-wrap:wrap}
 .om09d .v9-asset-list .v9-asset-card{width:100%}
+.om09d .lib-pages{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.om09d .lib-pages select{width:auto;margin:0}

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { exploreAssets } from '../utils/libraryExplorer.ts';
+import { assetPage, exploreAssets } from '../utils/libraryExplorer.ts';
 import type { MediaAsset } from '../types/index.ts';
 
 const assets: MediaAsset[] = [
@@ -24,4 +24,13 @@ test('OM09D: sort Spanish labels, dates and sizes with missing metadata', () => 
   assert.deepEqual(sorted('name'), ['b','c','a']);
   assert.deepEqual(sorted('recent'), ['b','c','a']);
   assert.deepEqual(ids(assets), ['a','b','c']);
+});
+
+test('OM09E: every asset remains reachable and a shortened last page is safe', () => {
+  const rows = Array.from({ length: 2000 }, (_, i) => ({ ...assets[0], id: String(i) }));
+  const { pages } = assetPage(rows, 1);
+  assert.equal(pages, 42);
+  assert.deepEqual(ids(Array.from({ length: pages }, (_, i) => assetPage(rows, i+1).items).flat()), ids(rows));
+  assert.equal(assetPage(rows.slice(0, 48), 2).page, 1);
+  assert.deepEqual(assetPage([], 5).items, []);
 });
