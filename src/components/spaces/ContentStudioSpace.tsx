@@ -1,3 +1,4 @@
+import {inspectorContext, inspectorKindLabel} from '../../utils/inspectorContext';
 import studioCss from './studioWorkspace.css?inline';
 import {SlidersHorizontal, Layers3, TextCursorInput, Shapes, Zap, Image as ImageIcon, Monitor} from 'lucide-react';
 import React, { useState, useEffect, useRef } from 'react';
@@ -279,6 +280,12 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
   const previewMotion=componentMotionProps(canvasConfig.animation);
   useEffect(()=>{setSelectedLayerId(null);setSelectedIds([]);setLayerRect(null);clearSequence();setPreviewPhase('show');setTimelineReplay(v=>v+1);},[selectedType,selectedCustomId]);
   const [activeInspectorTab, setActiveInspectorTab] = useState<'smart' | 'content' | 'design' | 'geometry' | 'animation' | 'branding' | 'broadcast' | 'layers'>('smart');
+  const context=inspectorContext(selectedConfig,selectedIds);
+  const layerScope=context.entries.length>0 && (activeInspectorTab==='smart'||activeInspectorTab==='layers');
+  const singleEditable=context.single&&!context.locked;
+  useEffect(()=>{
+    if(layerScope && activeInspectorTab==='layers'&&!singleEditable)setActiveInspectorTab('smart');
+  },[layerScope,activeInspectorTab,singleEditable]);
   const [showSafeZones, setShowSafeZones] = useState(initialWorkspace.safeZones);
   const [showGrid, setShowGrid] = useState(initialWorkspace.grid);
   const [canvasBg, setCanvasBg] = useState<'dark' | 'transparent' | 'camera'>(initialWorkspace.background);
@@ -1316,8 +1323,17 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
       {!focusMode && <aside aria-label="Inspector de propiedades" style={{width:right}} className="glass-panel studio-inspector-shell border-l border-white/10 flex flex-col shrink-0 min-w-0 overflow-y-auto overflow-x-hidden">
         {/* Inspector Tab Bar */}
         <div className="studio-inspector-header" aria-label="Herramientas de edición">
-          <div className="studio-inspector-heading"><span>Inspector</span><span className="studio-inspector-hint">{selectedIds.length ? selectedIds.length===1 ? "Una capa" : selectedIds.length+" capas" : "Gráfica completa"}</span></div>
-          <div className="studio-inspector-tabs" role="group" aria-label="Pestañas del inspector">
+          <div className="studio-inspector-heading">
+            <div className="inspector-subject">
+              <small>{comparePublished?'Vista publicada':layerScope?inspectorKindLabel[context.kind]:'Gráfica completa'}</small>
+              <strong>{layerScope?context.name:selectedConfig.name}</strong>
+            </div>
+          </div>
+          {!comparePublished && context.entries.length>0 && <div role="group" aria-label="Alcance de edición" className="inspector-scope">
+            <button type="button" aria-pressed={layerScope} onClick={()=>setActiveInspectorTab('smart')}>Selección</button>
+            <button type="button" aria-pressed={!layerScope} onClick={()=>setActiveInspectorTab('content')}>Gráfica completa</button>
+          </div>}
+          {!comparePublished && <div data-layer={layerScope} className="studio-inspector-tabs" role="group" aria-label="Pestañas del inspector">
           {[
             { id: 'smart', label: 'Rápido', icon: <SlidersHorizontal size={15}/> },
             { id: 'layers', label: 'Capas', icon: <Layers3 size={15}/> },
@@ -1327,7 +1343,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
             { id: 'animation', label: 'Motion', icon: <Zap size={15}/> },
             { id: 'branding', label: 'Logo', icon: <ImageIcon size={15}/> },
             { id: 'broadcast', label: 'OBS', icon: <Monitor size={15}/> },
-          ].map((tab) => (
+          ].filter(tab=>layerScope ? tab.id==='smart'||(tab.id==='layers'&&singleEditable) : !context.entries.length||!['smart','layers'].includes(tab.id)).map((tab) => (
             <button
               key={tab.id} aria-pressed={activeInspectorTab===tab.id}
               onClick={() => setActiveInspectorTab(tab.id as any)}
@@ -1338,10 +1354,10 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
               }`}
             >
               <span>{tab.icon}</span>
-              <span>{tab.label}</span>
+              <span>{layerScope?(tab.id==="smart"?"Propiedades":"Avanzado"):tab.label}</span>
             </button>
           ))}
-          </div>
+          </div>}
         </div>
 
         {/* Inspector Body */}
@@ -1359,9 +1375,9 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
             <p className="text-slate-300">Agrupa, alinea o distribuye desde la barra del lienzo. Arrastra cualquiera de las seleccionadas para moverlas juntas. Ctrl+clic para sumar o quitar capas.</p>
             <button className="text-orange-200 underline" onClick={()=>selectIds([])}>Limpiar selección</button>
           </div>}
-          {activeInspectorTab==='smart'&&<SmartInspector config={selectedConfig} ids={selectedIds} onUpdate={handleUpdate}
+          {activeInspectorTab==='smart'&&<SmartInspector key={JSON.stringify([selectionKey,...selectedIds])} config={selectedConfig} ids={context.entries.map(e=>e.id)} onUpdate={handleUpdate}
             onOpenAdvanced={()=>setActiveInspectorTab('layers')} onEditText={startInlineEdit} onClearSelection={()=>selectIds([])}/>}
-          {activeInspectorTab === 'layers' && (
+          {activeInspectorTab === 'layers' && (!layerScope||singleEditable) && (
             <LayerEditorPanel config={selectedConfig} selectedId={selectedIds.length===1?selectedLayerId:null} onSelect={selectOne} onSelectNewLayer={id=>selectIds([id])}
               onUpdate={handleUpdate} onBranding={()=>setActiveInspectorTab('branding')} onReplay={()=>setTimelineReplay(v=>v+1)} />
           )}

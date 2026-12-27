@@ -48,3 +48,11 @@
 .om8c .studio-topbar-primary>div:first-child {flex-basis:100%}
 .om8c .studio-topbar-primary>div:last-child {width:100%;justify-content:space-between}
 }
+.om8c .inspector-subject {min-width:0;text-transform:none;letter-spacing:normal}
+.om8c .inspector-subject small {color:#9fbff6;font-size:11px}
+.om8c .inspector-subject strong {display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:15px}
+.om8c .inspector-scope {display:flex;padding:3px;background:#101217;border-radius:12px;margin:8px 0}
+.om8c .inspector-scope button {flex:1;padding:7px 2px;border-radius:9px;color:#c6cbd6;font-size:12px}
+.om8c .inspector-scope button[aria-pressed=true] {background:#324665;color:white}
+.om8c .studio-inspector-tabs[data-layer=true] {grid-template-columns:repeat(auto-fit,minmax(95px,1fr))}
+.om8c .studio-inspector-shell fieldset label {display:block;font-size:12px;color:#ccd2de}
