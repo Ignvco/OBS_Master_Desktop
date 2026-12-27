@@ -1274,6 +1274,7 @@ export default function App() {
 
         {activeSpace === 'content-studio' && (
           <ContentStudioSpace
+            countdown={countdown}
             components={components}
             customComponents={customComponents}
             onCreateCustom={handleCreateCustomComponent}

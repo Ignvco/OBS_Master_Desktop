@@ -72,6 +72,7 @@ import {customOverlayPath} from '../../utils/componentRegistry';
 import type {PublicationHistory} from '../../utils/publicationEngine';
 
 interface ContentStudioSpaceProps {
+  countdown: import("../../types").CountdownState;
   components: Record<ComponentType, EditorialComponentConfig>;
   customComponents: CustomComponentRegistry;
   onCreateCustom: (template:ComponentType|'blank',name:string)=>string;
@@ -91,6 +92,7 @@ interface ContentStudioSpaceProps {
 }
 
 export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
+  countdown,
   components,
   customComponents,
   onCreateCustom,
@@ -1280,8 +1282,8 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
                     transform: `scale(${previewWidth / 1920 * canvasConfig.geometry.scale}) rotate(${canvasConfig.geometry.rotation}deg)`,
                     transformOrigin: 'top left',
                   }}>
-                    <div className="relative" style={{ width: canvasConfig.geometry.width, height: canvasConfig.geometry.height, fontFamily:"var(--font-sans)", letterSpacing:"-0.011rem" }}>
-                      <GraphicComponentRenderer config={canvasConfig} isCanvasPreview={true} selectedLayerId={previewOnly||selectedIds.length>1?null:selectedLayerId} />
+                    <div className="relative text-slate-100 studio-output-frame" style={{ width: canvasConfig.geometry.width, height: canvasConfig.geometry.height, fontFamily:"var(--font-sans)", letterSpacing:"-0.011rem" }}>
+                      <GraphicComponentRenderer config={canvasConfig} countdown={canvasConfig.type==="waiting"||canvasConfig.type==="break"?countdown:undefined} isCanvasPreview={true} selectedLayerId={previewOnly||selectedIds.length>1?null:selectedLayerId} />
                       {!Array.isArray(selectedConfig.layerOrder) && <BrandLogoLayer config={canvasConfig}/>}
                     </div>
                   </div>

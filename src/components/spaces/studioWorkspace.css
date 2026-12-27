@@ -65,3 +65,10 @@
 .om8c [data-floating-tools] .floating-name {max-width:105px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#bad4ff;font-weight:600}
 .om8c [data-floating-tools] .studio-tool {min-height:30px;min-width:28px;justify-content:center;color:#e3e9f2;padding:5px}
 .om8c [data-floating-tools] button:hover:not(:disabled) {background:#354764;color:white}
+
+/* The authored frame targets 1920×1080 even when editor zoom narrows the viewport.
+   Keep template breakpoints aligned with the output. Inline layer edits still win. */
+@media (width < 48rem) {
+  .om8c .studio-output-frame .md\:text-base {font-size:var(--text-base)}
+  .om8c .studio-output-frame .md\:text-7xl {font-size:var(--text-7xl);line-height:var(--text-7xl--line-height)}
+}
