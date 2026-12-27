@@ -56,3 +56,12 @@
 .om8c .inspector-scope button[aria-pressed=true] {background:#324665;color:white}
 .om8c .studio-inspector-tabs[data-layer=true] {grid-template-columns:repeat(auto-fit,minmax(95px,1fr))}
 .om8c .studio-inspector-shell fieldset label {display:block;font-size:12px;color:#ccd2de}
+.om8c .studio-selection-toolbar[data-floating-tools] {
+  position:absolute;z-index:65;width:max-content;max-width:calc(100% - 16px);
+  border:1px solid #ffffff30;border-radius:15px;background:#20232bf7;
+  margin:0;gap:3px;padding:5px 7px;box-shadow:0 6px 18px #0006;
+  color:#cdd5df;font-size:12px;cursor:default;
+}
+.om8c [data-floating-tools] .floating-name {max-width:105px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#bad4ff;font-weight:600}
+.om8c [data-floating-tools] .studio-tool {min-height:30px;min-width:28px;justify-content:center;color:#e3e9f2;padding:5px}
+.om8c [data-floating-tools] button:hover:not(:disabled) {background:#354764;color:white}

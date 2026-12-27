@@ -1,3 +1,6 @@
+import {stepLayerStack} from '../../utils/layerStack';
+import {layerGroup} from '../../utils/workspaceEditing';
+import {ChevronUp as Raise,ChevronDown as Lower} from 'lucide-react';
 import {inspectorContext, inspectorKindLabel} from '../../utils/inspectorContext';
 import studioCss from './studioWorkspace.css?inline';
 import {SlidersHorizontal, Layers3, TextCursorInput, Shapes, Zap, Image as ImageIcon, Monitor} from 'lucide-react';
@@ -359,14 +362,20 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
     });
     return rects;
   };
+  const grouped=selectedIds.some(id=>layerGroup(selectedConfig,id));
+  const groupUnlocked=!selectedIds.some(id=>membersOfGroup(selectedConfig,id).some(member=>isLocked(selectedConfig,member)));
+  const canGroup=groupUnlocked && selectedIds.length>1 && selectedIds.length===context.editable.length;
+  const canUngroup=groupUnlocked && grouped && selectedIds.length===context.editable.length;
+  const orderPatch=(direction:'up'|'down')=>context.single&&selectedLayerId
+    ? stepLayerStack(selectedConfig,selectedLayerId,direction):{};
   const groupSelected=()=>{
-    if(selectedIds.length<2)return;
+    if(!canGroup)return;
     const groupId=`group-${Date.now()}-${Math.random().toString(36).slice(2,7)}`;
-    handleUpdate(assignGroup(selectedConfig,selectedIds,groupId));
+    applyEdit(assignGroup(selectedConfig,selectedIds,groupId));
   };
   const ungroupSelected=()=>{
-    if(!selectedIds.length)return;
-    handleUpdate(assignGroup(selectedConfig,selectedIds,undefined));
+    if(!canUngroup)return;
+    applyEdit(assignGroup(selectedConfig,selectedIds,undefined));
   };
   const alignSelected=(action:AlignAction)=>{
     if(selectedIds.length<2)return;
@@ -377,6 +386,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
     handleUpdate(distributeSelection(selectedConfig,selectedIds,measureLayers(),axis));
   };
   const duplicateSelected=()=>{
+    if(!context.canDuplicate)return;
     const result=duplicateCustomSelection(selectedConfig,selectedIds,()=>`layer-${Date.now()}-${Math.random().toString(36).slice(2,9)}`);
     if(!result.ids.length)return;
     handleUpdate(result.patch);selectIds(result.ids);openLayers();
@@ -471,6 +481,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
     return ()=>el.removeEventListener('wheel',onWheel);
   },[focusMode]);
   const startPan=(event:React.PointerEvent<HTMLDivElement>)=>{
+    if((event.target as HTMLElement).closest('[data-floating-tools]'))return;
     if(event.button!==1 && !(event.button===0&&(tool==='hand'||holdingSpaceRef.current)))return;
     event.preventDefault();event.stopPropagation();
     panRef.current={x:pan.x,y:pan.y,startX:event.clientX,startY:event.clientY,id:event.pointerId};
@@ -613,6 +624,29 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
 
   // Direct text editing is an editor-only textarea; OBS keeps rendering the same layer.
   const [inlineEditor,setInlineEditor]=useState<{id:string;contentKey?:string;draft:string}|null>(null);
+  const floating=useRef<HTMLDivElement>(null);
+  React.useLayoutEffect(()=>{
+    const area=workspaceRef.current, bar=floating.current, root=elementRef.current;
+    if(!area||!bar||!root)return;
+    const position=()=>{
+      const bounds=area.getBoundingClientRect();
+      const boxes=Array.from(root.querySelectorAll<HTMLElement>('[data-stdq-layer]'))
+        .filter(node=>selectedIds.includes(node.dataset.stdqLayer||''))
+        .map(node=>node.getBoundingClientRect()).filter(r=>r.width&&r.height);
+      const left=Math.min(...boxes.map(r=>r.left)),right=Math.max(...boxes.map(r=>r.right));
+      const top=Math.min(...boxes.map(r=>r.top))-bounds.top;
+      const bottom=Math.max(...boxes.map(r=>r.bottom))-bounds.top;
+      const x=boxes.length?(left+right)/2-bounds.left:bounds.width/2;
+      const h=bar.offsetHeight,w=bar.offsetWidth;
+      const y=!boxes.length?8:top>=h+20?top-h-12:bottom+h+20<=bounds.height?bottom+12:top>bounds.height-bottom?8:bounds.height-h-8;
+      bar.style.left=Math.max(8,Math.min(bounds.width-w-8,x-w/2))+'px';
+      bar.style.top=Math.max(8,Math.min(bounds.height-h-8,y))+'px';
+    };
+    position();
+    const observer=new ResizeObserver(position);
+    observer.observe(area);observer.observe(bar);
+    return ()=>observer.disconnect();
+  },[selectedIds,selectedConfig,previewWidth,zoom,pan,inlineEditor,isPanning,pane,previewOnly,comparePublished,focusMode,previewPhase]);
   const editorInputRef=useRef<HTMLTextAreaElement>(null);
   const inlineCancelRef=useRef(false);
   useEffect(()=>{if(inlineEditor)editorInputRef.current?.focus();},[inlineEditor?.id]);
@@ -1092,24 +1126,6 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
           </div>
         </div>
 
-        {selectedIds.length>0 && !previewOnly && <div className="studio-selection-toolbar" aria-label="Operaciones de selección">
-          <span className="text-[10px] font-mono text-orange-300 shrink-0">{selectedIds.length} {selectedIds.length===1?'CAPA':'CAPAS'}</span>
-          <span className="h-4 w-px bg-white/10"/>
-          <button disabled={selectedIds.length<2} onClick={groupSelected} title="Agrupar selección (Ctrl+G)" className="studio-tool"><Group size={14}/> Agrupar</button>
-          <button onClick={ungroupSelected} title="Desagrupar selección (Ctrl+Mayús+G)" className="studio-tool"><Ungroup size={14}/></button>
-          <button disabled={!selectedIds.some(id=>selectedConfig.layers?.some(l=>l.id===id))} onClick={duplicateSelected} title="Duplicar capas propias (Ctrl+D)" className="studio-tool"><CopyPlus size={14}/> Duplicar</button>
-          <span className="h-4 w-px bg-white/10"/>
-          <button disabled={selectedIds.length<2} onClick={()=>alignSelected('left')} title="Alinear a izquierda" className="studio-tool"><AlignStartVertical size={14}/></button>
-          <button disabled={selectedIds.length<2} onClick={()=>alignSelected('center-x')} title="Alinear centros horizontales" className="studio-tool"><AlignHorizontalJustifyCenter size={14}/></button>
-          <button disabled={selectedIds.length<2} onClick={()=>alignSelected('right')} title="Alinear a derecha" className="studio-tool"><AlignEndVertical size={14}/></button>
-          <button disabled={selectedIds.length<2} onClick={()=>alignSelected('top')} title="Alinear arriba" className="studio-tool"><AlignStartHorizontal size={14}/></button>
-          <button disabled={selectedIds.length<2} onClick={()=>alignSelected('center-y')} title="Alinear centros verticales" className="studio-tool"><AlignVerticalJustifyCenter size={14}/></button>
-          <button disabled={selectedIds.length<2} onClick={()=>alignSelected('bottom')} title="Alinear abajo" className="studio-tool"><AlignEndHorizontal size={14}/></button>
-          <span className="h-4 w-px bg-white/10"/>
-          <button disabled={selectedIds.length<3} onClick={()=>distributeSelected('x')} title="Distribuir equitativamente en horizontal" className="studio-tool"><Columns3 size={14}/></button>
-          <button disabled={selectedIds.length<3} onClick={()=>distributeSelected('y')} title="Distribuir equitativamente en vertical" className="studio-tool"><Rows3 size={14}/></button>
-          <button onClick={()=>selectIds([])} title="Limpiar selección (Escape)" className="studio-tool">×</button>
-        </div>}
         {assetError && <div role="alert" className="px-5 py-2 text-xs text-rose-300 border-b border-rose-500/20">{assetError} <button onClick={()=>setAssetError('')} className="ml-2 underline">Cerrar</button></div>}
 
         {/* Scaled 16:9 Canvas Viewport */}
@@ -1124,6 +1140,32 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
             <span className="rounded-lg bg-black/60 px-2.5 py-1.5 border border-white/10">{comparePublished?'VISTA PUBLICADA · SOLO LECTURA':'BORRADOR · PREVIEW SEGURA'}</span>
             <span className="rounded-lg bg-black/60 px-2.5 py-1.5 border border-white/10">{zoom}% · {selectedConfig.name}</span>
           </div>
+        {context.entries.length>0 && !previewOnly && !comparePublished && !inlineEditor && !isPanning && <div data-floating-tools="" ref={floating} role="group" onPointerDown={e=>e.stopPropagation()} className="studio-selection-toolbar" aria-label="Operaciones de selección">
+          <span className="floating-name" title={context.name}>{context.name}</span>
+          <span className="h-4 w-px bg-white/10"/>
+          {context.locked&&<span>Bloqueada</span>}
+          {context.canEditText&&selectedLayerId&&<button className="studio-tool" onClick={()=>startInlineEdit(selectedLayerId)} title="Editar texto seleccionado"><Type size={15}/>Texto</button>}
+          {context.single&&!context.locked&&(['up','down'] as const).map(direction=>{
+            const patch=orderPatch(direction);
+            return <button className="studio-tool" key={direction} disabled={!patch.layerOrder} title={direction==='up'?'Subir un nivel':'Bajar un nivel'}
+              onClick={()=>applyEdit(patch)}>{direction==='up'?<Raise size={16}/>:<Lower size={16}/>}</button>;
+          })}
+          {canGroup&&<button onClick={groupSelected} title="Agrupar selección (Ctrl+G)" className="studio-tool"><Group size={14}/> Agrupar</button>}
+          {canUngroup&&<button onClick={ungroupSelected} title="Desagrupar selección (Ctrl+Mayús+G)" className="studio-tool"><Ungroup size={14}/> Separar</button>}
+          {context.canDuplicate&&<button onClick={duplicateSelected} title="Duplicar capas propias (Ctrl+D)" className="studio-tool"><CopyPlus size={14}/> Duplicar</button>}
+          {context.editable.length>1&&<>
+          <button onClick={()=>alignSelected('left')} title="Alinear a izquierda" className="studio-tool"><AlignStartVertical size={14}/></button>
+          <button onClick={()=>alignSelected('center-x')} title="Alinear centros horizontales" className="studio-tool"><AlignHorizontalJustifyCenter size={14}/></button>
+          <button onClick={()=>alignSelected('right')} title="Alinear a derecha" className="studio-tool"><AlignEndVertical size={14}/></button>
+          <button onClick={()=>alignSelected('top')} title="Alinear arriba" className="studio-tool"><AlignStartHorizontal size={14}/></button>
+          <button onClick={()=>alignSelected('center-y')} title="Alinear centros verticales" className="studio-tool"><AlignVerticalJustifyCenter size={14}/></button>
+          <button onClick={()=>alignSelected('bottom')} title="Alinear abajo" className="studio-tool"><AlignEndHorizontal size={14}/></button>
+          <span className="h-4 w-px bg-white/10"/>
+          <button disabled={context.editable.length<3} onClick={()=>distributeSelected('x')} title="Distribuir equitativamente en horizontal" className="studio-tool"><Columns3 size={14}/></button>
+          <button disabled={context.editable.length<3} onClick={()=>distributeSelected('y')} title="Distribuir equitativamente en vertical" className="studio-tool"><Rows3 size={14}/></button>
+          </>}
+          <button onClick={()=>selectIds([])} title="Limpiar selección (Escape)" className="studio-tool">×</button>
+        </div>}
           <div ref={viewportRef}
             style={{width:previewWidth, left:'50%',top:'50%',transform:`translate(-50%, -50%) translate(${pan.x}px, ${pan.y}px) scale(${zoom/100})`,transformOrigin:'center center'}}
             className={`absolute aspect-video rounded-xl shadow-[0_18px_90px_rgba(0,0,0,.65)] border border-white/15 overflow-hidden ${
