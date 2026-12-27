@@ -1,3 +1,4 @@
+import {HeadlineFit} from '../studio/HeadlineFit';
 import {stepLayerStack} from '../../utils/layerStack';
 import {layerGroup} from '../../utils/workspaceEditing';
 import {ChevronUp as Raise,ChevronDown as Lower} from 'lucide-react';
@@ -1143,6 +1144,12 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
 
         {assetError && <div role="alert" className="px-5 py-2 text-xs text-rose-300 border-b border-rose-500/20">{assetError} <button onClick={()=>setAssetError('')} className="ml-2 underline">Cerrar</button></div>}
 
+        {!comparePublished&&!previewOnly&&previewPhase==='idle'&&<HeadlineFit
+          key={selectionKey+':'+timelineReplay} canvas={elementRef} config={selectedConfig}
+          onFit={fontSize=>{
+            const headline=selectedConfig.layerOverrides?.headline;
+            if(!headline?.locked)applyEdit({layerOverrides:{...selectedConfig.layerOverrides,headline:{...headline,fontSize}}});
+          }}/>}
         {/* Scaled 16:9 Canvas Viewport */}
         <div ref={workspaceRef} className={`flex-1 min-h-0 overflow-hidden relative select-none ${isPanning||tool==='hand'||holdingSpace?'cursor-grabbing':'cursor-default'}`}
           onPointerDownCapture={startPan} onPointerMove={movePan} onPointerUp={stopPan} onPointerCancel={stopPan}

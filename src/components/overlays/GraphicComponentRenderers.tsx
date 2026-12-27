@@ -1,7 +1,7 @@
 import React from 'react';
 import { EditorialComponentConfig, CountdownState } from '../../types';
 import { formatTime } from '../../utils/animationEngine';
-import { templateLayerProps } from '../../utils/graphicLayers';
+import { templateLayerProps, mergeTemplateStyle } from '../../utils/graphicLayers';
 import {layerStackZ} from '../../utils/layerStack';
 import {BrandLogoLayer} from './BrandLogoLayer';
 import { Quote as QuoteIcon } from 'lucide-react';
@@ -38,7 +38,7 @@ export const GraphicComponentRenderer: React.FC<GraphicRendererProps> = React.me
 
   const layer = (id: string, base?: React.CSSProperties) => {
     const props = templateLayerProps(config, id, isCanvasPreview ? selectedLayerId : null);
-    return { ...props, style: { ...base, ...props.style } };
+    return { ...props, style: mergeTemplateStyle(base,props.style) };
   };
 
   // Custom typography style
@@ -118,14 +118,14 @@ export const GraphicComponentRenderer: React.FC<GraphicRendererProps> = React.me
           <div {...layer('accent')} className="w-2.5 h-16 rounded-full bg-[#FF6B00] shrink-0 shadow-lg shadow-[#FF6B00]/40" />
           <div className="flex-1 min-w-0">
             {content.category && (
-              <span {...layer('kicker')} className="text-xs font-extrabold text-[#FF6B00] tracking-wider uppercase block mb-1">
+              <span {...layer('kicker')} className="text-xs font-extrabold text-[#FF6B00] tracking-wider uppercase block mb-0.5">
                 {content.category}
               </span>
             )}
             <div {...layer('headline', textStyle)} className="truncate">
               {content.phrase ?? 'Frase destacada del programa...'}
             </div>
-            {content.author && <div {...layer('author')} className="text-xs text-slate-300 mt-1">{content.author}</div>}
+            {content.author && <div {...layer('author')} className="text-xs text-slate-300 mt-0.5">{content.author}</div>}
           </div>
         </div>
       );
@@ -151,13 +151,13 @@ export const GraphicComponentRenderer: React.FC<GraphicRendererProps> = React.me
 
     case 'section':
       return (
-        <div style={containerStyle} className="flex flex-col justify-center select-none space-y-1">
+        <div style={containerStyle} className="flex flex-col justify-center select-none space-y-0.5">
           {content.badge && (
             <span {...layer('badge')} className="text-[11px] font-extrabold uppercase tracking-widest text-[#FF6B00]">
               {content.badge}
             </span>
           )}
-          <div {...layer('headline', textStyle)} className="truncate">
+          <div {...layer('headline', textStyle)} className="truncate shrink-0">
             {content.title ?? 'Sección del Programa'}
           </div>
           {content.detail && (

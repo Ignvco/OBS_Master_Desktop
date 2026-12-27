@@ -82,3 +82,10 @@ export function moveGraphicLayer<T extends {x?:number;y?:number}>(layer: T, dx: 
 export function resizeGraphicLayer<T extends {width?:number;height?:number}>(layer: T, dw: number, dh: number): T {
   return {...layer, width: Math.max(16, Math.round((layer.width ?? 200) + dw)), height: Math.max(16, Math.round((layer.height ?? 80) + dh))};
 }
+
+// Missing overrides inherit the authored template. Zero is a valid override.
+export function mergeTemplateStyle(base:CSSProperties|undefined,layer:CSSProperties):CSSProperties {
+  if(!base)return layer;
+  const defined=Object.entries(layer).filter(([,value])=>value!==undefined);
+  return {...base,...Object.fromEntries(defined)};
+}
