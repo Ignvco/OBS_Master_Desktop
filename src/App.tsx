@@ -1282,9 +1282,10 @@ export default function App() {
             onUpdateComponent={handleUpdateComponent}
             saveStatus={componentSaveStatus}
             onRetrySave={() => {
+              const revision = componentRevision.current;
               setComponentSaveStatus('saving');
               void SharedStation.publish({draftComponents: componentsRef.current,draftCustomComponents:customRef.current})
-                .then(()=>setComponentSaveStatus('saved'))
+                .then(() => { if (revision === componentRevision.current) setComponentSaveStatus('saved'); })
                 .catch(err=>{setComponentSaveStatus('error');showToast('error','No se pudo guardar borrador',err.message);});
             }}
             publishedComponents={publishedComponents}
