@@ -16,6 +16,7 @@ import {
 } from '../../types';
 import { GraphicComponentRenderer } from '../overlays/GraphicComponentRenderers';
 import { BrandLogoLayer, DefaultBranding } from '../overlays/BrandLogoLayer';
+import {useUploadTarget} from '../../hooks/useUploadTarget';
 import { uploadLogo } from '../../services/logoUpload';
 import { LibraryService } from '../../services/libraryService';
 import { DEFAULT_COMPONENT_GLYPH } from '../overlays/ComponentGlyph';
@@ -396,6 +397,8 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
     if(!result.ids.length)return;
     handleUpdate(result.patch);selectIds(result.ids);openLayers();
   };
+  const captureTarget=useUploadTarget(selectedConfig,selectionKey,comparePublished);
+  const staleUpload='El borrador cambió durante la carga. Vuelve a seleccionar el archivo para aplicarlo.';
   const addAssetToCanvas=(assetUrl:string,name:string)=>{
     if(comparePublished)return;
     if(!/^\/api\/station\/(?:media\/|assets\/)/.test(assetUrl)){
@@ -412,12 +415,12 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
     if(!file)return;
     if(!['image/png','image/jpeg','image/webp'].includes(file.type)){setAssetError('Solo se admiten PNG, JPG o WebP (máximo 15 MB).');return;}
     if(file.size>15*1024*1024){setAssetError('La imagen supera los 15 MB recomendados para emisión.');return;}
-    const selectedDocumentKey=selectionKey;
+    const currentTarget=captureTarget();
     setAssetBusy(true);setAssetError('');
     try{
       const result=await LibraryService.upload(file);
       setStudioAssets(result.library.assets.filter(a=>a.type==='image'&&!a.isMissing));
-      if(selectedDocumentKey===selectionKey)addAssetToCanvas(result.asset.url,result.asset.name);
+      if(currentTarget())addAssetToCanvas(result.asset.url,result.asset.name);
       else setAssetError('Imagen guardada en Biblioteca. Selecciona el componente original para colocarla.');
     }catch(err){setAssetError(err instanceof Error?err.message:'No se pudo importar imagen');}
     finally{setAssetBusy(false);setAssetDrag(false);}
@@ -700,7 +703,9 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
     if (!file) return;
     setUploadError(''); setUploadingGlyph(true);
     try {
+      const currentTarget=captureTarget();
       const url = await uploadLogo(file);
+      if(!currentTarget()){setUploadError(staleUpload);return;}
       updateGlyph({ mode: 'image', assetUrl: url });
     } catch (err: any) { setUploadError(err.message || 'No se pudo cargar el icono'); }
     finally { setUploadingGlyph(false); }
@@ -711,7 +716,9 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
     setUploadError('');
     setUploadingLogo(true);
     try {
+      const currentTarget=captureTarget();
       const assetUrl = await uploadLogo(file);
+      if(!currentTarget()){setUploadError(staleUpload);return;}
       updateBranding({ assetUrl, visible: true });
     } catch (err: any) {
       setUploadError(err.message || 'No se pudo subir el logo');
@@ -1426,7 +1433,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
           {activeInspectorTab==='smart'&&<SmartInspector key={JSON.stringify([selectionKey,...selectedIds])} config={selectedConfig} ids={context.entries.map(e=>e.id)} onUpdate={handleUpdate}
             onOpenAdvanced={()=>setActiveInspectorTab('layers')} onEditText={startInlineEdit} onClearSelection={()=>selectIds([])}/>}
           {activeInspectorTab === 'layers' && (!layerScope||singleEditable) && (
-            <LayerEditorPanel config={selectedConfig} selectedId={selectedIds.length===1?selectedLayerId:null} onSelect={selectOne} onSelectNewLayer={id=>selectIds([id])}
+            <LayerEditorPanel key={selectionKey} readOnly={comparePublished} config={selectedConfig} selectedId={selectedIds.length===1?selectedLayerId:null} onSelect={selectOne} onSelectNewLayer={id=>selectIds([id])}
               onUpdate={handleUpdate} onBranding={()=>setActiveInspectorTab('branding')} onReplay={()=>playPreview(false)} />
           )}
           {/* TAB 1: CONTENIDO */}

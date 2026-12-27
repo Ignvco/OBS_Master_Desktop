@@ -1,3 +1,4 @@
+import {shapePresets} from '../../utils/creativeStyles';
 import {inspectorContext} from '../../utils/inspectorContext';
 import React, {useEffect,useState} from 'react';
 import {BookmarkPlus,BookOpen,Check,Lock,RefreshCw,Save,Trash2,Type} from 'lucide-react';
@@ -121,6 +122,10 @@ export const SmartInspector:React.FC<Props>=({config,ids,onUpdate,onOpenAdvanced
           <NumericControl label="Radio de esquinas" value={numeric('borderRadius',0)} min={0} max={1000} onChange={v=>patch('borderRadius',v)}/>
         </>}
         {context.kind==='image'&&context.entries.every(e=>e.custom)&&<>
+          <label>Máscara de imagen<select className={field} value={first.shapePreset||'rectangle'} onChange={e=>patch('shapePreset',e.target.value)}>
+            {shapePresets.map(({value,label})=><option key={value} value={value}>{label}</option>)}
+          </select></label>
+          {(!first.shapePreset||first.shapePreset==='rectangle')&&<NumericControl label="Radio de esquinas" value={numeric('borderRadius',0)} min={0} max={1000} onChange={v=>patch('borderRadius',v)}/>}
           <label>Ajuste de imagen<select className={field} value={first.imageFit||'contain'} onChange={e=>patch('imageFit',e.target.value)}>
             <option value="contain">Ajustar completa</option><option value="cover">Rellenar y recortar</option>
           </select></label>

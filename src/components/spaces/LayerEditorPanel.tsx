@@ -1,3 +1,4 @@
+import {useUploadTarget} from '../../hooks/useUploadTarget';
 import React, { useState } from 'react';
 import type { EditorialComponentConfig, GraphicLayer, LayerOverride } from '../../types';
 import { editableTemplateLayersFor, makeGraphicLayer } from '../../utils/graphicLayers';
@@ -12,6 +13,7 @@ import {creativeComposition,creativeRecipes} from '../../utils/creativeCompositi
 import {stepLayerStack} from '../../utils/layerStack';
 
 interface Props {
+  readOnly?:boolean;
   config: EditorialComponentConfig;
   selectedId: string | null;
   onSelect: (id: string | null) => void;
@@ -24,7 +26,7 @@ interface Props {
 const field = 'w-full rounded-lg border border-white/10 bg-[#11151d] px-2 py-1.5 text-xs text-white focus:outline-none focus:ring-1 focus:ring-[#FF6B00]';
 const cap = 'block text-[10px] uppercase tracking-wider text-slate-400 font-bold mb-1';
 
-export const LayerEditorPanel: React.FC<Props> = ({config,selectedId,onSelect,onSelectNewLayer,onUpdate,onBranding,onReplay}) => {
+export const LayerEditorPanel: React.FC<Props> = ({config,readOnly=false,selectedId,onSelect,onSelectNewLayer,onUpdate,onBranding,onReplay}) => {
   const [uploadBusy, setUploadBusy] = useState(false);
   const [showRecipes,setShowRecipes]=useState(false);
   const [uploadError, setUploadError] = useState('');
@@ -61,10 +63,16 @@ export const LayerEditorPanel: React.FC<Props> = ({config,selectedId,onSelect,on
     const patch=stepLayerStack(config,selectedId,direction===1?'up':'down');
     if(patch.layerOrder)onUpdate(patch);
   };
+  const captureTarget=useUploadTarget(config,selectedId,readOnly);
   const handleImage = async (file?:File) => {
-    if (!file || !chosenCustom || chosenCustom.kind !== 'image') return;
+    if (!file || readOnly || !chosenCustom || chosenCustom.locked || chosenCustom.kind !== 'image') return;
     setUploadBusy(true);setUploadError('');
-    try { updateCustom({assetUrl:await uploadLogo(file)}); }
+    const currentTarget=captureTarget();
+    try {
+      const assetUrl=await uploadLogo(file);
+      if(!currentTarget()){setUploadError('La selección o el borrador cambió. Vuelve a seleccionar la imagen.');return;}
+      updateCustom({assetUrl});
+    }
     catch(e:any) {setUploadError(e.message || 'No se pudo importar imagen');}
     finally {setUploadBusy(false);}
   };
@@ -129,7 +137,7 @@ export const LayerEditorPanel: React.FC<Props> = ({config,selectedId,onSelect,on
       {chosenCustom&&<label><span className={cap}>Nombre de capa</span><input className={field} value={chosenCustom.name} onChange={e=>updateCustom({name:e.target.value})}/></label>}
       {chosenBuiltin?.contentKey && typeof config.content[chosenBuiltin.contentKey] === 'string' && <label><span className={cap}>Texto</span><textarea rows={2} className={`${field} resize-y`} value={config.content[chosenBuiltin.contentKey]} onChange={e=>onUpdate({content:{...config.content,[chosenBuiltin.contentKey!]:e.target.value}})}/></label>}
       {chosenCustom?.kind==='text'&&<label><span className={cap}>Texto</span><textarea rows={3} className={`${field} resize-y`} value={chosenCustom.text??''} onChange={e=>updateCustom({text:e.target.value})}/></label>}
-      {chosenCustom?.kind==='image'&&<label className="block"><span className={cap}>Imagen PNG, JPG o WebP</span><input type="file" accept="image/png,image/jpeg,image/webp" disabled={uploadBusy} className={field} onChange={e=>{void handleImage(e.target.files?.[0]);e.target.value='';}}/>{uploadError&&<span className="text-rose-400">{uploadError}</span>}{chosenCustom.assetUrl&&<img src={chosenCustom.assetUrl} alt="Vista previa" className="max-h-24 object-contain mx-auto mt-2"/>}</label>}
+      {chosenCustom?.kind==='image'&&<label className="block"><span className={cap}>Imagen PNG, JPG o WebP</span><input type="file" accept="image/png,image/jpeg,image/webp" disabled={uploadBusy||readOnly||chosenCustom.locked} className={field} onChange={e=>{void handleImage(e.target.files?.[0]);e.target.value='';}}/>{uploadError&&<span className="text-rose-400">{uploadError}</span>}{chosenCustom.assetUrl&&<img src={chosenCustom.assetUrl} alt="Vista previa" className="max-h-24 object-contain mx-auto mt-2"/>}</label>}
       {(selectedId==='logo' && config.type==='logo-bug' || selectedId==='brand-logo') && <button type="button" onClick={onBranding} className="w-full p-2 bg-[#FF6B00]/20 border border-[#FF6B00]/30 rounded-xl text-white">Abrir ajustes del logo original</button>}
       <section className="rounded-xl border border-white/10 bg-[#0C0E13] p-3 space-y-3" aria-label="Transformación precisa">
         <strong className="text-[10px] tracking-wider uppercase text-white">Transformar · Arrastra ↔ o edita valores</strong>
