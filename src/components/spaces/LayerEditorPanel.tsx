@@ -201,13 +201,14 @@ export const LayerEditorPanel: React.FC<Props> = ({config,readOnly=false,selecte
       </section>
       {chosenCustom?.kind==='text'&&<section className="rounded-xl border border-white/10 bg-[#0C0E13] p-3 space-y-3" aria-label="Tipografía individual">
         <strong className="text-[10px] tracking-wider uppercase text-white">Tipografía · Capa independiente</strong>
-        <label><span className={cap}>Familia</span><select className={field} value={chosenCustom.fontFamily??'Plus Jakarta Sans'} onChange={e=>updateCustom({fontFamily:e.target.value})}>
-          {['Plus Jakarta Sans','Barlow Condensed','Playfair Display','Space Grotesk','JetBrains Mono'].map(font=><option key={font}>{font}</option>)}
+        <label><span className={cap}>Familia</span><select className={field} value={chosenCustom.fontFamily||''} onChange={e=>updateCustom({fontFamily:e.target.value||undefined})}>
+          <option value="">Heredar del lienzo</option>
+          {['Plus Jakarta Sans','Barlow Condensed','Playfair Display','Space Grotesk','JetBrains Mono','sans-serif','serif','monospace'].map(font=><option key={font}>{font}</option>)}
         </select></label>
         <div className="grid grid-cols-2 gap-2">
           <NumericControl label="Tamaño" value={chosenCustom.fontSize??34} min={8} max={500} onChange={v=>num('fontSize',v)}/>
-          <NumericControl label="Tracking" value={chosenCustom.letterSpacing??0} min={-20} max={80} step={.5} onChange={v=>updateCustom({letterSpacing:v})}/>
-          <NumericControl label="Interlineado" value={chosenCustom.lineHeight??1.2} min={.6} max={3} step={.05} unit="×" onChange={v=>updateCustom({lineHeight:v})}/>
+          <NumericControl label="Tracking" value={chosenCustom.letterSpacing??-0.176} min={-20} max={80} step={.5} onChange={v=>updateCustom({letterSpacing:v})}/>
+          <NumericControl label="Interlineado" value={chosenCustom.lineHeight??1.5} min={.6} max={3} step={.05} unit="×" onChange={v=>updateCustom({lineHeight:v})}/>
           <label><span className={cap}>Peso</span><select className={field} value={chosenCustom.fontWeight??700} onChange={e=>updateCustom({fontWeight:Number(e.target.value)})}>
             {[300,400,500,600,700,800,900].map(n=><option key={n} value={n}>{n}</option>)}
           </select></label>

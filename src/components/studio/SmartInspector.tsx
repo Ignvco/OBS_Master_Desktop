@@ -1,3 +1,4 @@
+import {TextFitNotice} from './TextFitNotice';
 import {shapePresets} from '../../utils/creativeStyles';
 import {inspectorContext} from '../../utils/inspectorContext';
 import React, {useEffect,useState} from 'react';
@@ -13,6 +14,7 @@ import {StudioPresetsService} from '../../services/studioPresetsService';
 import {NumericControl,ColorControl} from './PrecisionControls';
 
 interface Props {
+  canvas:React.RefObject<HTMLDivElement|null>;
   config: EditorialComponentConfig;
   ids: string[];
   onUpdate:(patch:Partial<EditorialComponentConfig>)=>void;
@@ -25,7 +27,7 @@ const control='rounded-lg border border-white/10 px-2.5 py-2 text-xs hover:bg-wh
 const wrap='rounded-xl border border-white/10 bg-[#0C0E13] p-3 space-y-3';
 const createId=()=>`preset-${Date.now()}-${Math.random().toString(36).slice(2,10)}`;
 
-export const SmartInspector:React.FC<Props>=({config,ids,onUpdate,onOpenAdvanced,onEditText,onClearSelection})=>{
+export const SmartInspector:React.FC<Props>=({canvas,config,ids,onUpdate,onOpenAdvanced,onEditText,onClearSelection})=>{
   const context=inspectorContext(config,ids);
   const firstId=context.editable[0]?.id??ids[0];
   const custom=config.layers?.find(l=>l.id===firstId);
@@ -135,6 +137,24 @@ export const SmartInspector:React.FC<Props>=({config,ids,onUpdate,onOpenAdvanced
           {single&&!custom?.assetUrl&&<p>Agrega la imagen desde Avanzado.</p>}
         </>}
         {allText&&<>
+          {single&&custom?.kind==='text'&&<>
+            <TextFitNotice root={canvas} layer={custom} onFit={v=>patch('fontSize',v)}/>
+            <label>Familia tipográfica<select className={field} value={custom.fontFamily||''} onChange={e=>patch('fontFamily',e.target.value||undefined)}>
+              <option value="">Heredar del lienzo</option>
+              {['Plus Jakarta Sans','Barlow Condensed','Playfair Display','Space Grotesk','JetBrains Mono','sans-serif','serif','monospace'].map(f=><option key={f}>{f}</option>)}
+            </select></label>
+            <div className="grid grid-cols-2 gap-2">
+              <NumericControl label="Interlineado" value={custom.lineHeight??1.5} min={.6} max={3} step={.05} unit="×" onChange={v=>patch('lineHeight',v)}/>
+              <NumericControl label="Espaciado" value={custom.letterSpacing??-0.176} min={-20} max={80} step={.5} onChange={v=>patch('letterSpacing',v)}/>
+            </div>
+            <NumericControl label="Borde de caja" value={custom.borderWidth??0} min={0} max={40} onChange={v=>patch('borderWidth',v)}/>
+            {(custom.borderWidth??0)>0&&<ColorControl label="Color del borde" value={custom.borderColor??'#FFFFFF'} onChange={v=>patch('borderColor',v)}/>}
+            {config.geometry.hideBorders&&<p>Los bordes están ocultos en esta gráfica.</p>}
+            {config.geometry.flatMode&&<p>El modo plano oculta las sombras.</p>}
+            <label>Sombra de caja<select className={field} value={custom.shadowPreset||'none'} onChange={e=>patch('shadowPreset',e.target.value)}>
+              {Object.entries({none:'Sin sombra',soft:'Suave',lifted:'Elevada',glow:'Resplandor',deep:'Profunda'}).map(([value,name])=><option key={value} value={value}>{name}</option>)}
+            </select></label>
+          </>}
           <NumericControl label="Tamaño de fuente" value={numeric('fontSize',config.font.size)} min={8} max={600} onChange={v=>patch('fontSize',v)}/>
           <div className="grid grid-cols-3 gap-1.5">
             {(['left','center','right'] as const).map(a=><button type="button" key={a} className={control} onClick={()=>patch('textAlign',a)}>{a==='left'?'Izq.':a==='center'?'Centro':'Der.'}</button>)}

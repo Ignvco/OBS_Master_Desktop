@@ -1280,7 +1280,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
                     transform: `scale(${previewWidth / 1920 * canvasConfig.geometry.scale}) rotate(${canvasConfig.geometry.rotation}deg)`,
                     transformOrigin: 'top left',
                   }}>
-                    <div className="relative" style={{ width: canvasConfig.geometry.width, height: canvasConfig.geometry.height }}>
+                    <div className="relative" style={{ width: canvasConfig.geometry.width, height: canvasConfig.geometry.height, fontFamily:"var(--font-sans)", letterSpacing:"-0.011rem" }}>
                       <GraphicComponentRenderer config={canvasConfig} isCanvasPreview={true} selectedLayerId={previewOnly||selectedIds.length>1?null:selectedLayerId} />
                       {!Array.isArray(selectedConfig.layerOrder) && <BrandLogoLayer config={canvasConfig}/>}
                     </div>
@@ -1430,7 +1430,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
             <p className="text-slate-300">Agrupa, alinea o distribuye desde la barra del lienzo. Arrastra cualquiera de las seleccionadas para moverlas juntas. Ctrl+clic para sumar o quitar capas.</p>
             <button className="text-orange-200 underline" onClick={()=>selectIds([])}>Limpiar selección</button>
           </div>}
-          {activeInspectorTab==='smart'&&<SmartInspector key={JSON.stringify([selectionKey,...selectedIds])} config={selectedConfig} ids={context.entries.map(e=>e.id)} onUpdate={handleUpdate}
+          {activeInspectorTab==='smart'&&<SmartInspector canvas={elementRef} key={JSON.stringify([selectionKey,...selectedIds])} config={selectedConfig} ids={context.entries.map(e=>e.id)} onUpdate={handleUpdate}
             onOpenAdvanced={()=>setActiveInspectorTab('layers')} onEditText={startInlineEdit} onClearSelection={()=>selectIds([])}/>}
           {activeInspectorTab === 'layers' && (!layerScope||singleEditable) && (
             <LayerEditorPanel key={selectionKey} readOnly={comparePublished} config={selectedConfig} selectedId={selectedIds.length===1?selectedLayerId:null} onSelect={selectOne} onSelectNewLayer={id=>selectIds([id])}
