@@ -85,3 +85,14 @@ export function makeEpisode(source: EpisodeData, number: number, title: string, 
     rundown: base.rundown.map(b => ({ ...b, id: `block-${crypto.randomUUID()}`, status: 'pending' as const })),
   };
 }
+
+// Only a restore carries both documents. Normal writes keep their own limits.
+export const STATION_BYTES = 2_000_000;
+export const CATALOG_BYTES = 3_000_000;
+export const RESTORE_BYTES = STATION_BYTES + CATALOG_BYTES + 1024;
+
+export function restoreSizeError(station: object, catalog: unknown): string | undefined {
+  const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
+  if (bytes(station) > STATION_BYTES) return 'La estación supera 2 MB. Reduce el episodio o los diseños antes de restaurar.';
+  if (catalog && bytes(catalog) > CATALOG_BYTES) return 'El catálogo supera 3 MB. Reduce su contenido antes de restaurar.';
+}

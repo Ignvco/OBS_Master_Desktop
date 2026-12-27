@@ -10,9 +10,10 @@ import type {
   BroadcastStateSnapshot, ComponentType, CountdownState, EditorialComponentConfig,
   EpisodeData, LibraryCatalog, LibrarySettings, MediaAsset, CustomComponentRegistry,
 } from '../../types';
+import { INITIAL_COMPONENTS } from '../../constants/initialData';
 import { LibraryService } from '../../services/libraryService';
 import { StorageService } from '../../services/storage';
-import { emptyLibrary, isEpisode, isLibrary, makeEpisode, nextEpisodeNumber } from '../../utils/libraryCatalog';
+import { emptyLibrary, isEpisode, isLibrary, makeEpisode, nextEpisodeNumber, restoreSizeError } from '../../utils/libraryCatalog';
 import {isCustomRegistry} from '../../utils/componentRegistry';
 
 interface Props {
@@ -34,8 +35,28 @@ const textButton = 'inline-flex items-center gap-1.5 text-xs font-semibold text-
 const formatSize = (bytes?: number) => bytes === undefined ? '—' : bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB`;
 const dateLabel = (date: string) => { const n = new Date(date); return Number.isNaN(n.valueOf()) ? date : n.toLocaleDateString('es-CL'); };
 
+function checkBackup(snapshot: BroadcastStateSnapshot) {
+  const { components, episode, customComponents, countdown, library } = snapshot;
+  const record = (v: unknown) => !!v && typeof v === 'object' && !Array.isArray(v);
+  if (!record(components) || Object.keys(components).some(key => !Object.hasOwn(INITIAL_COMPONENTS, key))) {
+    throw new Error('El respaldo contiene plantillas desconocidas.');
+  }
+  for (const id of Object.keys(INITIAL_COMPONENTS) as ComponentType[]) {
+    const g = components?.[id];
+    if (!g || g.id !== id || g.type !== id || !record(g.content) || !record(g.geometry) ||
+        !record(g.font) || !record(g.animation) || typeof g.visibleInOBS !== 'boolean') {
+      throw new Error('Plantilla incompleta o inválida: ' + id);
+    }
+  }
+  if (!Number.isFinite(countdown?.remainingSeconds) || typeof countdown?.isRunning !== 'boolean') {
+    throw new Error('El temporizador del respaldo no es válido.');
+  }
+  const error = restoreSizeError({ episode, draftComponents: components, draftCustomComponents: customComponents, countdown }, library);
+  if (error) throw new Error(error);
+}
+
 function downloadJSON(name: string, obj: unknown) {
-  const blob = new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' });
+  const blob = new Blob([JSON.stringify(obj)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url; link.download = name; document.body.append(link); link.click(); link.remove();
@@ -110,7 +131,7 @@ export const AssetLibrarySpace: React.FC<Props> = ({
     if (!clone) next.subtitle = newSubtitle.trim();
     const result = await act(() => LibraryService.saveEpisode(next), clone ? 'Episodio duplicado' : 'Episodio creado', setLibrary);
     if (result) {
-      if (library.settings.backupBeforeSwitch) { try { StorageService.createBackup(episode, components, countdown, library); } catch (err: any) { onShowToast('warning', 'No se pudo respaldar el episodio anterior', err.message); } }
+      if (library.settings.backupBeforeSwitch) { try { StorageService.createBackup(episode, components, countdown, library, customComponents); } catch (err: any) { onShowToast('warning', 'No se pudo respaldar el episodio anterior', err.message); } }
       onUpdateEpisode(next); setSelectedId(next.id); setNewTitle(''); setNewSubtitle('');
       setBackups(StorageService.getBackups());
     }
@@ -120,7 +141,7 @@ export const AssetLibrarySpace: React.FC<Props> = ({
     if (record.id === episode.id) return;
     // Current episode is saved by App whenever preparation or its details change.
     if (library.settings.backupBeforeSwitch) {
-      try { StorageService.createBackup(episode, components, countdown, library); setBackups(StorageService.getBackups()); }
+      try { StorageService.createBackup(episode, components, countdown, library, customComponents); setBackups(StorageService.getBackups()); }
       catch (err: any) { onShowToast('error', 'No se pudo crear el respaldo de seguridad', err.message); return; }
     }
     onUpdateEpisode(record); setSelectedId(record.id);
@@ -189,24 +210,26 @@ export const AssetLibrarySpace: React.FC<Props> = ({
     if (asset.type !== 'image' || asset.isMissing) return;
     const cfg = components['logo-bug'];
     onUpdateComponent({ ...cfg, branding: { ...(cfg.branding || { visible:true, width:120, x:18, y:5, rotation:0, opacity:1 }), assetUrl: asset.url }, updatedAt: new Date().toISOString() });
-    onShowToast('info', 'Imagen aplicada a la mosca', 'Se está sincronizando con la fuente de OBS.');
+    onShowToast('info', 'Imagen aplicada al borrador de la mosca', 'Publica desde Content Studio para actualizar OBS.');
   }
 
   function exportStation() {
-    downloadJSON(`STDQ_estacion_biblioteca_${new Date().toISOString().slice(0,10)}.json`, {
-      version: 3, timestamp: new Date().toISOString(), episode, components, customComponents, countdown, library,
-    });
-    onShowToast('info', 'Respaldo JSON descargado', 'Incluye catálogo y diseños; no incluye los archivos multimedia físicos.');
+    const snapshot = { version: 3, timestamp: new Date().toISOString(), episode, components, customComponents, countdown, library };
+    try { checkBackup(snapshot); }
+    catch (err: any) { onShowToast('error', 'No se pudo exportar', err.message); return; }
+    downloadJSON(`STDQ_estacion_biblioteca_${snapshot.timestamp.slice(0,10)}.json`, snapshot);
+    onShowToast('info', 'Descarga de respaldo iniciada', 'Incluye catálogo y diseños; no incluye los archivos multimedia físicos.');
   }
 
   async function importFile(file?: File) {
     if (!file) return;
     try {
-      if (file.size > 10 * 1024 * 1024) throw new Error('JSON demasiado grande (máx. 10 MB).');
+      if (file.size > 10 * 1024 * 1024) throw new Error('JSON demasiado grande (máx. 10 MiB).');
       const parsed = JSON.parse(await file.text());
       if (!isEpisode(parsed.episode) || !parsed.components || typeof parsed.components !== 'object' || !parsed.countdown || typeof parsed.countdown.remainingSeconds !== 'number') throw new Error('El archivo no es un respaldo de estación válido.');
-      if (parsed.library && !isLibrary(parsed.library)) throw new Error('El catálogo incluido no es válido.');
+      if (parsed.library !== undefined && !isLibrary(parsed.library)) throw new Error('El catálogo incluido no es válido.');
       if (parsed.customComponents !== undefined && !isCustomRegistry(parsed.customComponents)) throw new Error('El registro de gráficas personalizadas no es válido.');
+      checkBackup(parsed);
       if (!window.confirm('¿Restaurar la estación y reemplazar la configuración actual? Se creará primero un respaldo local.')) return;
       const snapshot: BroadcastStateSnapshot = { timestamp: parsed.timestamp || new Date().toISOString(), episode: parsed.episode,
         components: parsed.components, customComponents:parsed.customComponents, countdown: parsed.countdown, library: parsed.library };
@@ -226,7 +249,8 @@ export const AssetLibrarySpace: React.FC<Props> = ({
     restoring.current = true;
     try {
       await act(async () => {
-        StorageService.createBackup(episode, components, countdown, library);
+        checkBackup(snapshot);
+        StorageService.createBackup(episode, components, countdown, library, customComponents);
         setBackups(StorageService.getBackups());
         await onRestoreSnapshot(snapshot);
         const restored = await LibraryService.read();
@@ -242,7 +266,7 @@ export const AssetLibrarySpace: React.FC<Props> = ({
   }
 
   function createBackup() {
-    try { StorageService.createBackup(episode, components, countdown, library); setBackups(StorageService.getBackups()); onShowToast('success', 'Punto de restauración creado', 'El catálogo y los ajustes quedaron guardados en este navegador.'); }
+    try { StorageService.createBackup(episode, components, countdown, library, customComponents); setBackups(StorageService.getBackups()); onShowToast('success', 'Punto de restauración creado', 'El catálogo y los ajustes quedaron guardados en este navegador.'); }
     catch (err: any) { onShowToast('error', 'No se pudo crear el respaldo', err.message); }
   }
 
@@ -354,7 +378,7 @@ export const AssetLibrarySpace: React.FC<Props> = ({
 
       {assetEditor && <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Editar recurso"><div className={`${panel} w-full max-w-lg space-y-4 bg-[#16171C] p-6`}><div className="flex justify-between"><h2 className="text-base font-bold text-white">Editar recurso</h2><button onClick={()=>setAssetEditor(null)}><X size={18}/></button></div><label className="block space-y-1 text-xs text-slate-400">Nombre<input className={field} value={assetEditor.name} onChange={e=>setAssetEditor({...assetEditor,name:e.target.value})}/></label><label className="block space-y-1 text-xs text-slate-400">Etiquetas<input className={field} value={(assetEditor.tags||[]).join(', ')} onChange={e=>setAssetEditor({...assetEditor,tags:e.target.value.split(',').map(t=>t.trim()).filter(Boolean)})}/></label><label className="block space-y-1 text-xs text-slate-400">Notas<textarea className={field} rows={3} value={assetEditor.notes||''} onChange={e=>setAssetEditor({...assetEditor,notes:e.target.value})}/></label><p className="break-all font-mono text-[10px] text-slate-500">{assetEditor.url}</p><div className="flex justify-end gap-2"><button className={subtleButton} onClick={()=>setAssetEditor(null)}>Cancelar</button><button className={primaryButton} disabled={busy} onClick={()=>void saveAssetEditor()}><Save size={13}/> Guardar</button></div></div></div>}
 
-      {showSettings && <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Preferencias de Biblioteca"><div className={`${panel} w-full max-w-lg space-y-5 bg-[#16171C] p-6`}><div className="flex items-center justify-between"><h2 className="text-base font-bold text-white">Preferencias de Biblioteca</h2><button onClick={()=>setShowSettings(false)}><X size={18}/></button></div><label className="block space-y-2 text-xs text-slate-400">Pestaña inicial<select value={library.settings.startTab} className={field} onChange={e=>void updateSettings({...library.settings,startTab:e.target.value as LibrarySettings['startTab']})}><option value="episodes">Episodios</option><option value="assets">Recursos</option><option value="backups">Respaldos</option></select></label><label className="block space-y-2 text-xs text-slate-400">Vista de recursos<select value={library.settings.assetView} className={field} onChange={e=>void updateSettings({...library.settings,assetView:e.target.value as LibrarySettings['assetView']})}><option value="grid">Cuadrícula</option><option value="list">Lista</option></select></label><label className="flex items-center gap-3 text-xs text-slate-300"><input type="checkbox" checked={library.settings.confirmDeletion} onChange={e=>void updateSettings({...library.settings,confirmDeletion:e.target.checked})}/> Confirmar antes de eliminar recursos y episodios</label><label className="flex items-center gap-3 text-xs text-slate-300"><input type="checkbox" checked={library.settings.backupBeforeSwitch} onChange={e=>void updateSettings({...library.settings,backupBeforeSwitch:e.target.checked})}/> Crear respaldo antes de activar otro episodio</label><div className="rounded-xl border border-amber-500/20 bg-amber-500/5 p-3 text-[11px] text-amber-200">Los respaldos del navegador pueden perderse al borrar los datos del sitio. Exporta el JSON y conserva por separado la carpeta .stdq-runtime/media.</div><button className={`${primaryButton} w-full`} onClick={()=>setShowSettings(false)}>Cerrar preferencias</button></div></div>}
+      {showSettings && <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Preferencias de Biblioteca"><div className={`${panel} w-full max-w-lg space-y-5 bg-[#16171C] p-6`}><div className="flex items-center justify-between"><h2 className="text-base font-bold text-white">Preferencias de Biblioteca</h2><button onClick={()=>setShowSettings(false)}><X size={18}/></button></div><label className="block space-y-2 text-xs text-slate-400">Pestaña inicial<select disabled={busy} value={library.settings.startTab} className={field} onChange={e=>void updateSettings({...library.settings,startTab:e.target.value as LibrarySettings['startTab']})}><option value="episodes">Episodios</option><option value="assets">Recursos</option><option value="backups">Respaldos</option></select></label><label className="block space-y-2 text-xs text-slate-400">Vista de recursos<select disabled={busy} value={library.settings.assetView} className={field} onChange={e=>void updateSettings({...library.settings,assetView:e.target.value as LibrarySettings['assetView']})}><option value="grid">Cuadrícula</option><option value="list">Lista</option></select></label><label className="flex items-center gap-3 text-xs text-slate-300"><input type="checkbox" disabled={busy} checked={library.settings.confirmDeletion} onChange={e=>void updateSettings({...library.settings,confirmDeletion:e.target.checked})}/> Confirmar antes de eliminar recursos y episodios</label><label className="flex items-center gap-3 text-xs text-slate-300"><input type="checkbox" disabled={busy} checked={library.settings.backupBeforeSwitch} onChange={e=>void updateSettings({...library.settings,backupBeforeSwitch:e.target.checked})}/> Crear respaldo antes de activar otro episodio</label><div className="rounded-xl border border-amber-500/20 bg-amber-500/5 p-3 text-[11px] text-amber-200">Los respaldos del navegador pueden perderse al borrar los datos del sitio. Exporta el JSON y conserva por separado la carpeta .stdq-runtime/media.</div><button className={`${primaryButton} w-full`} onClick={()=>setShowSettings(false)}>Cerrar preferencias</button></div></div>}
     </div>
   );
 };

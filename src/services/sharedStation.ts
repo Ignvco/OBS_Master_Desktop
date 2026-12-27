@@ -133,7 +133,7 @@ export class SharedStation {
       if (expectedEpoch !== undefined) bodyPayload.expectedEpoch = expectedEpoch;
       const response = await fetch('/api/station/state', {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...(patch.restoreLibrary ? { 'X-STDQ-Restore': '1' } : {}) },
         body: JSON.stringify(bodyPayload),
       });
       const data = typeof response.json === 'function' ? await response.json().catch(() => null) : null;
