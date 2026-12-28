@@ -319,12 +319,10 @@ export class SharedStation {
    * - Never clears last known good state on transient disconnect.
    */
   static watch(onUpdate: (state: SharedStationState) => void, onError?: () => void): () => void {
-    const stream = new EventSource('/api/station/events');
     let currentEpoch: string | null = null;
     let maxRevision = -1;
-    stream.addEventListener('update', event => {
+    const receive = (msg: { data: string; lastEventId: string }) => {
       try {
-        const msg = event as MessageEvent;
         const parsed = JSON.parse(msg.data) as SharedStationState;
         const epoch = typeof parsed?._epoch === 'string' ? parsed._epoch : null;
         const rev =
@@ -350,8 +348,67 @@ export class SharedStation {
       } catch {
         /* invalid event */
       }
-    });
-    stream.onerror = () => onError?.();
-    return () => stream.close();
+    };
+    // OBS Browser pages share Chromium's HTTP/1.1 connection pool. Queue an
+    // exclusive lock per origin so only one page owns the EventSource.
+    const topic = 'stdq.overlay.station.v1';
+    let stopped = false;
+    let channel: BroadcastChannel | undefined;
+    let release: (() => void) | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cancel = new AbortController();
+    const poll = async () => {
+      // Restricted browser contexts must not allocate one permanent socket per page.
+      if (stopped) return;
+      try {
+        const state = await SharedStation.read();
+        if (state && !stopped) onUpdate(state);
+      } catch {
+        if (!stopped) onError?.();
+      }
+      if (!stopped) timer = setTimeout(poll, 1000);
+    };
+    const fallback = () => {
+      channel?.close();
+      if (!stopped) timer = setTimeout(poll, 1000);
+    };
+    try {
+      if (!navigator.locks || typeof BroadcastChannel === 'undefined') {
+        fallback();
+      } else {
+        const relay = new BroadcastChannel(topic);
+        channel = relay;
+        relay.onmessage = ({ data }) => {
+          if (!stopped && typeof data?.data === 'string' && typeof data?.lastEventId === 'string') {
+            receive(data);
+          }
+        };
+        void navigator.locks.request(topic, { signal: cancel.signal }, async () => {
+          if (stopped) return;
+          const stream = new EventSource('/api/station/events');
+          try {
+            stream.addEventListener('update', (event: MessageEvent) => {
+              if (stopped) return;
+              const packet = { data: event.data, lastEventId: event.lastEventId };
+              relay.postMessage(packet);
+              receive(packet);
+            });
+            stream.onerror = () => { if (!stopped) onError?.(); };
+            await new Promise<void>(resolve => { release = resolve; });
+          } finally {
+            stream.close();
+          }
+        }).catch(fallback);
+      }
+    } catch {
+      fallback();
+    }
+    return () => {
+      stopped = true;
+      cancel.abort();
+      release?.();
+      channel?.close();
+      clearTimeout(timer);
+    };
   }
 }
