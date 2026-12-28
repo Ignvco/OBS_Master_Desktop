@@ -26,6 +26,9 @@ with zipfile.ZipFile(sys.argv[1],'w') as z:
         info.external_attr=0o100644<<16
         z.writestr(info,p.read_bytes(),compress_type=zipfile.ZIP_DEFLATED,compresslevel=9)
 PY
+for test in test_launcher.py test_first_launch.py ws_local.py; do
+    python3 -I -S "packaging/om11e16/qa/$test" "$app/lab.pyz"
+done
 cat > "$root/usr/bin/obs-master-rc8-lab" <<'EOF'
 #!/bin/sh
 exec /usr/bin/python3 -I -S /opt/obs-master-rc8-lab/lab.pyz "$@"
@@ -44,7 +47,7 @@ EOF
 find "$root" -type d -exec chmod 0755 {} +
 cat > "$root/DEBIAN/control" <<EOF
 Package: obs-master-rc8-lab
-Version: 4.2.0~rc8+om11e16.1
+Version: 4.2.0~rc8+om11e16.2
 Architecture: amd64
 Section: video
 Priority: optional
@@ -56,6 +59,6 @@ Description: STDQ OBS Master RC.8 isolated recording lab for broadcast
 EOF
 (cd "$root"; find opt usr -type f -print0 | sort -z | xargs -0 md5sum > DEBIAN/md5sums)
 find "$root" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
-file="$out/OM11E16_RC8_LAB_amd64.deb"
+file="$out/OM11G4_RC8_LAB_amd64.deb"
 dpkg-deb --build --root-owner-group --threads-max=1 -Zzstd -z12 "$root" "$file"
 sha256sum "$file"

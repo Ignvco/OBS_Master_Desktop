@@ -4,7 +4,7 @@ pkg=sys.argv[1]
 sys.path.insert(0,pkg)
 ns=runpy.run_path(pkg)['copyprofiles'].__globals__
 with zipfile.ZipFile(pkg) as archive:
- assert archive.testzip()==None 
+ assert archive.testzip() is None
 with tempfile.TemporaryDirectory() as t:
  old=Path(t)/'old';new=Path(t)/'new'
  ns.update(OLD=old,DEST=Path(t)/'final')

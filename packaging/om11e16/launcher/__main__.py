@@ -75,8 +75,43 @@ def recording_ini(ini,write):
     for group,key in [(b'simpleoutput',b'filepath'),(b'advout',b'fffilepath')]:
         check(all(v==target for _,v in values.get((group,key),[])),'La ruta alternativa del perfil OM11E16 es diferente')
 
+def profile_locations(cfg, staging=False):
+    """Keep OBS 32 location overrides inside this XDG root, never edit a live profile."""
+    target = os.fsencode((DEST / CONFIG).parent)
+    keys = {b'configuration', b'profiles', b'scenecollections', b'pluginmanagersettings'}
+    for name in ('global.ini', 'global.ini.bak'):
+        path = cfg / name
+        check(path.resolve() == path, 'Archivo de configuración enlazado')
+        if not path.exists():
+            continue  # No overrides. OBS uses XDG_CONFIG_HOME by default.
+        check(path.is_file(), 'Configuración de OBS no válida')
+        raw = path.read_bytes()
+        check(b'\0' not in raw, 'Configuración de OBS incompatible')
+        bom = b'\xef\xbb\xbf' if raw.startswith(b'\xef\xbb\xbf') else b''
+        lines = raw[len(bom):].splitlines(keepends=True)
+        locations = False
+        for i, line in enumerate(lines):
+            text = line.strip()
+            if text.startswith(b'['):
+                locations = text.partition(b']')[0][1:].strip().lower() == b'locations'
+                continue
+            key, sep, value = text.partition(b'=')
+            if not (locations and sep and key.strip().lower() in keys):
+                continue
+            if staging:
+                # Only rewrite the private copy, using its final location after rename.
+                lines[i] = key.strip() + b'=' + target + line[len(line.rstrip(b'\r\n')):]
+            else:
+                check(value.strip().rstrip(b'/') == target,
+                      'OBS tiene una ubicación externa en '+name+' [Locations]. Revisa la copia LAB.')
+        if staging and bom + b''.join(lines) != raw:
+            check(OLD not in path.parents and DEST not in path.parents, 'Solo se prepara una copia temporal')
+            path.write_bytes(bom + b''.join(lines))
+
 def normalize(root,write=False,live=False):
     cfg=root/CONFIG
+    if root != OLD:
+        profile_locations(cfg, staging=write)
     ws=json.loads((cfg/'plugin_config/obs-websocket/config.json').read_text())
     check(ws.get('server_enabled') and ws.get('server_password') and ws.get('auth_required') and ws.get('server_port')==4456,'Revisa WebSocket LAB')
     scenes=list((cfg/'basic/scenes').glob('*.json'))
@@ -92,7 +127,20 @@ def normalize(root,write=False,live=False):
     custom=[u.split('=')[1] for u in urls if isinstance(u,str) and re.fullmatch(r'http://(?:127[.]0[.]0[.]1|localhost|\[::1\]):39087/[?]overlayId=gfx-[a-f0-9]{24,32}',u)]
     check(set(standard)==wanted and len(standard)==15 and len(custom)==len(set(custom)) and len(urls)==15+len(custom),'Revisa las URL de las fuentes de navegador LAB')
     profiles=list((cfg/'basic/profiles').glob('*/basic.ini'))
-    valid=[p for p in profiles if re.search(r'(?m)^Name\s*=\s*STDQ-LAB\s*$',p.read_text(encoding='utf-8-sig')) or p.parent.name=='STDQ-LAB']
+    valid=[]
+    for profile in profiles:
+        check(profile.resolve()==profile and profile.is_file(), 'Perfil enlazado o ausente')
+        names = []
+        general = False
+        for line in profile.read_text(encoding='utf-8-sig').splitlines():
+            if line.strip().startswith('['):
+                general = line.strip().lower() == '[general]'
+            elif general:
+                key, separator, value = line.partition('=')
+                if separator and key.strip().lower() == 'name':
+                    names.append(value.strip())
+        if names == ['STDQ-LAB'] or (not names and profile.parent.name == 'STDQ-LAB'):
+            valid.append(profile)
     check(len(valid)==1,'Falta perfil STDQ-LAB o existe más de uno')
     if root!=OLD and not live:
         recording_ini(valid[0],write)
@@ -186,7 +234,7 @@ def validate(live=False):
 
 def prepare():
     idle()
-    if DEST.exists():return
+    if DEST.exists():return False
     with tempfile.TemporaryDirectory(dir=H,prefix='.stdq-om16-') as t:
         out=Path(t)/'copy'
         out.mkdir(mode=0o700)
@@ -195,37 +243,65 @@ def prepare():
         check(not DEST.exists() and not DEST.is_symlink(),'El destino ya existe')
         out.rename(DEST)
     print('Copia inicial terminada. R3 permanece en',OLD,flush=True)
+    return True
 
 def verify_session(r):
     check(r('GetProfileList')['currentProfileName']=='STDQ-LAB' and r('GetSceneCollectionList')['currentSceneCollectionName']=='STDQ-LAB','Perfil o colección incorrectos')
     for name in ('GetStreamStatus','GetRecordStatus','GetVirtualCamStatus'):
         check(r(name)['outputActive'] is False,'Salida activa · '+name)
 
-def route(r,allow=False):
-    expected=DEST/'grabaciones'
-    verify_session(r)
-    current=r('GetRecordDirectory').get('recordDirectory')
+def inherited_route(value):
+    # Never infer consent from a common suffix such as "/grabaciones".
+    previous = H / 'OBS-MASTER-OM11E6-R2'
+    allowed = {OLD/'grabaciones', previous/'grabaciones', previous/'obs-studio-lab'}
+    return isinstance(value, str) and value.rstrip('/') in {str(path) for path in allowed}
+
+def verify_write_target(expected):
+    check(expected.resolve()==expected and expected.is_dir() and os.access(expected, os.W_OK|os.X_OK),
+          'El destino de grabación dejó de ser una carpeta privada disponible')
+    check(confirm_private(), 'No se confirmó el registro privado de OBS OM11E16')
+    profile_locations(DEST / CONFIG)
+    profiles = DEST / CONFIG / 'basic/profiles'
+    files = list(profiles.glob('*/basic.ini'))
+    check(files, 'Perfil privado de OBS ausente')
+    for ini in files:
+        check(ini.resolve()==ini and ini.is_file() and ini.stat().st_nlink==1,
+              'Archivo de perfil compartido o enlazado')
+
+def route(r,allow=False,*,first_launch=False):
+    expected = DEST/'grabaciones'
+    def read():
+        return r('GetRecordDirectory').get('recordDirectory')
     def match(value):
-        return isinstance(value,str) and Path(value).is_absolute() and Path(value).resolve()==expected
+        return (isinstance(value, str) and Path(value).is_absolute()
+                and Path(value).resolve()==expected)
+
+    verify_session(r)
+    current = read()
     if not match(current):
-        check(allow,'Ruta efectiva distinta. No grabes. Usa --ajustar-ruta con el LAB abierto.')
-        check(confirm_private(),'No se confirmó el registro privado de OBS OM11E16')
-        api=r('GetVersion').get('availableRequests',[])
-        check('SetRecordDirectory' in api,'Ajusta la carpeta de grabación desde OBS LAB')
-        if 'GetReplayBufferStatus' in api:check(not r('GetReplayBufferStatus')['outputActive'],'Búfer activo')
+        check(allow or (first_launch and inherited_route(current)),
+              'Ruta efectiva distinta. No grabes. Revisa el destino y usa --ajustar-ruta solo si quieres cambiarlo.')
+        api = r('GetVersion').get('availableRequests', [])
+        check('SetRecordDirectory' in api, 'OBS no ofrece el ajuste de carpeta')
+        check('GetReplayBufferStatus' in api, 'No se puede verificar el búfer de repetición')
+        verify_write_target(expected)
         verify_session(r)
-        check(r('GetRecordDirectory').get('recordDirectory')==current,'Cambió la carpeta durante la comprobación')
+        check(r('GetReplayBufferStatus')['outputActive'] is False, 'Búfer activo')
+        check(read()==current, 'Cambió la carpeta durante la comprobación')
         r('SetRecordDirectory',recordDirectory=str(expected))
-        check(match(r("GetRecordDirectory").get("recordDirectory")),'OBS informa otra carpeta. No grabes.')
+        verify_session(r)
+        check(match(read()), 'OBS informa otra carpeta. No grabes.')
+        print('Carpeta heredada corregida en el primer arranque.' if first_launch
+              else 'Ajuste manual de carpeta confirmado.', flush=True)
     print('OBS confirmó perfil, colección, salidas inactivas y carpeta de grabación',expected,flush=True)
 
-def running(allow=False):
+def running(allow=False,*,first_launch=False):
     pwd=local()
     with connect('ws://127.0.0.1:4456',proxy=None,open_timeout=5,close_timeout=2) as ws:
-        route(session(ws,pwd),allow)
+        route(session(ws,pwd),allow,first_launch=first_launch)
 def start():
     check(os.environ.get('DISPLAY'),'Usa la sesión gráfica del Lenovo')
-    prepare()
+    first_launch = prepare()
     workspace()
     env={k:v for k,v in os.environ.items() if not k.startswith(('STDQ_','OBS_MASTER_','ELECTRON_','CHROME_DEVEL_SANDBOX','NODE_OPTIONS'))}
     env['XAUTHORITY']=env.get('XAUTHORITY') or str(H/'.Xauthority')
@@ -258,7 +334,7 @@ def start():
         except (OSError,ValueError):pass
         time.sleep(1)
     else:raise RuntimeError('No se confirmó el enlace. Revisa OBS LAB y ejecuta --estado.')
-    running()
+    running(first_launch=first_launch)
     print('Comprueba Protegido y Program. Deja esta terminal abierta.',flush=True)
     proc.wait()
     master.wait()
@@ -280,4 +356,4 @@ def main():
 if __name__=='__main__':
     try:main()
     except (Exception,KeyboardInterrupt) as e:
-        sys.exit('DETENIDO · '+(str(e) if isinstance(e,(RuntimeError,OSError)) else type(e).__name__)+' · Si se abrieron aplicaciones, ciérralas manualmente.')
+        sys.exit('DETENIDO · '+(str(e) if isinstance(e,(RuntimeError,OSError)) else type(e).__name__)+' · No inicies salidas.')
