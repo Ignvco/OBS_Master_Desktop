@@ -618,7 +618,12 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
   // Draw the selection around the actual element, not around an invented bounding box.
   useEffect(() => {
     const root=elementRef.current;
-    if (!root || !selectedIds.length) {setLayerRect(null);setSelectionBoxes({});return;}
+    if (!root || !selectedIds.length) {
+      setLayerRect(null);
+      // Editing text without a layer selection must not allocate a second render.
+      setSelectionBoxes(previous => Object.keys(previous).length ? {} : previous);
+      return;
+    }
     const parent=root.getBoundingClientRect();
     const factor=zoom/100;
     const boxes:Record<string,{left:number;top:number;width:number;height:number}>={};
@@ -935,7 +940,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
                       <span className="truncate">{comp.name}</span>
                       <div className="flex items-center gap-1.5 shrink-0">
                         {isLive && (
-                          <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" title="Al aire en OBS" />
+                          <span className="w-2 h-2 rounded-full bg-rose-500" title="Al aire en OBS" role="img" aria-label="Al aire en OBS" />
                         )}
                       </div>
                     </button>

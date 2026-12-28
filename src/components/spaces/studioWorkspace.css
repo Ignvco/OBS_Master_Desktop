@@ -72,3 +72,8 @@
   .om8c .studio-output-frame .md\:text-base {font-size:var(--text-base)}
   .om8c .studio-output-frame .md\:text-7xl {font-size:var(--text-7xl);line-height:var(--text-7xl--line-height)}
 }
+
+/* The inspector surface is opaque. Keep save feedback static during typing.
+   Motion rehearsals, the actual overlay and the on-air ticker stay independent. */
+.om8c .studio-inspector-header {backdrop-filter:none;-webkit-backdrop-filter:none}
+.om8c .studio-save-saving .studio-status-dot {animation:none}
