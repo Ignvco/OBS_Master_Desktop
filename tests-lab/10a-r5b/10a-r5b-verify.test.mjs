@@ -14,7 +14,7 @@ const outDir = path.dirname(EVIDENCE_PATH);
 
 describe('10A-R5B Additional Sandboxed Electron Verification (InputSettingsChanged + Recovery + Controls + Emergency Clear)', () => {
   it('R5B-E00: Safety invariants, simulator source existence, 0 forbidden/audio calls, 0 external requests, exact RPC trace parity', () => {
-    assert.equal(report.meta.rcVersion, '4.2.0-rc.8');
+    assert.equal(report.meta.rcVersion, '4.2.0');
     assert.equal(ev.directHome.engineVersion, report.meta.rcVersion);
     assert.equal(report.meta.forbiddenCallsCount, 0);
     assert.equal(report.meta.blockedExternalNetworkRequests.length, 0);

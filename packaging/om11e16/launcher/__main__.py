@@ -8,6 +8,7 @@ APP=Path(sys.argv[0]).resolve().parent
 LAB=DEST
 SANDBOX=Path('/opt/obs-master/chrome-sandbox')
 R3_ASAR='79ac8db197ca02f81f148fa8050283992ee9114b0250087d898ee0b2f8712987'
+EXPECTED_VERSION='4.2.0-rc.8'
 ASAR='3648e7a38b6c7a33ffd482e613ef488e8e8acf32c527144084c2401eb7868f0b'
 SBH='f16e2562837856845cfc8ebf4aa7f78b57fdadc6b69130509b1db87ce5d2f869'
 CONFIG=Path('obs-studio-lab/.config/obs-studio')
@@ -310,7 +311,7 @@ def engine_ready(h, *, linked_instance=None):
     instance = h.get('instanceId')
     return (
         h.get('service') == 'graphics-engine' and h.get('mode') == 'desktop'
-        and h.get('version') == '4.2.0-rc.8'
+        and h.get('version') == EXPECTED_VERSION
         and type(h.get('protocolVersion')) is int and h['protocolVersion'] == 1
         and isinstance(instance, str) and bool(instance.strip())
         and h.get('status') == 'READY'

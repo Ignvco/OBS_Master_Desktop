@@ -11,7 +11,7 @@ const DESKTOP = join(ROOT, 'desktop-app');
 
 test('01C packaging manifest pins @electron/packager 20.3.1 and electron 45.8.1 with zero runtime deps', () => {
   const pkg = JSON.parse(readFileSync(join(DESKTOP, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '4.2.0-rc.8');
+  assert.equal(pkg.version, '4.2.0');
   assert.equal(pkg.dependencies, undefined);
   assert.equal(pkg.devDependencies.electron, '45.8.1');
   assert.equal(pkg.devDependencies['@electron/packager'], '20.3.1');
@@ -134,4 +134,19 @@ test('01C CycloneDX 1.5 SBOM generator emits distinct development, packaging, an
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }
+});
+
+test('STDQ 4.2.0 uses an independent package, launcher and sandbox', () => {
+  const pkg = JSON.parse(readFileSync(join(DESKTOP, 'package.json'), 'utf8'));
+  assert.equal(pkg.scripts['package:deb'], 'bash ../packaging/stable/build.sh');
+  const script = readFileSync(join(ROOT, 'packaging/stable/build.sh'), 'utf8');
+  assert.match(script, /^Package: obs-master-stdq$/m);
+  assert.match(script, /^Version: 4\.2\.0-1$/m);
+  assert.match(script, /^Exec=\/usr\/bin\/obs-master-stdq --iniciar$/m);
+  assert.match(script, /chmod 4755 "\$app\/chrome-sandbox"/);
+  assert.doesNotMatch(script, /--no-sandbox|DEBIAN\/(preinst|postinst|prerm|postrm)|^(Conflicts|Replaces|Breaks):/m);
+  const launcher = readFileSync(join(ROOT, 'packaging/stable/launcher.py'), 'utf8');
+  assert.match(launcher, /station\.EXPECTED_VERSION = '4\.2\.0'/);
+  assert.match(launcher, /SOURCE = HOME \/ 'OBS-MASTER-RC8'/);
+  assert.match(launcher, /DEST = HOME \/ 'OBS-MASTER-STDQ'/);
 });
