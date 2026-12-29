@@ -139,6 +139,61 @@ class FirstLaunch(unittest.TestCase):
                 module['route'](self.rpc, first_launch=True)
         self.assertFalse(self.writes)
 
+    def test_matching_route_still_checks_every_output_without_writing(self):
+        module['prepare']()
+        self.current = str(self.target)
+        for name in ('GetStreamStatus', 'GetRecordStatus', 'GetVirtualCamStatus', 'GetReplayBufferStatus'):
+            self.active = name
+            with self.subTest(output=name), self.assertRaisesRegex(RuntimeError, name):
+                module['route'](self.rpc)
+        self.assertFalse(self.writes)
+
+    def test_replay_unknown_is_not_an_inactive_output(self):
+        module['prepare']()
+        for path in (self.current, str(self.target)):
+            self.current = path
+            for bad in (None, {}, {'outputActive': None}, {'outputActive': 0}, {'outputActive': 'false'}):
+                def rpc(method, **data):
+                    return bad if method == 'GetReplayBufferStatus' else self.rpc(method, **data)
+                with self.subTest(path=path, reply=bad), self.assertRaisesRegex(RuntimeError, 'sin verificar'):
+                    module['route'](rpc, first_launch=True)
+        self.assertFalse(self.writes)
+
+    def test_replay_starts_after_folder_change_no_second_write(self):
+        def rpc(method, **data):
+            if self.writes:
+                self.active = 'GetReplayBufferStatus'
+            return self.rpc(method, **data)
+        with self.assertRaisesRegex(RuntimeError, 'GetReplayBufferStatus'):
+            module['route'](rpc, first_launch=module['prepare']())
+        self.assertEqual(len(self.writes), 1)
+
+    def test_both_startup_gates_require_healthy_desktop_engine(self):
+        sample = dict(service='graphics-engine', mode='desktop', version='4.2.0-rc.8',
+                      protocolVersion=1, instanceId='lab-1', status='READY', readiness=True,
+                      liveness=True, ok=True, persistenceStatus='OK', recoveryStatus='CLEAN',
+                      pendingWrites=0, obsControlConnected=True)
+        for instance in (None, 'lab-1'):
+            ready = lambda h: module['engine_ready'](h, linked_instance=instance)
+            self.assertTrue(ready(sample))
+            self.assertTrue(ready(dict(sample, recoveryStatus='RECOVERED')))
+            self.assertFalse(ready(None))
+            for key in sample.keys() - {'obsControlConnected'}:
+                h = sample.copy()
+                del h[key]
+                with self.subTest(missing=key):
+                    self.assertFalse(ready(h))
+            for change in [dict(mode='web'), dict(service='other'), dict(protocolVersion=True),
+                           dict(instanceId=''), dict(recoveryBlocked=True), dict(pendingWrites=False),
+                           dict(pendingWrites=1), dict(recoveryStatus='UNKNOWN'), dict(status='DEGRADED'),
+                           dict(persistenceStatus='CORRUPT'), dict(liveness=False), dict(readiness=False)]:
+                with self.subTest(change=change):
+                    self.assertFalse(ready(dict(sample, **change)))
+        self.assertFalse(module['engine_ready'](sample, linked_instance='lab-2'))
+        disconnected = dict(sample, obsControlConnected=False)
+        self.assertTrue(module['engine_ready'](disconnected))
+        self.assertFalse(module['engine_ready'](disconnected, linked_instance='lab-1'))
+
     def test_reject_collection_change_or_redirected_target(self):
         module['prepare']()
         self.collection = 'PROD'

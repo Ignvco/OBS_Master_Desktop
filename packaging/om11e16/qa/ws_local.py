@@ -18,6 +18,7 @@ def serve_one(sock):
                           ('GetStreamStatus',dict(outputActive=False)),
                           ('GetRecordStatus',dict(outputActive=False)),
                           ('GetVirtualCamStatus',dict(outputActive=False)),
+                          ('GetReplayBufferStatus',dict(outputActive=False)),
                           ('GetRecordDirectory',dict(recordDirectory='/fixture/grabaciones'))]:
         cmd=json.loads(sock.recv(timeout=4))
         d=cmd['d']
@@ -36,7 +37,7 @@ with serve(serve_one,'127.0.0.1',0) as server:
             try:rpc(name)
             except RuntimeError:pass
             else:raise AssertionError(name)
-        assert done.wait(3) and len(calls)==6
+        assert done.wait(3) and len(calls)==7
     server.shutdown()
     thread.join(3)
-print('PASS · WebSocket simulado, 6 lecturas y 4 peticiones fuera de alcance bloqueadas')
+print('PASS · WebSocket simulado, 7 lecturas y 4 peticiones fuera de alcance bloqueadas')

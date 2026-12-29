@@ -224,13 +224,13 @@ def workspace(live=False):
 
 def validate(live=False):
     check(os.getuid()!=0 and H==Path('/home/broadcast'),'Usa la cuenta broadcast, sin sudo')
-    check(sha(APP/'resources/app.asar')==ASAR,'Aplicación diferente a OM-11G.5')
+    check(sha(APP/'resources/app.asar')==ASAR,'Aplicación distinta de la compilación verificada de OM-11G.5')
     check(sha(APP/'obs-master')=='fc96d460c1647efaaf98726eb8e2c28aef58c1bc57055bb83571819bac6c1c11','Electron inesperado')
     s=SANDBOX.stat()
     check((APP/'chrome-sandbox').resolve()==SANDBOX and s.st_uid==s.st_gid==0 and stat.S_IMODE(s.st_mode)==0o4755 and sha(SANDBOX)==SBH,'Revisa el sandbox instalado de RC.7')
     check(Path('/usr/bin/obs').is_file(),'Falta OBS Studio')
     base,count=workspace(live)
-    print('RC.8 OM-11G.5 · binarios correctos ·',count,'URL de navegador en la colección guardada ·',base,flush=True)
+    print('RC.8 OM-11G.6 · binarios correctos ·',count,'URL de navegador en la colección guardada ·',base,flush=True)
     print('Destino de grabación de OM-11E.16 ·',DEST/'grabaciones',flush=True)
 
 def prepare():
@@ -248,8 +248,11 @@ def prepare():
 
 def verify_session(r):
     check(r('GetProfileList')['currentProfileName']=='STDQ-LAB' and r('GetSceneCollectionList')['currentSceneCollectionName']=='STDQ-LAB','Perfil o colección incorrectos')
-    for name in ('GetStreamStatus','GetRecordStatus','GetVirtualCamStatus'):
-        check(r(name)['outputActive'] is False,'Salida activa · '+name)
+    for name in ('GetStreamStatus','GetRecordStatus','GetVirtualCamStatus','GetReplayBufferStatus'):
+        reply = r(name)
+        active = reply.get('outputActive') if isinstance(reply, dict) else None
+        check(type(active) is bool, 'Estado de salida sin verificar · '+name)
+        check(not active, 'Salida activa · '+name)
 
 def inherited_route(value):
     # Never infer consent from a common suffix such as "/grabaciones".
@@ -287,7 +290,6 @@ def route(r,allow=False,*,first_launch=False):
         check('GetReplayBufferStatus' in api, 'No se puede verificar el búfer de repetición')
         verify_write_target(expected)
         verify_session(r)
-        check(r('GetReplayBufferStatus')['outputActive'] is False, 'Búfer activo')
         check(read()==current, 'Cambió la carpeta durante la comprobación')
         r('SetRecordDirectory',recordDirectory=str(expected))
         verify_session(r)
@@ -300,6 +302,27 @@ def running(allow=False,*,first_launch=False):
     pwd=local()
     with connect('ws://127.0.0.1:4456',proxy=None,open_timeout=5,close_timeout=2) as ws:
         route(session(ws,pwd),allow,first_launch=first_launch)
+
+def engine_ready(h, *, linked_instance=None):
+    # Both startup gates must refer to the same healthy desktop engine.
+    if not isinstance(h, dict):
+        return False
+    instance = h.get('instanceId')
+    return (
+        h.get('service') == 'graphics-engine' and h.get('mode') == 'desktop'
+        and h.get('version') == '4.2.0-rc.8'
+        and type(h.get('protocolVersion')) is int and h['protocolVersion'] == 1
+        and isinstance(instance, str) and bool(instance.strip())
+        and h.get('status') == 'READY'
+        and all(h.get(k) is True for k in ('ok', 'liveness', 'readiness'))
+        and h.get('persistenceStatus') == 'OK'
+        and h.get('recoveryStatus') in ('CLEAN', 'RECOVERED')
+        and h.get('recoveryBlocked', False) is False
+        and type(h.get('pendingWrites')) is int and h['pendingWrites'] == 0
+        and (linked_instance is None or
+             (instance == linked_instance and h.get('obsControlConnected') is True))
+    )
+
 def start():
     check(os.environ.get('DISPLAY'),'Usa la sesión gráfica del Lenovo')
     first_launch = prepare()
@@ -318,9 +341,10 @@ def start():
         check(master.poll() is None,'RC.8 cerrada. Revisa master.log')
         try:h=state()
         except (OSError,ValueError):h={}
-        if all(h.get(k)==v for k,v in dict(status='READY',version='4.2.0-rc.8',persistenceStatus='OK',pendingWrites=0).items()):break
+        if engine_ready(h):break
         time.sleep(.5)
     else:raise RuntimeError('Motor sin disponibilidad. OBS no se abrió.')
+    engine_id = h['instanceId']
     print('Motor READY · persistencia OK · recuperación',h.get('recoveryStatus'),flush=True)
     obs=DEST/'obs-studio-lab'
     env.update(HOME=str(obs),XDG_CONFIG_HOME=str(obs/'.config'),XDG_CACHE_HOME=str(obs/'.cache'),XDG_DATA_HOME=str(obs/'.local/share'),XDG_STATE_HOME=str(obs/'.local/state'))
@@ -331,10 +355,10 @@ def start():
         check(proc.poll() is None,'OBS cerrado. Revisa obs.log')
         try:
             h=state()
-            if h.get('obsControlConnected') is True and h.get('status')=='READY':break
+            if engine_ready(h, linked_instance=engine_id):break
         except (OSError,ValueError):pass
         time.sleep(1)
-    else:raise RuntimeError('No se confirmó el enlace. Revisa OBS LAB y ejecuta --estado.')
+    else:raise RuntimeError('No se confirmó el enlace con el mismo motor disponible. Revisa OBS LAB y el motor antes de continuar.')
     running(first_launch=first_launch)
     print('Comprueba Protegido y Program. Deja esta terminal abierta.',flush=True)
     proc.wait()

@@ -94,7 +94,7 @@ app.whenReady().then(async () => {
   async function selectTransition(name) {
     return await win.webContents.executeJavaScript(`
       (() => {
-        const sel = document.querySelector('select[aria-label="Seleccionar transición de OBS"]') || document.querySelector('select');
+        const sel = document.querySelector('select[aria-label="Transición instalada en OBS"]');
         if (!sel) return { ok: false };
         const proto = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
         if (proto && proto.set) proto.set.call(sel, ${JSON.stringify(name)});
@@ -146,6 +146,21 @@ app.whenReady().then(async () => {
       true;
     `);
     await win.loadURL(APP_URL);
+    const home = await waitUntil(async () => win.webContents.executeJavaScript(`
+      (() => {
+        const banner = document.querySelector('.rc8-status-banner');
+        const camera = document.querySelector('.rc8-switch-btn');
+        return {
+          ok: Boolean(banner?.classList.contains('is-ready')),
+          message: banner?.textContent,
+          camera: camera?.getAttribute('aria-pressed'),
+          label: camera?.parentElement?.textContent
+        };
+      })()
+    `), 15000, 'Inicio directo con motor READY y cámara virtual opcional');
+    const health = await (await fetch(APP_URL + '/api/station/health')).json();
+    evidence.directHome = { ...home, engineVersion: health.version, engineStatus: health.status,
+      virtualCamActive: (await ctrl('/obs/state')).obs.virtualCamActive };
     await waitUntil(async () => ({ ok: (await clickButton('^En Vivo$')).clicked }), 10_000, 'nav En Vivo');
     await waitUntil(async () => {
       const ui = await readUi();
@@ -169,8 +184,8 @@ app.whenReady().then(async () => {
       .filter((c) => c.requestType === 'SetCurrentSceneTransition' || c.requestType === 'TriggerStudioModeTransition')
       .map((c) => (c.requestType === 'SetCurrentSceneTransition' ? `SetCurrentSceneTransition:${c.requestData.transitionName}` : c.requestType));
 
-  await seedAndConnect();
   const evidence = {};
+  await seedAndConnect();
 
   // Verify the injected source actually exists in the simulator's scene
   const sourceCheck = await ctrl('/obs/has-input?name=CAMARA_INVITADO_AJENA');
@@ -182,7 +197,7 @@ app.whenReady().then(async () => {
   {
     await resetScenario();
     const auditBefore = (await readUi()).auditCount || 0;
-    await clickButton('^Transición a Program$');
+    await clickButton('^Enviar a Program$');
     await waitUntil(async () => ({ ok: (await readUi()).dialogOpen }), 5000, 'dialog before Fade InputSettingsChanged');
     await ctrl('/obs/arm-hook?onRpc=GetSceneList&matchCallIndex=1&delayMs=110&injectEvent=input_settings_changed&inputName=CAMARA_INVITADO_AJENA');
     const mark1 = (await ctrl('/obs/state')).rpcMark;
@@ -202,7 +217,7 @@ app.whenReady().then(async () => {
     await sleep(250);
     const auditBeforeReconfirm = (await readUi()).auditCount || 0;
     const mark2 = (await ctrl('/obs/state')).rpcMark;
-    await clickButton('^Transición a Program$');
+    await clickButton('^Enviar a Program$');
     await waitUntil(async () => ({ ok: (await readUi()).dialogOpen }), 5000, 'reconfirm dialog Fade');
     await clickButton('^Confirmar transición$');
     const done2 = await waitUntil(async () => {
@@ -238,7 +253,7 @@ app.whenReady().then(async () => {
     const auditBefore = (await readUi()).auditCount || 0;
     await selectTransition('Cut');
     await sleep(150);
-    await clickButton('^Transición a Program$');
+    await clickButton('^Enviar a Program$');
     await waitUntil(async () => ({ ok: (await readUi()).dialogOpen }), 5000, 'dialog before Cut InputSettingsChanged');
     await ctrl('/obs/arm-hook?onRpc=GetSceneList&matchCallIndex=1&delayMs=110&injectEvent=input_settings_changed&inputName=CAMARA_INVITADO_AJENA');
     const mark1 = (await ctrl('/obs/state')).rpcMark;
@@ -259,7 +274,7 @@ app.whenReady().then(async () => {
     await sleep(150);
     const auditBeforeReconfirm = (await readUi()).auditCount || 0;
     const mark2 = (await ctrl('/obs/state')).rpcMark;
-    await clickButton('^Transición a Program$');
+    await clickButton('^Enviar a Program$');
     await waitUntil(async () => ({ ok: (await readUi()).dialogOpen }), 5000, 'reconfirm dialog Cut-before');
     await clickButton('^Confirmar transición$');
     const done2 = await waitUntil(async () => {
@@ -297,7 +312,7 @@ app.whenReady().then(async () => {
     const auditBefore = (await readUi()).auditCount || 0;
     await selectTransition('Cut');
     await sleep(150);
-    await clickButton('^Transición a Program$');
+    await clickButton('^Enviar a Program$');
     await waitUntil(async () => ({ ok: (await readUi()).dialogOpen }), 5000, 'dialog after Cut InputSettingsChanged');
     await ctrl('/obs/arm-hook?onRpc=GetSceneList&matchCallIndex=2&delayMs=110&injectEvent=input_settings_changed&inputName=CAMARA_INVITADO_AJENA');
     const mark1 = (await ctrl('/obs/state')).rpcMark;
@@ -317,7 +332,7 @@ app.whenReady().then(async () => {
     await sleep(250);
     const auditBeforeReconfirm = (await readUi()).auditCount || 0;
     const mark2 = (await ctrl('/obs/state')).rpcMark;
-    await clickButton('^Transición a Program$');
+    await clickButton('^Enviar a Program$');
     await waitUntil(async () => ({ ok: (await readUi()).dialogOpen }), 5000, 'reconfirm dialog after PARTIAL');
     await clickButton('^Confirmar transición$');
     const done2 = await waitUntil(async () => {
@@ -354,7 +369,7 @@ app.whenReady().then(async () => {
     await resetScenario();
     const auditBefore = (await readUi()).auditCount || 0;
     const mark = (await ctrl('/obs/state')).rpcMark;
-    await clickButton('^Transición a Program$');
+    await clickButton('^Enviar a Program$');
     await waitUntil(async () => ({ ok: (await readUi()).dialogOpen }), 5000, 'dialog control Fade');
     await clickButton('^Confirmar transición$');
     const done = await waitUntil(async () => {
@@ -376,7 +391,7 @@ app.whenReady().then(async () => {
     await selectTransition('Cut');
     await sleep(150);
     const mark = (await ctrl('/obs/state')).rpcMark;
-    await clickButton('^Transición a Program$');
+    await clickButton('^Enviar a Program$');
     await waitUntil(async () => ({ ok: (await readUi()).dialogOpen }), 5000, 'dialog control Cut');
     await clickButton('^Confirmar transición$');
     const done = await waitUntil(async () => {
@@ -401,7 +416,7 @@ app.whenReady().then(async () => {
   {
     await resetScenario();
     const mark = (await ctrl('/obs/state')).rpcMark;
-    await clickButton('^Transición a Program$');
+    await clickButton('^Enviar a Program$');
     await waitUntil(async () => ({ ok: (await readUi()).dialogOpen }), 5000, 'dialog open before emergency clear');
     await clickButton('Despejar Gráficas|Despeje de Gráficas');
     const done = await waitUntil(async () => {

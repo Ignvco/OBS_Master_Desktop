@@ -47,7 +47,7 @@ EOF
 find "$root" -type d -exec chmod 0755 {} +
 cat > "$root/DEBIAN/control" <<EOF
 Package: obs-master-rc8-lab
-Version: 4.2.0~rc8+om11e16.3
+Version: 4.2.0~rc8+om11e16.4
 Architecture: amd64
 Section: video
 Priority: optional
@@ -59,6 +59,6 @@ Description: STDQ OBS Master RC.8 isolated recording lab for broadcast
 EOF
 (cd "$root"; find opt usr -type f -print0 | sort -z | xargs -0 md5sum > DEBIAN/md5sums)
 find "$root" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
-file="$out/OM11G5_RC8_LAB_amd64.deb"
+file="$out/OM11G6_RC8_LAB_amd64.deb"
 dpkg-deb --build --root-owner-group --threads-max=1 -Zzstd -z12 "$root" "$file"
 sha256sum "$file"
