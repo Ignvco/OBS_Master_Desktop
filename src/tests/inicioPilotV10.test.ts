@@ -16,11 +16,11 @@ test('Piloto Inicio CSS está estrictamente encapsulado bajo .rc8-inicio-pilot y
   assert.ok(css.includes('focus-visible'), 'Debe mantener foco visible explícito');
 });
 
-test('Piloto Inicio conserva semántica RC.7 de isReady y no introduce rótulos de simulación', () => {
+test('Inicio usa el pre-vuelo del perfil y no introduce rótulos de simulación', () => {
   const tsx = fs.readFileSync(tsxPath, 'utf8');
   assert.ok(
-    tsx.includes('const isReady = obsStatus.virtualCamActive && obsStatus.connected;'),
-    'Debe preservar la semántica RC.7 de isReady',
+    tsx.includes('const preflight = useProductionReadiness(productionProfile, obsStatus);'),
+    'Debe evaluar el perfil configurado y el estado de OBS',
   );
   assert.doesNotMatch(tsx, /isSimulated/, 'No debe referenciar obsStatus.isSimulated en producción');
   assert.doesNotMatch(tsx, /Simulación/, 'No debe incluir el rótulo Simulación del prototipo');

@@ -9,6 +9,7 @@ import {
   getRelevantManualChecks, getStartTime, isTime, MANUAL_CHECKS, markBlockStatus, missingGraphics,
   moveBlock, retimeRundown, updateRundown, validateRundown
 } from '../../utils/preparation';
+import { useProductionReadiness } from '../../hooks/useProductionReadiness';
 import type { ProductionProfile } from '../../services/guardian/guardianTypes';
 import preparacionV10Css from './preparacionV10.css?inline';
 
@@ -67,13 +68,11 @@ export const PreflightRundownSpace:React.FC<Props> = ({
   const cameraSources=allSources.filter(s=>/emeet|cam(era)?[_ -]|captura de v[ií]deo/i.test(s.name)||/dshow_input|video_capture/i.test(s.type));
   const introSources=allSources.filter(s=>/intro|apertura/i.test(s.name)||/ffmpeg_source|vlc_source/i.test(s.type));
   const requiresIntro=ordered.some(b=>b.introVideoAttached);
-  const isExternalWorkflow = productionProfile === 'EXTERNAL_PLATFORM_WORKFLOW';
+  const preflight = useProductionReadiness(productionProfile, obsStatus);
+  const isExternalWorkflow = preflight.cameraRequired;
   const manualChecks=episode.preparation?.manualChecks || {};
   const automaticChecks=[
-    {id:'obs',title:'OBS WebSocket conectado',passed:liveConnected,detail:obsStatus.isSimulated?'Modo simulado: no certificado':liveConnected?`Confirmado · ${obsStatus.latencyMs} ms`:'Desconectado'},
-    ...(isExternalWorkflow
-      ? [{id:'virtualcam',title:'Cámara virtual activa',passed:liveConnected&&obsStatus.virtualCamActive,detail:obsStatus.virtualCamActive?'OBS informa salida activa':'Activar y comprobar en plataforma externa (StreamYard)'}]
-      : []),
+    ...preflight.checks,
     {id:'rundown',title:'Escaleta compatible con escenas reales',passed:liveConnected&&errors.length===0&&unknownGraphics.length===0&&missingCustom.length===0,detail:!liveConnected?'Conectar OBS para validar escenas':errors.length?errors[0]:unknownGraphics.length?`Gráficas no configuradas: ${unknownGraphics.join(', ')}`:missingCustom.length?`Gráficas personalizadas ausentes: ${missingCustom.join(', ')}`:`${ordered.length} bloques con escenas válidas`},
   ];
   const manualRelevant=getRelevantManualChecks(productionProfile, requiresIntro);
@@ -244,7 +243,7 @@ export const PreflightRundownSpace:React.FC<Props> = ({
       {tab==='diagnostics'&&<div className="space-y-4">
         <div className="om06c-panel space-y-2">
           <div className="flex items-center gap-2"><ClipboardCheck className="w-5 h-5 text-[#9ac1ff]" aria-hidden="true"/><h2 className="text-base font-semibold">Verificaciones antes de salir al aire</h2></div>
-          <p className="text-xs text-[#aeb4c1]">{isExternalWorkflow?'Los datos de OBS son automáticos. Cámara con imagen, reproducción, audio y plataforma externa (StreamYard) requieren confirmación humana. No se simulan comprobaciones.':'Perfil Directo OBS → YouTube: emisión directa desde OBS Studio sin cámara virtual ni plataforma externa. Imagen de cámara, audio en OBS y reproducción de intro (si aplica) requieren confirmación humana. No se simulan comprobaciones.'}</p>
+          <p className="text-xs text-[#aeb4c1]">{isExternalWorkflow?'Los datos de OBS son automáticos. Cámara con imagen, reproducción, audio y plataforma externa (StreamYard) requieren confirmación humana. No se simulan comprobaciones.':'OBS directo → YouTube. La cámara virtual es opcional. Revisa la imagen, el audio y la intro si corresponde. Al transmitir, confirma la señal en YouTube.'}</p>
         </div>
         <div className="grid md:grid-cols-2 gap-3">
           {automaticChecks.map(c=><div key={c.id} className="om06c-panel flex gap-3 items-start">

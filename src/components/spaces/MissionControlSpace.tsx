@@ -9,6 +9,7 @@ import {
   ComponentType,
   CustomComponentRegistry,
 } from '../../types';
+import { useProductionReadiness } from '../../hooks/useProductionReadiness';
 import type { ProductionProfile } from '../../services/guardian/guardianTypes';
 import {
   AlertTriangle,
@@ -41,7 +42,7 @@ interface MissionControlSpaceProps {
   countdown: CountdownState;
   components: Record<ComponentType, EditorialComponentConfig>;
   customComponents: CustomComponentRegistry;
-  /** Dato de solo lectura para transparencia operativa; no altera la semántica RC.7 de isReady. */
+  /** Perfil de producción para los indicadores locales de solo lectura. */
   productionProfile?: ProductionProfile;
   onNavigate: (space: NavigationSpace) => void;
   onStartCountdown: (seconds: number) => void;
@@ -88,11 +89,10 @@ export const MissionControlSpace: React.FC<MissionControlSpaceProps> = ({
     return 'overview';
   });
 
-  // Semántica RC.7 preservada íntegramente (Encargo 02 R2, Decisión 4)
   const allComponents = [...Object.values(components), ...Object.values(customComponents)];
   const activeComponentsCount = allComponents.filter((c) => c.visibleInOBS).length;
   const totalComponentsCount = allComponents.length;
-  const isReady = obsStatus.virtualCamActive && obsStatus.connected;
+  const preflight = useProductionReadiness(productionProfile, obsStatus);
 
   const rundown = episode?.rundown ?? [];
   const completedBlocks = rundown.filter((b) => b.status === 'completed').length;
@@ -286,30 +286,20 @@ export const MissionControlSpace: React.FC<MissionControlSpaceProps> = ({
                   </span>
                 </div>
 
-                <div className={`rc8-status-banner ${isReady ? 'is-ready' : 'is-warn'}`}>
+                <div role="status" className={`rc8-status-banner ${preflight.ready ? 'is-ready' : 'is-warn'}`}>
                   <div className="flex items-center gap-2.5 min-w-0">
                     <span
                       className={`rc8-status-dot ${
-                        isReady ? 'good' : obsStatus.connected ? 'warn' : 'bad'
+                        preflight.ready ? 'good' : obsStatus.connected ? 'warn' : 'bad'
                       }`}
                       aria-hidden="true"
                     />
                     <div className="min-w-0">
                       <div className="text-xs font-semibold text-white">
-                        {isReady
-                          ? 'OBS conectado y Cámara Virtual activa'
-                          : obsStatus.connected
-                          ? 'OBS conectado · Revisión pre-vuelo pendiente'
-                          : obsStatus.connecting
-                          ? 'Conectando con OBS Studio…'
-                          : 'OBS desconectado'}
+                        {preflight.title}
                       </div>
-                      <div className="text-[11px] text-[#aeb4c1] truncate">
-                        {isReady
-                          ? 'Confirmar emisión efectiva en el destino'
-                          : obsStatus.connected
-                          ? 'Cámara virtual inactiva (verificar según perfil)'
-                          : 'Conecta OBS WebSocket en Ajustes OBS'}
+                      <div className="text-[11px] text-[#aeb4c1]">
+                        {preflight.detail}
                       </div>
                     </div>
                   </div>
@@ -335,21 +325,21 @@ export const MissionControlSpace: React.FC<MissionControlSpaceProps> = ({
                     </b>
                   </div>
                   <div className="rc8-stat-row">
-                    <span>Cámara virtual OBS</span>
+                    <span>Cámara virtual · {preflight.cameraRequired ? 'Requerida' : 'Opcional'}</span>
                     <button
                       type="button"
                       className="rc8-switch-btn"
                       onClick={onToggleVirtualCam}
-                      aria-pressed={obsStatus.virtualCamActive}
+                      aria-pressed={preflight.cameraKnown ? obsStatus.virtualCamActive : undefined}
                       aria-label={
-                        obsStatus.virtualCamActive
+                        !preflight.cameraKnown ? 'Alternar cámara virtual OBS, estado sin verificar' : obsStatus.virtualCamActive
                           ? 'Desactivar cámara virtual OBS'
                           : 'Activar cámara virtual OBS'
                       }
                     >
-                      <span>{obsStatus.virtualCamActive ? 'Activa' : 'Inactiva'}</span>
+                      <span>{!preflight.cameraKnown ? 'Sin verificar' : obsStatus.virtualCamActive ? 'Activa' : 'Inactiva'}</span>
                       <span
-                        className={`rc8-switch-track ${obsStatus.virtualCamActive ? 'on' : ''}`}
+                        className={`rc8-switch-track ${preflight.cameraKnown && obsStatus.virtualCamActive ? 'on' : ''}`}
                         aria-hidden="true"
                       />
                     </button>

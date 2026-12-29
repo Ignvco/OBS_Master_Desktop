@@ -7,7 +7,8 @@ DEST=H/'OBS-MASTER-OM11E16'
 APP=Path(sys.argv[0]).resolve().parent
 LAB=DEST
 SANDBOX=Path('/opt/obs-master/chrome-sandbox')
-ASAR='79ac8db197ca02f81f148fa8050283992ee9114b0250087d898ee0b2f8712987'
+R3_ASAR='79ac8db197ca02f81f148fa8050283992ee9114b0250087d898ee0b2f8712987'
+ASAR='3648e7a38b6c7a33ffd482e613ef488e8e8acf32c527144084c2401eb7868f0b'
 SBH='f16e2562837856845cfc8ebf4aa7f78b57fdadc6b69130509b1db87ce5d2f869'
 CONFIG=Path('obs-studio-lab/.config/obs-studio')
 OBS=DEST/CONFIG
@@ -214,7 +215,7 @@ def workspace(live=False):
     for d in [base/'perfil/.stdq-runtime',base/CONFIG,base/CONFIG/'basic/profiles',base/CONFIG/'basic/scenes']:
         check(d.is_dir() and d.resolve()==d,'Falta una carpeta LAB privada · '+str(d))
     if base==OLD:
-        check(sha(OLD/'app/opt/obs-master/resources/app.asar')==ASAR,'El origen R3 no coincide')
+        check(sha(OLD/'app/opt/obs-master/resources/app.asar')==R3_ASAR,'El origen R3 no coincide')
     if base==DEST:
         for d in [DEST/'grabaciones',DEST/'state',DEST/'config',DEST/'cache',DEST/'data',DEST/'obs-studio-lab',DEST/'master.log',DEST/'obs.log']:
             check(d.resolve()==d,'No se admiten enlaces en las rutas de trabajo')
@@ -223,13 +224,13 @@ def workspace(live=False):
 
 def validate(live=False):
     check(os.getuid()!=0 and H==Path('/home/broadcast'),'Usa la cuenta broadcast, sin sudo')
-    check(sha(APP/'resources/app.asar')==ASAR,'Aplicación diferente a R3')
+    check(sha(APP/'resources/app.asar')==ASAR,'Aplicación diferente a OM-11G.5')
     check(sha(APP/'obs-master')=='fc96d460c1647efaaf98726eb8e2c28aef58c1bc57055bb83571819bac6c1c11','Electron inesperado')
     s=SANDBOX.stat()
     check((APP/'chrome-sandbox').resolve()==SANDBOX and s.st_uid==s.st_gid==0 and stat.S_IMODE(s.st_mode)==0o4755 and sha(SANDBOX)==SBH,'Revisa el sandbox instalado de RC.7')
     check(Path('/usr/bin/obs').is_file(),'Falta OBS Studio')
     base,count=workspace(live)
-    print('RC.8 R3 · binarios correctos ·',count,'URL de navegador en la colección guardada ·',base,flush=True)
+    print('RC.8 OM-11G.5 · binarios correctos ·',count,'URL de navegador en la colección guardada ·',base,flush=True)
     print('Destino de grabación de OM-11E.16 ·',DEST/'grabaciones',flush=True)
 
 def prepare():
