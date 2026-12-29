@@ -51,7 +51,7 @@ find "$app" -type f -exec chmod go-w {} +
 chmod 4755 "$app/chrome-sandbox"
 cat > "$root/DEBIAN/control" <<CONTROL
 Package: obs-master-rc8
-Version: 4.2.0~rc8+om11g7.1
+Version: 4.2.0~rc8+om11g7.2
 Architecture: amd64
 Section: video
 Priority: optional
@@ -64,6 +64,6 @@ Description: STDQ OBS Master RC.8 for Linux
 CONTROL
 (cd "$root"; find opt usr -type f -print0 | sort -z | xargs -0 md5sum > DEBIAN/md5sums)
 find "$root" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
-file="$out/OM11G7_RC8_amd64.deb"
+file="$out/OM11G7_2_RC8_amd64.deb"
 dpkg-deb --build --root-owner-group --threads-max=1 -Zzstd -z8 "$root" "$file"
 sha256sum "$file"

@@ -16,7 +16,7 @@ import time
 import urllib.request
 
 import station
-from station import check, sha
+from station import check, sha, recording_ini as staging_ini
 
 APP = Path(sys.argv[0]).resolve().parent
 HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
@@ -34,10 +34,78 @@ def bind():
     station.H, station.OLD, station.DEST = HOME, SOURCE, DEST
     station.LAB, station.OBS, station.APP = DEST, DEST / CONFIG, APP
     station.local = private_session
+    station.recording_ini = recording_ini
 
 
 def owned(path):
     check(path.resolve() == path and path.stat().st_uid == os.getuid(), 'Ruta no propia o enlazada · '+str(path))
+
+
+def recording_ini(ini, write):
+    """Keep the migration writer strict. On restart OBS may save unrelated fallback paths."""
+    if write or DEST not in ini.parents:
+        return staging_ini(ini, write)
+    owned(ini)
+    check(ini.is_file() and ini.stat().st_nlink == 1, 'Perfil RC.8 compartido o ausente.')
+    raw = ini.read_bytes()
+    check(b'\0' not in raw, 'Formato basic.ini incompatible.')
+    simple = ('SimpleOutput', 'FilePath')
+    standard = ('AdvOut', 'RecFilePath')
+    custom = ('AdvOut', 'FFFilePath')
+    routes = (simple, standard, custom)
+    selectors = [('Output', 'Mode'), ('AdvOut', 'RecType'), ('AdvOut', 'FFOutputToFile')]
+    details = [('Video', 'OutputCX'), ('Video', 'OutputCY'), ('Video', 'FPSCommon'),
+               ('AdvOut', 'RecEncoder'), ('AdvOut', 'RecFormat2'), ('AdvOut', 'RecRescale')]
+    keys = {(g.lower(), k.lower()): (g, k) for g, k in [*routes, *selectors, *details]}
+    fields, sections = {}, set()
+    group = ''
+    for line in raw.decode('utf-8-sig').splitlines():
+        text = line.strip()
+        if not text or text.startswith((';', '#')):
+            continue
+        if text.startswith('['):
+            section = re.fullmatch(r'\[([^]]+)\](?:\s*[;#].*)?', text)
+            check(section is not None, 'Sección de basic.ini no reconocida.')
+            group = section[1].strip().lower()
+            if group in ('output', 'advout', 'simpleoutput'):
+                check(group not in sections, 'Sección de salida duplicada en basic.ini.')
+                sections.add(group)
+            continue
+        name, sep, value = text.partition('=')
+        key = keys.get((group, name.strip().lower()))
+        if not sep or key is None:
+            continue
+        check(key not in fields, 'Clave duplicada en basic.ini · '+key[1])
+        fields[key] = value.strip()
+
+    # OBS 32.2 defaults: Simple, Standard, FFOutputToFile=true.
+    mode = fields.get(selectors[0], 'Simple').lower()
+    if mode == 'simple':
+        active = simple
+    elif mode == 'advanced':
+        kind = fields.get(selectors[1], 'Standard').lower()
+        check(kind in ('standard', 'ffmpeg'), 'Tipo de grabación avanzada desconocido.')
+        if kind == 'ffmpeg':
+            check(fields.get(selectors[2], 'true').lower() in ('true', '1'),
+                  'Salida FFmpeg sin carpeta local confirmada.')
+        active = custom if kind == 'ffmpeg' else standard
+    else:
+        raise RuntimeError('Modo de salida desconocido en basic.ini.')
+
+    target = str(DEST/'grabaciones')
+    for key in routes:
+        label = '['+key[0]+'] '+key[1]
+        same = fields.get(key, '').rstrip('/') == target
+        if key == active:
+            check(same, 'Ruta activa incorrecta o ausente · '+label+' · Se espera '+target)
+            print('RC.8 · Ruta activa guardada ·', label, '·', target, flush=True)
+        elif key in fields and not same:
+            print('Aviso · Ruta inactiva diferente ·', label, '· Se conserva.', flush=True)
+    summary = [k+'='+fields[g,k] for g,k in details if (g,k) in fields
+               and (g == 'Video' or active == standard)
+               and re.fullmatch('[a-zA-Z0-9._-]{1,64}', fields[g,k])]
+    if summary:
+        print('Ajustes guardados ·', *summary, flush=True)
 
 
 def installed():
@@ -52,7 +120,7 @@ def installed():
               and not st.st_mode & 0o022 and sha(path) == digest, 'Archivo inesperado · '+name)
         if name == 'chrome-sandbox':
             check(stat.S_IMODE(st.st_mode) == 0o4755, 'Reinstala RC.8 para restaurar el sandbox.')
-    print('RC.8 · OM-11G.7 · Aplicación, Electron y sandbox propio verificados.', flush=True)
+    print('RC.8 · OM-11G.7.2 · Aplicación, Electron y sandbox propio verificados.', flush=True)
 
 
 def idle():

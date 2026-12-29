@@ -1,6 +1,44 @@
 # OM-11G.7 · Instalador autónomo de OBS Master RC.8
 
-**29 de diciembre de 2026 · Ubuntu 24.04 amd64 · Candidato para el Lenovo.** El paquete `obs-master-rc8` versión `4.2.0~rc8+om11g7.1` se instala en paralelo. Incluye su propio Electron y su propio `chrome-sandbox` en `/opt/obs-master-rc8`. La aplicación conserva el mismo `app.asar` de [G.6](OM11G6_Auditoria.md). Para instalar y arrancar en limpio se puede prescindir de RC.7, R3 y LAB.
+**29 de diciembre de 2026 · Ubuntu 24.04 amd64 · Candidato para el Lenovo.** El paquete `obs-master-rc8` versión `4.2.0~rc8+om11g7.2` se instala en paralelo. Incluye su propio Electron y su propio `chrome-sandbox` en `/opt/obs-master-rc8`. La aplicación conserva el mismo `app.asar` de [G.6](OM11G6_Auditoria.md). Para instalar y arrancar en limpio se puede prescindir de RC.7, R3 y LAB.
+
+## OM-11G.7F.3B · Corrección 7.2 para estaciones ya migradas
+
+**Incidente reproducido.** Tras elegir salida avanzada y grabación estándar, OBS 32.2 guardó `RecFilePath` en la carpeta de grabaciones y `FFFilePath` en otra carpeta. La versión 7.1 comprobaba ambas y también la del modo sencillo. Eso impedía abrir la estación incluso cuando el destino seleccionado era correcto. El mensaje heredado nombraba OM11E16 durante la validación del perfil RC.8.
+
+La versión 7.2 lee el modo y selecciona la clave correspondiente. Una diferencia en una ruta inactiva se informa y se conserva. La carpeta activa debe coincidir con `~/OBS-MASTER-RC8/grabaciones`. Si se cambia de modo, se comprueba la nueva carpeta al reiniciar. El lanzador sigue comprobando con OBS la carpeta efectiva, el perfil, la colección y las cuatro salidas inactivas. La preparación inicial conserva la normalización de la copia temporal.
+
+| Salida elegida | Carpeta que se comprueba |
+|---|---|
+| Sencilla | `[SimpleOutput] FilePath` |
+| Avanzada estándar, incluido el codificador VAAPI H.264 | `[AdvOut] RecFilePath` |
+| Avanzada FFmpeg personalizada a archivo local | `[AdvOut] FFFilePath` |
+
+Referencias en OBS Studio 32.2.0 · [Selección de carpeta en salida avanzada](https://github.com/obsproject/obs-studio/blob/32.2.0/frontend/utility/AdvancedOutput.cpp#L821) y [valores predeterminados de los perfiles](https://github.com/obsproject/obs-studio/blob/32.2.0/frontend/widgets/OBSBasic.cpp).
+
+### Actualizar desde om11g7.1
+
+Cierra OBS y OBS Master. Con la descarga en la carpeta Descargas, usa el siguiente bloque. Antes de confirmar, comprueba que APT solo proponga actualizar `obs-master-rc8`. El paquete conserva el perfil existente. Omite A, B y C si ya migraste la estación.
+
+```bash
+(
+  set -e
+  cd "$HOME/Descargas"
+  echo '2c6bbe09e30fddc21cc975373a1df272d07bc1ea745c9f2d7c8bfe822b250503  OM11G7_2_RC8_amd64.deb' | sha256sum -c -
+  sudo apt-get --only-upgrade --no-remove install ./OM11G7_2_RC8_amd64.deb
+  dpkg-query -W obs-master-rc8
+  obs-master-rc8 --verificar
+  obs-master-rc8 --iniciar
+)
+```
+
+En la segunda terminal usa `obs-master-rc8 --estado`. Si la salida indica una ruta activa inválida o una sesión sin verificar, mantén las salidas detenidas y conserva el mensaje. El resumen con valores de video procede del perfil guardado. La grabación real y el registro de OBS deben confirmar resolución, frecuencia, codificador y tasa de bits.
+
+### Pruebas específicas de 7.2
+
+El perfil de prueba con las rutas de 7F.3A reproduce el error en 7.1 y pasa dos verificaciones consecutivas en 7.2 sin cambios de contenido. Pasaron 21 pruebas del lanzador en Python 3.12 y 3.13. Se verificaron cambios de modo, ruta activa incorrecta, claves duplicadas, configuraciones desconocidas y discrepancia de la carpeta comunicada por OBS. El DEB se reconstruyó dos veces con el mismo SHA-256. Frente a 7.1 cambian el lanzador, la versión del paquete y las sumas Debian. La simulación de actualización usó una base de prueba y el ensayo de dpkg usó una raíz temporal con propietarios de prueba. El arranque en el Lenovo queda pendiente.
+
+**Seguimiento del perfil audiovisual.** Antes de cerrar la migración, contrastar resolución, FPS, formato, codificador y bitrate entre perfil de origen, copia y salida real. El incidente de la carpeta alternativa por sí solo no explica el cambio anterior a 720p y x264.
 
 ## A · Verificar sin instalar
 
@@ -10,9 +48,9 @@ Guarda el archivo en Descargas. En el Lenovo que conserva RC.7 y RC.8 LAB, ejecu
 (
   set -e
   cd "$HOME/Descargas"
-  echo '3c2f4bcce0a473ab89fc2c853d6640d5da00648561d8bf855109197104e10c4f  OM11G7_RC8_amd64.deb' | sha256sum -c -
+  echo '2c6bbe09e30fddc21cc975373a1df272d07bc1ea745c9f2d7c8bfe822b250503  OM11G7_2_RC8_amd64.deb' | sha256sum -c -
   dpkg-query -W obs-master obs-master-rc8-lab
-  apt-get -s --no-remove install ./OM11G7_RC8_amd64.deb
+  apt-get -s --no-remove install ./OM11G7_2_RC8_amd64.deb
 )
 ```
 
@@ -26,8 +64,8 @@ Una vez revisada la simulación, cierra OBS Studio y después usa **Detener moto
 (
   set -e
   cd "$HOME/Descargas"
-  echo '3c2f4bcce0a473ab89fc2c853d6640d5da00648561d8bf855109197104e10c4f  OM11G7_RC8_amd64.deb' | sha256sum -c -
-  sudo apt-get --no-remove install ./OM11G7_RC8_amd64.deb
+  echo '2c6bbe09e30fddc21cc975373a1df272d07bc1ea745c9f2d7c8bfe822b250503  OM11G7_2_RC8_amd64.deb' | sha256sum -c -
+  sudo apt-get --no-remove install ./OM11G7_2_RC8_amd64.deb
   obs-master-rc8 --verificar
 )
 ```
@@ -74,7 +112,7 @@ Cierra primero OBS y después RC.8 desde **Detener motor y salir**. Repite arran
 
 Con ambas aplicaciones cerradas ejecuta `obs-master-rc8 --retorno`. Para el perfil migrado verifica la estructura del origen y compara la huella de su `station.json` con el momento de la copia. Si la comprobación pasa y conservas el LAB instalado, vuelve a abrirlo con `obs-master-rc8-lab --iniciar`. El retorno es manual. Cada perfil conserva sus propios cambios y grabaciones, sin sincronización. La retirada opcional del paquete mediante `sudo apt-get remove obs-master-rc8` conserva la carpeta personal.
 
-## Evidencia de laboratorio
+## Evidencia de laboratorio de la versión 7.1
 
 | Comprobación | Resultado |
 |---|---|

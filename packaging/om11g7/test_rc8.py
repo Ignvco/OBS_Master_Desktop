@@ -187,4 +187,83 @@ class Candidate(unittest.TestCase):
         self.assertFalse(self.new.exists())
 
 
+    def recorded_profile(self):
+        self.fixture()
+        m['prepare'](True)
+        self.ini8 = self.new/self.ini.relative_to(self.old)
+        # Values reported after switching the Lenovo to Advanced / Standard.
+        self.sample = ('[General]\nName=STDQ-LAB\n[AdvOut]\n'
+                       f'RecFilePath={self.new}/grabaciones\nRecType=Standard\n'
+                       'RecFormat2=mkv\nRecEncoder=ffmpeg_vaapi_tex\n'
+                       f'FFFilePath={self.new}/obs-studio-lab\n[SimpleOutput]\n'
+                       f'FilePath={self.new}/grabaciones\nRecFormat2=hybrid_mp4\n'
+                       'RecEncoder=x264\n[Output]\nMode=Advanced\n'
+                       '[Video]\nOutputCX=1920\nOutputCY=1080\nFPSCommon=30\n')
+        self.ini8.write_text(self.sample)
+
+    def test_lenovo_restart_preserves_profile(self):
+        self.recorded_profile()
+        before = {p:station.sha(p) for p in self.home.rglob('*') if p.is_file()}
+        for _ in range(2):
+            self.assertEqual(station.normalize(self.new),15)
+        self.assertEqual(before,{p:station.sha(p) for p in self.home.rglob('*') if p.is_file()})
+
+    def test_inactive_simple_and_custom(self):
+        self.recorded_profile()
+        text = self.sample.replace('\nFilePath=', '\nFilePath=/other')
+        self.ini8.write_bytes(b'\xef\xbb\xbf'+text.replace('\n','\r\n').encode())
+        self.assertEqual(station.normalize(self.new),15)
+        self.ini8.write_text(text.replace('Mode=Advanced','Mode=Simple'))
+        with self.assertRaisesRegex(RuntimeError,'SimpleOutput'):
+            station.normalize(self.new)
+
+    def test_standard_is_required_in_advanced_mode(self):
+        self.recorded_profile()
+        for bad in ('/wrong', '', str(self.old/'grabaciones')):
+            self.ini8.write_text(self.sample.replace('RecFilePath='+str(self.new/'grabaciones'),
+                                                     'RecFilePath='+bad))
+            with self.assertRaisesRegex(RuntimeError,'RecFilePath'):
+                station.normalize(self.new)
+
+    def test_on_switch_to_custom_ffmpeg_revalidate(self):
+        self.recorded_profile()
+        custom=self.sample.replace('RecType=Standard','RecType=FFmpeg')
+        self.ini8.write_text(custom)
+        with self.assertRaisesRegex(RuntimeError,'FFFilePath'):
+            station.normalize(self.new)
+        local=custom.replace('/obs-studio-lab\n','/grabaciones\n')
+        self.ini8.write_text(local)
+        self.assertEqual(station.normalize(self.new),15)
+        self.ini8.write_text(local.replace('RecType=FFmpeg','RecType=FFmpeg\nFFOutputToFile=false'))
+        with self.assertRaisesRegex(RuntimeError,'FFmpeg'):
+            station.normalize(self.new)
+
+    def test_output_defaults(self):
+        self.recorded_profile()
+        self.ini8.write_text(self.sample.replace('RecType=Standard\n',''))
+        self.assertEqual(station.normalize(self.new),15)
+        self.ini8.write_text(self.sample.replace('Mode=Advanced\n','').replace('\nFilePath=','\nFilePath=/other'))
+        with self.assertRaisesRegex(RuntimeError,'SimpleOutput'):
+            station.normalize(self.new)
+
+    def test_reject_ambiguous_or_unknown_mode(self):
+        self.recorded_profile()
+        for old, bad in [('Mode=Advanced','Mode=Other'),('Mode=Advanced','Mode=Advanced\nmode=Simple'),
+                         ('RecType=Standard','RecType=unknown'),('RecType=Standard','RecType=Standard\nRecFilePath=/other'),
+                         ('[AdvOut]','[AdvOut]\n[AdvOut]')]:
+            self.ini8.write_text(self.sample.replace(old,bad))
+            with self.assertRaises(RuntimeError):
+                station.normalize(self.new)
+
+    def test_real_route_mismatch_still_blocks_without_writes(self):
+        self.recorded_profile()
+        self.assertEqual(station.normalize(self.new),15)
+        def rpc(method):
+            self.assertTrue(method.startswith('Get'))
+            return dict(currentProfileName='STDQ-LAB',currentSceneCollectionName='STDQ-LAB',
+                        outputActive=False,recordDirectory=str(self.old/'grabaciones'))
+        with self.assertRaisesRegex(RuntimeError,'Ruta efectiva distinta'):
+            station.route(rpc)
+
+
 unittest.main(verbosity=2)
