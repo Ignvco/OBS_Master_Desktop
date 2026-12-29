@@ -1,0 +1,332 @@
+"""STDQ · RC.8 autónoma. El usuario conserva sus perfiles y grabaciones anteriores."""
+from pathlib import Path
+import fcntl
+import hashlib
+import json
+import os
+import pwd
+import re
+import select
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+import station
+from station import check, sha
+
+APP = Path(sys.argv[0]).resolve().parent
+HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+SOURCE = HOME / 'OBS-MASTER-OM11E16'
+DEST = HOME / 'OBS-MASTER-RC8'
+DATA = Path('perfil/.stdq-runtime')
+CONFIG = station.CONFIG
+MARKER = '.om11g7.json'
+BINARY = 'fc96d460c1647efaaf98726eb8e2c28aef58c1bc57055bb83571819bac6c1c11'
+HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def bind():
+    # Only the OBS profile parser, health contract and RPC helpers are shared with G.6.
+    station.H, station.OLD, station.DEST = HOME, SOURCE, DEST
+    station.LAB, station.OBS, station.APP = DEST, DEST / CONFIG, APP
+    station.local = private_session
+
+
+def owned(path):
+    check(path.resolve() == path and path.stat().st_uid == os.getuid(), 'Ruta no propia o enlazada · '+str(path))
+
+
+def installed():
+    check(os.getuid() != 0, 'Ejecuta obs-master-rc8 desde tu cuenta, sin sudo.')
+    check(HOME == Path.home() and HOME.resolve() == HOME, 'Revisa la carpeta de tu usuario.')
+    check(APP == Path('/opt/obs-master-rc8'), 'Usa el lanzador instalado en /usr/bin.')
+    for name, digest in [('resources/app.asar', station.ASAR), ('obs-master', BINARY),
+                         ('chrome-sandbox', station.SBH)]:
+        path = APP / name
+        st = path.stat()
+        check(path.resolve() == path and path.is_file() and st.st_uid == st.st_gid == 0
+              and not st.st_mode & 0o022 and sha(path) == digest, 'Archivo inesperado · '+name)
+        if name == 'chrome-sandbox':
+            check(stat.S_IMODE(st.st_mode) == 0o4755, 'Reinstala RC.8 para restaurar el sandbox.')
+    print('RC.8 · OM-11G.7 · Aplicación, Electron y sandbox propio verificados.', flush=True)
+
+
+def idle():
+    check(subprocess.run(['pgrep', '-x', 'obs|obs-master'], stdout=subprocess.DEVNULL).returncode == 1,
+          'Cierra OBS Studio y usa Detener motor y salir en OBS Master.')
+    ports = subprocess.run(['ss', '-Hltn', '( sport = :39087 or sport = :3000 or sport = :4455 or sport = :4456 )'],
+                           capture_output=True)
+    check(ports.returncode == 0 and not ports.stderr.strip(), 'No se pudo confirmar la disponibilidad de los puertos.')
+    check(not ports.stdout.strip(), 'Hay puertos de OBS o del motor ocupados.')
+
+
+def health(port, directory, linked=None):
+    with HTTP.open(f'http://127.0.0.1:{port}/api/station/health', timeout=3) as result:
+        payload = json.load(result)
+    expected = hashlib.sha256(str(directory.resolve()).encode()).hexdigest()
+    if station.engine_ready(payload, linked_instance=linked) and payload.get('dataDirHash') == expected:
+        return payload['instanceId']
+    return None
+
+
+def probe(directory, require_state=False):
+    # Exercise the packaged engine only in a disposable directory, never on the source.
+    asar = APP / 'resources/app.asar'
+    env = dict(HOME=str(directory.parent), PATH='/usr/bin:/bin', ELECTRON_RUN_AS_NODE='1',
+               STDQ_DATA_DIR=str(directory), STDQ_STATIC_DIR=str(asar/'dist'), OBS_MASTER_ENGINE_PORT='0')
+    with subprocess.Popen([APP/'obs-master', asar/'compiled/desktop-app/graphicsEngine.js'],
+                          cwd=directory.parent, env=env, stdout=subprocess.PIPE) as child:
+        try:
+            check(select.select([child.stdout], [], [], 20)[0], 'Tiempo de prueba del motor agotado.')
+            event = json.loads(child.stdout.readline())
+            port = event['port']
+            check(event.get('event') == 'ready' and 0 < port <= 65535, 'Motor sin disponibilidad.')
+            if require_state:
+                with HTTP.open(f'http://127.0.0.1:{port}/api/station/state', timeout=15) as response:
+                    state = json.load(response).get('state')
+                check(isinstance(state, dict) and bool(state), 'La estación no contiene datos válidos.')
+            check(health(port, directory) == event['instanceId'], 'Motor sin persistencia o recuperación confirmada.')
+        finally:
+            child.terminate()
+            try:
+                child.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                raise
+        check(child.returncode == 0 and not (directory/'.writer.lock').exists(), 'Cierre incompleto del motor.')
+
+
+def paths(root):
+    for d in (root, root/'perfil', root/DATA):
+        owned(d)
+        check(d.is_dir(), 'Directorio ausente · '+str(d))
+    for path in (root/DATA/'station.json', root/MARKER, root/'grabaciones', root/'master.log',
+                 root/'obs.log', root/'config', root/'cache', root/'data', root/'state', root/CONFIG):
+        check(path.resolve() == path, 'Ruta enlazada · '+str(path))
+        if path.is_file():
+            check(path.stat().st_nlink == 1, 'Archivo compartido · '+str(path))
+
+
+def profile():
+    paths(DEST)
+    owned(DEST/MARKER)
+    marker = json.loads((DEST/MARKER).read_text())
+    check(marker.get('schema') == 1 and marker.get('mode') in ('limpio', 'migrado'), 'Perfil RC.8 desconocido.')
+    check((DEST/'grabaciones').is_dir() and os.access(DEST/'grabaciones', os.W_OK | os.X_OK),
+          'Revisa la carpeta de grabaciones RC.8.')
+    return marker
+
+
+def source_check():
+    paths(SOURCE)
+    check((SOURCE/DATA/'station.json').is_file(), 'Falta station.json de OM-11E.16.')
+    for name in ('.restore-journal.json', '.writer.lock'):
+        check(not (SOURCE/DATA/name).exists(), 'Cierra o recupera el LAB primero · '+name)
+    owned(SOURCE/CONFIG)
+    websocket_config(SOURCE)
+    return station.normalize(SOURCE)
+
+
+def copy_profile(out):
+    # Skip only disposable process files and caches. Never follow links or copy recordings.
+    skip = {'Cache', 'GPUCache', 'Code Cache', 'Crashpad', 'obs-browser', 'logs', 'profiler_data',
+            '.engine-control.token', '.writer.lock', 'frontend-session.json', 'DevToolsActivePort'}
+    manifest = {}
+    for rel in (Path('perfil'), CONFIG):
+        for folder, dirs, names in os.walk(SOURCE/rel, onerror=raise_error):
+            base = Path(folder)
+            relative = base.relative_to(SOURCE)
+            (out/relative).mkdir(parents=True, exist_ok=True)
+            for name in dirs[:] + names:
+                item = base/name
+                runtime = relative == DATA or DATA in relative.parents
+                if ((not runtime and (name in skip or name.startswith('Singleton'))) or
+                        (relative == DATA and name in {'.engine-control.token', '.writer.lock'})):
+                    if name in dirs:
+                        dirs.remove(name)
+                    continue
+                check(not item.is_symlink(), 'Enlace inesperado en el perfil · '+name)
+                if name in dirs:
+                    continue
+                check(item.is_file(), 'Tipo de archivo inesperado · '+name)
+                dest = out/relative/name
+                digest = sha(item)
+                shutil.copyfile(item, dest)
+                check(sha(dest) == digest, 'Archivo modificado durante la copia · '+name)
+                manifest[item] = digest
+    return manifest
+
+
+def raise_error(err):
+    raise err
+
+
+def prepare(migrate=False, preview=False):
+    idle()
+    check(not DEST.exists() and not DEST.is_symlink(), 'RC.8 ya tiene una carpeta. No se sobrescribirá.')
+    marker = {'schema': 1, 'mode': 'migrado' if migrate else 'limpio'}
+    with tempfile.TemporaryDirectory(dir=HOME, prefix='.rc8-') as tmp:
+        out = Path(tmp)/'perfil-nuevo'
+        out.mkdir(mode=0o700)
+        (out/'grabaciones').mkdir()
+        if migrate:
+            count = source_check()
+            files = copy_profile(out)
+            marker['original'] = files[SOURCE/DATA/'station.json']
+            check(station.normalize(out, write=True) == count, 'Cambió el inventario de gráficas.')
+            # Parsing with the real engine may upgrade legacy data. Discard all probe writes.
+            trial = Path(tmp)/'ensayo'
+            shutil.copytree(out/DATA, trial)
+            probe(trial, True)
+            check(all(sha(p) == digest for p, digest in files.items()), 'El LAB cambió durante la copia.')
+            print('Copia validada ·', count, 'fuentes de navegador ·', len(files), 'archivos verificados.')
+        else:
+            (out/DATA).mkdir(parents=True)
+            probe(Path(tmp)/'ensayo')
+        (out/MARKER).write_text(json.dumps(marker))
+        idle()
+        if preview:
+            print('Ensayo terminado. No se creó el perfil definitivo.')
+            return
+        check(not DEST.exists() and not DEST.is_symlink(), 'El destino ha cambiado.')
+        out.rename(DEST)
+    print('Perfil', marker['mode'], '·', DEST, flush=True)
+
+
+def private_session():
+    # Match both local listeners to the installed binaries and this specific user profile.
+    for port, exe, env in [(4456, Path('/usr/bin/obs'), 'XDG_CONFIG_HOME='+str((DEST/CONFIG).parent)),
+                           (39087, APP/'obs-master', 'OBS_MASTER_USER_DATA='+str(DEST/'perfil'))]:
+        table = subprocess.check_output(['ss', '-Hltnp', 'sport = :'+str(port)], text=True)
+        ids = set(re.findall(r'pid=(\d+)', table))
+        check(len(ids) == 1, 'No se identifica el proceso del puerto '+str(port))
+        proc = Path('/proc')/ids.pop()
+        check(proc.stat().st_uid == os.getuid() and (proc/'exe').resolve() == exe
+              and os.fsencode(env) in (proc/'environ').read_bytes().split(b'\0'), 'Proceso ajeno a RC.8.')
+    return websocket_config(DEST)
+
+
+def websocket_config(root):
+    config = root/CONFIG/'plugin_config/obs-websocket/config.json'
+    owned(config)
+    ws = json.loads(config.read_text())
+    check(ws.get('server_enabled') is True and ws.get('auth_required') is True
+          and ws.get('server_port') == 4456 and isinstance(ws.get('server_password'), str)
+          and ws['server_password'], 'Revisa WebSocket privado.')
+    return ws['server_password']
+
+
+def wait_ready(child, linked=None):
+    for _ in range(90):
+        check(child.poll() is None, 'Aplicación cerrada. Revisa los registros privados en '+str(DEST))
+        try:
+            instance = health(39087, DEST/DATA, linked)
+            if instance:
+                return instance
+        except (OSError, ValueError):
+            pass
+        time.sleep(.7)
+    raise RuntimeError('No se confirmó el motor y su enlace. Revisa Ajustes OBS y ejecuta --estado.')
+
+
+def start():
+    check(os.getenv('DISPLAY') or os.getenv('WAYLAND_DISPLAY'), 'Usa una sesión gráfica.')
+    if not DEST.exists():
+        check(not SOURCE.exists(), 'Hay un LAB anterior. Usa --ensayar y --migrar o elige --limpio.')
+        prepare()
+    migrated = profile()['mode'] == 'migrado'
+    if migrated:
+        check(Path('/usr/bin/obs').is_file(), 'Falta OBS Studio para el perfil migrado.')
+        websocket_config(DEST)
+        station.normalize(DEST)
+    idle()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(
+        ('OBS_MASTER_', 'STDQ_', 'ELECTRON_', 'CHROME_DEVEL_SANDBOX', 'NODE_OPTIONS'))}
+    env.update(OBS_MASTER_USER_DATA=str(DEST/'perfil'), OBS_MASTER_ENGINE_PORT='39087',
+               XDG_CONFIG_HOME=str(DEST/'config'), XDG_CACHE_HOME=str(DEST/'cache'),
+               XDG_DATA_HOME=str(DEST/'data'), XDG_STATE_HOME=str(DEST/'state'))
+    with (DEST/'master.log').open('a') as log:
+        master = subprocess.Popen([APP/'obs-master'], cwd=DEST, env=env, stdout=log, stderr=log)
+    instance = wait_ready(master)
+    print('Motor READY · Perfil', DEST, '· Para cerrar usa Detener motor y salir.', flush=True)
+    if migrated:
+        obs = DEST/'obs-studio-lab'
+        env['XAUTHORITY'] = env.get('XAUTHORITY') or str(HOME/'.Xauthority')
+        env.update(HOME=str(obs), XDG_CONFIG_HOME=str(obs/'.config'), XDG_CACHE_HOME=str(obs/'.cache'),
+                   XDG_DATA_HOME=str(obs/'.local/share'), XDG_STATE_HOME=str(obs/'.local/state'))
+        with (DEST/'obs.log').open('a') as log:
+            process = subprocess.Popen(['/usr/bin/obs', '--profile', 'STDQ-LAB', '--collection', 'STDQ-LAB'],
+                                       cwd=obs, env=env, stdout=log, stderr=log)
+        print('Espera la comprobación. Para cerrar, primero OBS y después RC.8.', flush=True)
+        wait_ready(process, instance)
+        station.running()
+        print('Comprueba Protegido y la escena Program. Mantén abierta la terminal.', flush=True)
+        process.wait()
+    else:
+        print('Perfil limpio. Configura la conexión a OBS Studio en Ajustes OBS.', flush=True)
+    master.wait()
+
+
+def returning():
+    idle()
+    marker = profile()
+    if marker['mode'] == 'migrado':
+        source_check()
+        check(sha(SOURCE/DATA/'station.json') == marker['original'],
+              'La estación del LAB cambió desde la copia. Revisa sus datos antes de volver.')
+        print('Estación anterior verificada. Para volver al LAB ejecuta obs-master-rc8-lab --iniciar')
+    else:
+        print('Perfil limpio cerrado. Puedes volver a abrir tu aplicación anterior si está instalada.')
+    print('RC.8 y sus grabaciones se conservan. Los cambios posteriores no se sincronizan.')
+
+
+def main():
+    os.umask(0o077)
+    bind()
+    options = ('--verificar', '--ensayar', '--migrar', '--limpio', '--iniciar', '--estado',
+               '--ajustar-ruta', '--retorno')
+    args = sys.argv[1:] or ['--verificar']
+    check(len(args) == 1 and args[0] in options, 'Opciones · '+' '.join(options))
+    action = args[0]
+    installed()
+    if action == '--verificar':
+        if DEST.exists():
+            marker = profile()
+            if marker['mode'] == 'migrado':
+                station.normalize(DEST)
+            print('Perfil', marker['mode'], '·', DEST)
+        else:
+            print('Sin perfil RC.8. OM-11E.16 disponible para ensayo.' if SOURCE.is_dir()
+                  else 'Sin perfil previo. --iniciar creará un perfil limpio.')
+        return
+    if action in ('--estado', '--ajustar-ruta'):
+        migrated = profile()['mode'] == 'migrado'
+        check(migrated or action == '--estado', 'El ajuste solo corresponde al perfil migrado.')
+        check(health(39087, DEST/DATA), 'Motor RC.8 no disponible.')
+        if migrated:
+            station.normalize(DEST, live=True)
+            station.running(allow=action == '--ajustar-ruta')
+        else:
+            print('Motor RC.8 READY. Perfil limpio. La conexión y las salidas se revisan en OBS.')
+        return
+    fd = os.open(HOME/'.obs-master-rc8.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, 'wb') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if action == '--iniciar':
+            start()
+        elif action == '--retorno':
+            returning()
+        else:
+            prepare(action != '--limpio', action == '--ensayar')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (Exception, KeyboardInterrupt) as exc:
+        reason = str(exc) if isinstance(exc, (RuntimeError, OSError)) else type(exc).__name__
+        sys.exit('DETENIDO · '+reason+' · No inicies salidas.')
