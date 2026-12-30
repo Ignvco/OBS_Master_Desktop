@@ -9,7 +9,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DATA_DIRECTORY } from './runtimePaths.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { libraryWithStatus, mutateLibrary, resetLibraryCache } from './libraryStore.ts';
+import { isEpisode, isLibrary, upsertEpisode, STATION_BYTES, RESTORE_BYTES, restoreSizeError } from '../utils/libraryCatalog.ts';
+import { readLibrary, libraryWithStatus, mutateLibrary, resetLibraryCache } from './libraryStore.ts';
 import { deleteMediaFile, serveMedia, uploadMedia, MAX_MEDIA_BYTES } from './mediaStore.ts';
 import {
   createBackup,
@@ -1323,7 +1324,8 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
     return;
   }
 
-  void readRequestBody(req, 2_000_000)
+  const restoring = req.headers['x-stdq-restore'] === '1';
+  void readRequestBody(req, restoring ? RESTORE_BYTES : STATION_BYTES)
     .then(body =>
       writeQueue.enqueue(async () => {
         let patch: Record<string, unknown>;
@@ -1335,6 +1337,25 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
         }
         try {
           const { expectedRevision, expectedEpoch } = parseExpectedRevision(req, patch);
+          const restore = patch?.restoreLibrary;
+          if (restoring && restore === undefined) {
+            json(res, 400, { error: 'Falta el catálogo de restauración.' });
+            return;
+          }
+          if (restore !== undefined) {
+            delete patch.restoreLibrary;
+            const { expectedRevision: _revision, expectedEpoch: _epoch, ...station } = patch;
+            const sizeError = restoreSizeError(station, restore);
+            if (sizeError) {
+              json(res, 413, { error: sizeError });
+              return;
+            }
+            if ((restore !== true && !isLibrary(restore)) || !isEpisode(patch.episode) ||
+                !patch.draftComponents || patch.components || patch.customComponents) {
+              json(res, 400, { error: 'Respaldo de Biblioteca inválido' });
+              return;
+            }
+          }
           if (!validPatch(patch)) {
             json(res, 400, { error: 'Estado inválido' });
             return;
@@ -1394,11 +1415,27 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
           if (isVerifiedLive && (cleanPatch.components || cleanPatch.customComponents)) {
             newState = markVisibilityConfirmed(newState);
           }
-          const saved = await save(
-            newState,
-            Boolean(cleanPatch.components || cleanPatch.customComponents || cleanPatch.countdown),
-            liveStatus,
-          );
+          // The write queue excludes competing catalog mutations during compensation.
+          let previousLibrary: ReturnType<typeof readLibrary> | undefined;
+          if (restore !== undefined && isEpisode(patch.episode)) {
+            previousLibrary = readLibrary();
+            const target = isLibrary(restore) ? restore : previousLibrary;
+            mutateLibrary({ action: 'library.replace', library: {
+              ...target, episodes: upsertEpisode(target.episodes, patch.episode),
+            } });
+          }
+          let saved: StationDocument;
+          try {
+            saved = await save(newState,
+              Boolean(cleanPatch.components || cleanPatch.customComponents || cleanPatch.countdown),
+              liveStatus);
+          } catch (error) {
+            if (previousLibrary) {
+              try { mutateLibrary({ action: 'library.replace', library: previousLibrary }); }
+              catch { throw new Error('Restauración incompleta. Revisa el catálogo y el respaldo de seguridad.'); }
+            }
+            throw error;
+          }
           json(res, 200, { ok: true, revision: saved._persistence!.revision, epoch: saved._persistence!.epoch });
         } catch (err) {
           sendPersistenceError(res, err);

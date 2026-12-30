@@ -55,7 +55,7 @@ export function createR4Fixture(enginePort) {
   };
 }
 
-export async function startMockObsServerR4(enginePort) {
+export async function startMockObsServerR4(enginePort, { interceptReply, omitSceneEvents = false } = {}) {
   let state = createR4Fixture(enginePort);
   let unexpectedFinalProgram = null;
   let dropOnTrigger = false;
@@ -87,10 +87,11 @@ export async function startMockObsServerR4(enginePort) {
     const reply = (ok, responseData = {}, code = 100, comment) => {
       rpcSeq += 1;
       rpcLog.push({ seq: rpcSeq, ts: new Date().toISOString(), requestType, requestData, ok, code, ...(comment ? { comment } : {}) });
-      socket.write(encodeWsText(JSON.stringify({
+      const respond = () => socket.write(encodeWsText(JSON.stringify({
         op: 7,
         d: { requestType, requestId, requestStatus: { result: ok, code, ...(comment ? { comment } : {}) }, responseData },
       })));
+      if (!interceptReply?.(requestType, respond)) respond();
     };
 
     switch (requestType) {
@@ -170,13 +171,13 @@ export async function startMockObsServerR4(enginePort) {
       case 'SetCurrentProgramScene': {
         if (!state.scenes[requestData.sceneName]) return reply(false, {}, 600, 'Unknown scene');
         state.currentProgramScene = requestData.sceneName;
-        broadcastEvent('CurrentProgramSceneChanged', { sceneName: state.currentProgramScene });
+        if (!omitSceneEvents) broadcastEvent('CurrentProgramSceneChanged', { sceneName: state.currentProgramScene });
         return reply(true, {});
       }
       case 'SetCurrentPreviewScene': {
         if (!state.scenes[requestData.sceneName]) return reply(false, {}, 600, 'Unknown scene');
         state.currentPreviewScene = requestData.sceneName;
-        broadcastEvent('CurrentPreviewSceneChanged', { sceneName: state.currentPreviewScene });
+        if (!omitSceneEvents) broadcastEvent('CurrentPreviewSceneChanged', { sceneName: state.currentPreviewScene });
         return reply(true, {});
       }
       case 'SetCurrentSceneTransition': {
@@ -278,6 +279,10 @@ export async function startMockObsServerR4(enginePort) {
     getRpcMark: () => rpcLog.length,
     getRpcSince: (mark) => rpcLog.slice(mark),
     getAllRpc: () => [...rpcLog],
+    externalSetProgram: (sceneName) => {
+      state.currentProgramScene = sceneName;
+      broadcastEvent('CurrentProgramSceneChanged', { sceneName });
+    },
     externalSetPreview: (sceneName) => {
       state.currentPreviewScene = sceneName;
       broadcastEvent('CurrentPreviewSceneChanged', { sceneName });

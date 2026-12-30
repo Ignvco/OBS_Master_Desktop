@@ -1,3 +1,10 @@
+import {HeadlineFit} from '../studio/HeadlineFit';
+import {stepLayerStack} from '../../utils/layerStack';
+import {layerGroup} from '../../utils/workspaceEditing';
+import {ChevronUp as Raise,ChevronDown as Lower} from 'lucide-react';
+import {inspectorContext, inspectorKindLabel} from '../../utils/inspectorContext';
+import studioCss from './studioWorkspace.css?inline';
+import {SlidersHorizontal, Layers3, TextCursorInput, Shapes, Zap, Image as ImageIcon, Monitor} from 'lucide-react';
 import React, { useState, useEffect, useRef } from 'react';
 import { 
   EditorialComponentConfig, 
@@ -10,6 +17,7 @@ import {
 } from '../../types';
 import { GraphicComponentRenderer } from '../overlays/GraphicComponentRenderers';
 import { BrandLogoLayer, DefaultBranding } from '../overlays/BrandLogoLayer';
+import {useUploadTarget} from '../../hooks/useUploadTarget';
 import { uploadLogo } from '../../services/logoUpload';
 import { LibraryService } from '../../services/libraryService';
 import { DEFAULT_COMPONENT_GLYPH } from '../overlays/ComponentGlyph';
@@ -60,10 +68,12 @@ import {
   Search, Command, Keyboard, AlignHorizontalJustifyCenter, AlignVerticalJustifyCenter, Focus, MonitorPlay, Group, Ungroup, CopyPlus, AlignStartVertical, AlignEndVertical, AlignStartHorizontal, AlignEndHorizontal, Columns3, Rows3, ImagePlus
 } from 'lucide-react';
 import { BROADCAST_SAFE_ZONES } from '../../utils/animationEngine';
+import {rehearsalTimes} from "../../utils/studioPreview";
 import {customOverlayPath} from '../../utils/componentRegistry';
 import type {PublicationHistory} from '../../utils/publicationEngine';
 
 interface ContentStudioSpaceProps {
+  countdown: import("../../types").CountdownState;
   components: Record<ComponentType, EditorialComponentConfig>;
   customComponents: CustomComponentRegistry;
   onCreateCustom: (template:ComponentType|'blank',name:string)=>string;
@@ -83,6 +93,7 @@ interface ContentStudioSpaceProps {
 }
 
 export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
+  countdown,
   components,
   customComponents,
   onCreateCustom,
@@ -101,6 +112,16 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
   focusGraphicId,
 }) => {
   // Preferences affect this editor only, never the broadcast component or Browser Source.
+  const [request,setRequest]=useState<{title:string;initial:string;resolve:(value:string|null)=>void}|null>(null);
+  const askName=(title:string,initial:string)=>new Promise<string|null>(resolve=>setRequest({title,initial,resolve}));
+  const shell=useRef<HTMLDivElement>(null);
+  const [space,setSpace]=useState(0);
+  const [pane,setPane]=useState<'left'|'canvas'|'right'>('canvas');
+  useEffect(()=>{
+    const observer=new ResizeObserver(([entry])=>setSpace(Math.floor(entry.contentRect.width)));
+    observer.observe(shell.current!);
+    return ()=>observer.disconnect();
+  },[]);
   const [initialWorkspace] = useState<WorkspacePreferences>(()=>{
     try { return resolveWorkspacePreferences(JSON.parse(localStorage.getItem('stdq-content-workspace-v1')||'null')); }
     catch { return {...DEFAULT_WORKSPACE_PREFERENCES}; }
@@ -159,11 +180,11 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
     if(action!=='save'&&!selected)return;
     let name: string|undefined;
     if(action==='save'){
-      const value=window.prompt('Nombre de esta versión (opcional)',`Diseño ${new Date().toLocaleString('es-CL')}`);
+      const value=await askName('Nombre de esta versión (opcional)',`Diseño ${new Date().toLocaleString('es-CL')}`);
       if(value===null)return;name=value;
     }
     if(action==='rename'){
-      const value=window.prompt('Nuevo nombre de la versión',selected?.label||`Versión ${selected?.version}`);
+      const value=await askName('Nuevo nombre de la versión',selected?.label||`Versión ${selected?.version}`);
       if(value===null)return;name=value;
     }
     if(action==='restore-draft'&&!window.confirm('¿Recuperar esta versión SOLO AL BORRADOR? No modifica lo publicado ni genera versiones. El borrador actual se reemplazará.'))return;
@@ -195,9 +216,15 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
     selectIds(selectLayer(selectedConfig,selectedIds,id,extend?'toggle':'replace'));
   };
   const [panelWidths,setPanelWidths]=useState(()=>{
-    try{const saved=JSON.parse(localStorage.getItem('stdq-content-panel-widths-v1')||'{}');return {left:Math.max(240,Math.min(440,Number(saved.left)||288)),right:Math.max(300,Math.min(560,Number(saved.right)||352))};}
-    catch{return {left:288,right:352};}
+    try{const saved=JSON.parse(localStorage.getItem('stdq-content-panel-widths-v1')||'{}');return {left:Math.max(240,Math.min(440,Number(saved.left)||240)),right:Math.max(300,Math.min(560,Number(saved.right)||300))};}
+    catch{return {left:240,right:300};}
   });
+  const compact=space>0 && space<1100;
+  const room=Math.max(540,space-572);
+  const left=Math.min(panelWidths.left,room-300);
+  const right=Math.min(panelWidths.right,room-left);
+  useEffect(()=>{if(focusMode || !compact)setPane('canvas');},[focusMode,compact]);
+  useEffect(()=>{if(shell.current)shell.current.scrollTop=0;},[pane,compact]);
   const panelDragRef=useRef<{side:'left'|'right';startX:number;value:number;pointerId:number}|null>(null);
   const [assetBusy,setAssetBusy]=useState(false);
   const [assetError,setAssetError]=useState('');
@@ -218,19 +245,23 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
   const [snapEnabled,setSnapEnabled]=useState(initialWorkspace.snap);
   const [snapGuides,setSnapGuides]=useState<Guide[]>([]);
   const [timelineReplay,setTimelineReplay]=useState(0);
-  const [previewPhase,setPreviewPhase]=useState<'show'|'hide'>('show');
+  const [previewPhase,setPreviewPhase]=useState<'idle'|'show'|'hide'>('idle');
+  const timing=rehearsalTimes(canvasConfig);
   const sequenceTimers=useRef<ReturnType<typeof setTimeout>[]>([]);
   const clearSequence=()=>{sequenceTimers.current.forEach(clearTimeout);sequenceTimers.current=[];};
-  useEffect(()=>()=>{sequenceTimers.current.forEach(clearTimeout);},[]);
+  const stopPreview=()=>{
+    clearSequence();
+    setPreviewPhase('idle');
+    setTimelineReplay(v=>v+1);
+  };
+  useEffect(()=>clearSequence,[]);
   const playPreview=(includeExit=false)=>{
     clearSequence();
     setPreviewPhase('show');
     setTimelineReplay(v=>v+1);
     if(includeExit){
-      const settings=selectedConfig.animation;
-      const untilExit=Math.max(0,settings.delayMs)+Math.max(0,settings.entryDurationMs)+1400;
-      sequenceTimers.current.push(setTimeout(()=>setPreviewPhase('hide'),untilExit));
-      sequenceTimers.current.push(setTimeout(()=>setPreviewPhase('show'),untilExit+Math.max(100,settings.exitDurationMs)+200));
+      sequenceTimers.current.push(setTimeout(()=>setPreviewPhase('hide'),timing.untilExit));
+      sequenceTimers.current.push(setTimeout(stopPreview,timing.total+200));
     }
   };
   const history=historyRef.current.get(selectionKey);
@@ -259,8 +290,14 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
   const elementRef = useRef<HTMLDivElement>(null);
   useLayerTimeline(elementRef,canvasConfig,timelineReplay,timelineReplay>0 && previewPhase==='show');
   const previewMotion=componentMotionProps(canvasConfig.animation);
-  useEffect(()=>{setSelectedLayerId(null);setSelectedIds([]);setLayerRect(null);clearSequence();setPreviewPhase('show');setTimelineReplay(v=>v+1);},[selectedType,selectedCustomId]);
+  useEffect(()=>{setSelectedLayerId(null);setSelectedIds([]);setLayerRect(null);stopPreview();},[selectedType,selectedCustomId,comparePublished]);
   const [activeInspectorTab, setActiveInspectorTab] = useState<'smart' | 'content' | 'design' | 'geometry' | 'animation' | 'branding' | 'broadcast' | 'layers'>('smart');
+  const context=inspectorContext(selectedConfig,selectedIds);
+  const layerScope=context.entries.length>0 && (activeInspectorTab==='smart'||activeInspectorTab==='layers');
+  const singleEditable=context.single&&!context.locked;
+  useEffect(()=>{
+    if(layerScope && activeInspectorTab==='layers'&&!singleEditable)setActiveInspectorTab('smart');
+  },[layerScope,activeInspectorTab,singleEditable]);
   const [showSafeZones, setShowSafeZones] = useState(initialWorkspace.safeZones);
   const [showGrid, setShowGrid] = useState(initialWorkspace.grid);
   const [canvasBg, setCanvasBg] = useState<'dark' | 'transparent' | 'camera'>(initialWorkspace.background);
@@ -297,14 +334,14 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
     {id:'snap',label:snapEnabled?'Desactivar ajuste inteligente':'Activar ajuste inteligente',description:'Alineación magnética de las capas',run:()=>setSnapEnabled(v=>!v)},
     {id:'published',label:comparePublished?'Volver al borrador':'Comparar versión publicada',description:'Comparación visual privada, nunca emitir',disabled:!publishedSelected,run:()=>{setComparePublished(!comparePublished);setPreviewOnly(!comparePublished);selectIds([]);}},
     {id:'focus',label:focusMode?'Mostrar paneles':'Enfocar lienzo',description:'Ocultar o mostrar paneles laterales',run:()=>setFocusMode(v=>!v)},
-    {id:'layers',label:'Abrir inspector de capas',description:'Gestionar orden y propiedades de las capas',run:()=>{setFocusMode(false);setActiveInspectorTab('layers');}},
+    {id:'layers',label:'Abrir inspector de capas',description:'Gestionar orden y propiedades de las capas',run:()=>{setFocusMode(false);if(compact)setPane("right");setActiveInspectorTab('layers');}},
     {id:'motion',label:'Vista previa de animación',description:'Reproducir Motion en el editor, sin emitir',run:()=>playPreview(true)},
   ];
   const openLayers=()=>setActiveInspectorTab('smart');
   useEffect(()=>{try{localStorage.setItem('stdq-content-panel-widths-v1',JSON.stringify(panelWidths));}catch{}},[panelWidths]);
   const beginPanelDrag=(e:React.PointerEvent<HTMLDivElement>,side:'left'|'right')=>{
     if(e.button!==0)return;
-    e.preventDefault();panelDragRef.current={side,startX:e.clientX,value:panelWidths[side],pointerId:e.pointerId};
+    e.preventDefault();panelDragRef.current={side,startX:e.clientX,value:side==="left"?left:right,pointerId:e.pointerId};
     e.currentTarget.setPointerCapture(e.pointerId);
   };
   const movePanelDrag=(e:React.PointerEvent<HTMLDivElement>)=>{
@@ -334,14 +371,20 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
     });
     return rects;
   };
+  const grouped=selectedIds.some(id=>layerGroup(selectedConfig,id));
+  const groupUnlocked=!selectedIds.some(id=>membersOfGroup(selectedConfig,id).some(member=>isLocked(selectedConfig,member)));
+  const canGroup=groupUnlocked && selectedIds.length>1 && selectedIds.length===context.editable.length;
+  const canUngroup=groupUnlocked && grouped && selectedIds.length===context.editable.length;
+  const orderPatch=(direction:'up'|'down')=>context.single&&selectedLayerId
+    ? stepLayerStack(selectedConfig,selectedLayerId,direction):{};
   const groupSelected=()=>{
-    if(selectedIds.length<2)return;
+    if(!canGroup)return;
     const groupId=`group-${Date.now()}-${Math.random().toString(36).slice(2,7)}`;
-    handleUpdate(assignGroup(selectedConfig,selectedIds,groupId));
+    applyEdit(assignGroup(selectedConfig,selectedIds,groupId));
   };
   const ungroupSelected=()=>{
-    if(!selectedIds.length)return;
-    handleUpdate(assignGroup(selectedConfig,selectedIds,undefined));
+    if(!canUngroup)return;
+    applyEdit(assignGroup(selectedConfig,selectedIds,undefined));
   };
   const alignSelected=(action:AlignAction)=>{
     if(selectedIds.length<2)return;
@@ -352,10 +395,13 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
     handleUpdate(distributeSelection(selectedConfig,selectedIds,measureLayers(),axis));
   };
   const duplicateSelected=()=>{
+    if(!context.canDuplicate)return;
     const result=duplicateCustomSelection(selectedConfig,selectedIds,()=>`layer-${Date.now()}-${Math.random().toString(36).slice(2,9)}`);
     if(!result.ids.length)return;
     handleUpdate(result.patch);selectIds(result.ids);openLayers();
   };
+  const captureTarget=useUploadTarget(selectedConfig,selectionKey,comparePublished);
+  const staleUpload='El borrador cambió durante la carga. Vuelve a seleccionar el archivo para aplicarlo.';
   const addAssetToCanvas=(assetUrl:string,name:string)=>{
     if(comparePublished)return;
     if(!/^\/api\/station\/(?:media\/|assets\/)/.test(assetUrl)){
@@ -372,12 +418,12 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
     if(!file)return;
     if(!['image/png','image/jpeg','image/webp'].includes(file.type)){setAssetError('Solo se admiten PNG, JPG o WebP (máximo 15 MB).');return;}
     if(file.size>15*1024*1024){setAssetError('La imagen supera los 15 MB recomendados para emisión.');return;}
-    const selectedDocumentKey=selectionKey;
+    const currentTarget=captureTarget();
     setAssetBusy(true);setAssetError('');
     try{
       const result=await LibraryService.upload(file);
       setStudioAssets(result.library.assets.filter(a=>a.type==='image'&&!a.isMissing));
-      if(selectedDocumentKey===selectionKey)addAssetToCanvas(result.asset.url,result.asset.name);
+      if(currentTarget())addAssetToCanvas(result.asset.url,result.asset.name);
       else setAssetError('Imagen guardada en Biblioteca. Selecciona el componente original para colocarla.');
     }catch(err){setAssetError(err instanceof Error?err.message:'No se pudo importar imagen');}
     finally{setAssetBusy(false);setAssetDrag(false);}
@@ -410,7 +456,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
   useEffect(() => {
     const element=workspaceRef.current;
     if (!element) return;
-    const refresh=()=>{const r=element.getBoundingClientRect();setPreviewWidth(fitCanvasWidth(r.width,r.height));};
+    const refresh=()=>{const r=element.getBoundingClientRect();if(!r.width||!r.height)return;setPreviewWidth(fitCanvasWidth(r.width,r.height));};
     refresh();
     const observer=new ResizeObserver(refresh);
     observer.observe(element);
@@ -446,6 +492,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
     return ()=>el.removeEventListener('wheel',onWheel);
   },[focusMode]);
   const startPan=(event:React.PointerEvent<HTMLDivElement>)=>{
+    if((event.target as HTMLElement).closest('[data-floating-tools]'))return;
     if(event.button!==1 && !(event.button===0&&(tool==='hand'||holdingSpaceRef.current)))return;
     event.preventDefault();event.stopPropagation();
     panRef.current={x:pan.x,y:pan.y,startX:event.clientX,startY:event.clientY,id:event.pointerId};
@@ -571,7 +618,12 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
   // Draw the selection around the actual element, not around an invented bounding box.
   useEffect(() => {
     const root=elementRef.current;
-    if (!root || !selectedIds.length) {setLayerRect(null);setSelectionBoxes({});return;}
+    if (!root || !selectedIds.length) {
+      setLayerRect(null);
+      // Editing text without a layer selection must not allocate a second render.
+      setSelectionBoxes(previous => Object.keys(previous).length ? {} : previous);
+      return;
+    }
     const parent=root.getBoundingClientRect();
     const factor=zoom/100;
     const boxes:Record<string,{left:number;top:number;width:number;height:number}>={};
@@ -584,15 +636,39 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
     });
     setSelectionBoxes(boxes);
     setLayerRect(selectedLayerId&&boxes[selectedLayerId]?boxes[selectedLayerId]:null);
-  },[selectedLayerId,selectedIds,selectedConfig,previewWidth,zoom]);
+  },[selectedLayerId,selectedIds,selectedConfig,previewWidth,zoom,pane]);
 
   // Direct text editing is an editor-only textarea; OBS keeps rendering the same layer.
   const [inlineEditor,setInlineEditor]=useState<{id:string;contentKey?:string;draft:string}|null>(null);
+  const floating=useRef<HTMLDivElement>(null);
+  React.useLayoutEffect(()=>{
+    const area=workspaceRef.current, bar=floating.current, root=elementRef.current;
+    if(!area||!bar||!root)return;
+    const position=()=>{
+      const bounds=area.getBoundingClientRect();
+      const boxes=Array.from(root.querySelectorAll<HTMLElement>('[data-stdq-layer]'))
+        .filter(node=>selectedIds.includes(node.dataset.stdqLayer||''))
+        .map(node=>node.getBoundingClientRect()).filter(r=>r.width&&r.height);
+      const left=Math.min(...boxes.map(r=>r.left)),right=Math.max(...boxes.map(r=>r.right));
+      const top=Math.min(...boxes.map(r=>r.top))-bounds.top;
+      const bottom=Math.max(...boxes.map(r=>r.bottom))-bounds.top;
+      const x=boxes.length?(left+right)/2-bounds.left:bounds.width/2;
+      const h=bar.offsetHeight,w=bar.offsetWidth;
+      const y=!boxes.length?8:top>=h+20?top-h-12:bottom+h+20<=bounds.height?bottom+12:top>bounds.height-bottom?8:bounds.height-h-8;
+      bar.style.left=Math.max(8,Math.min(bounds.width-w-8,x-w/2))+'px';
+      bar.style.top=Math.max(8,Math.min(bounds.height-h-8,y))+'px';
+    };
+    position();
+    const observer=new ResizeObserver(position);
+    observer.observe(area);observer.observe(bar);
+    return ()=>observer.disconnect();
+  },[selectedIds,selectedConfig,previewWidth,zoom,pan,inlineEditor,isPanning,pane,previewOnly,comparePublished,focusMode,previewPhase]);
   const editorInputRef=useRef<HTMLTextAreaElement>(null);
   const inlineCancelRef=useRef(false);
   useEffect(()=>{if(inlineEditor)editorInputRef.current?.focus();},[inlineEditor?.id]);
   useEffect(()=>{setInlineEditor(null);},[selectedType,selectedCustomId]);
   const startInlineEdit=(id:string)=>{
+    if(compact){setPane("canvas");requestAnimationFrame(()=>shell.current?.querySelector(".studio-dock")?.scrollIntoView({block:"end"}));}
     if(previewOnly)return;
     inlineCancelRef.current=false;
     const custom=selectedConfig.layers?.find(l=>l.id===id);
@@ -635,7 +711,9 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
     if (!file) return;
     setUploadError(''); setUploadingGlyph(true);
     try {
+      const currentTarget=captureTarget();
       const url = await uploadLogo(file);
+      if(!currentTarget()){setUploadError(staleUpload);return;}
       updateGlyph({ mode: 'image', assetUrl: url });
     } catch (err: any) { setUploadError(err.message || 'No se pudo cargar el icono'); }
     finally { setUploadingGlyph(false); }
@@ -646,7 +724,9 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
     setUploadError('');
     setUploadingLogo(true);
     try {
+      const currentTarget=captureTarget();
       const assetUrl = await uploadLogo(file);
+      if(!currentTarget()){setUploadError(staleUpload);return;}
       updateBranding({ assetUrl, visible: true });
     } catch (err: any) {
       setUploadError(err.message || 'No se pudo subir el logo');
@@ -754,6 +834,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
   };
 
   const handleAnimationChange = (key: keyof AnimationSettings, value: any) => {
+    if(previewPhase!=='idle')stopPreview();
     handleUpdate({
       animation: {
         ...selectedConfig.animation,
@@ -772,18 +853,38 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
   };
 
   return (
-    <div className="stdq-studio-shell flex-1 flex overflow-hidden w-full h-[calc(100vh-4rem)] select-none">
+    <div ref={shell} data-pane={pane} data-compact={compact} className="om8c stdq-studio-shell flex-1 flex overflow-hidden w-full h-[calc(100vh-4rem)] select-none">
+      <style>{studioCss}</style>
+      <h1 className="sr-only">Content Studio</h1>
+      {compact && !focusMode && <nav aria-label="Paneles de Content Studio">
+        {(['left','canvas','right'] as const).map((id,i)=><button type="button" key={id}
+          aria-pressed={pane===id} onClick={()=>{setPane(id);if(id==="canvas")requestAnimationFrame(()=>workspaceRef.current?.scrollIntoView({block:"center"}));}}>{['Gráficas','Lienzo','Inspector'][i]}</button>)}
+      </nav>}
+      {request && <dialog ref={node=>{if(node&&!node.open)node.showModal();}} aria-labelledby="studio-name-title"
+        className="m-auto rounded-2xl p-5 border border-white/15 bg-[#191b21] text-white backdrop:bg-black/60"
+        style={{width:'min(420px,92vw)'}} onKeyDown={e=>e.stopPropagation()}
+        onClose={()=>{request.resolve(null);setRequest(null);}}>
+        <form onSubmit={e=>{e.preventDefault();request.resolve(String(new FormData(e.currentTarget).get('name')));setRequest(null);}}>
+          <label id="studio-name-title" htmlFor="studio-name">{request.title}</label>
+          <input autoFocus id="studio-name" name="name" defaultValue={request.initial} maxLength={72}
+            onKeyDown={e=>{if(e.key==="Enter"&&!e.nativeEvent.isComposing){e.preventDefault();e.currentTarget.form?.requestSubmit();}}} onFocus={e=>e.currentTarget.select()} className="block w-full my-4 rounded-lg bg-black/30 p-3 border border-white/20"/>
+          <div className="flex justify-end gap-4">
+            <button type="button" onClick={e=>e.currentTarget.closest('dialog')?.close()}>Cancelar</button>
+            <button type="submit" className="rounded-full bg-blue-600 px-4 py-2">Guardar</button>
+          </div>
+        </form>
+      </dialog>}
       <StudioCommandPalette open={commandOpen} onClose={()=>setCommandOpen(false)} commands={commands}/>
 
       {/* ======================================================== */}
       {/* 1. LEFT PANEL: COMPONENT LIBRARY & LAYERS                */}
       {/* ======================================================== */}
-      {!focusMode && <aside aria-label="Biblioteca de componentes y capas" style={{width:panelWidths.left}} className="glass-panel border-r border-white/10 flex flex-col shrink-0 overflow-hidden">
+      {!focusMode && <aside aria-label="Biblioteca de componentes y capas" style={{width:left}} className="glass-panel border-r border-white/10 flex flex-col shrink-0 overflow-hidden">
         <div className="p-4 border-b border-white/10">
           <div className="flex items-center gap-2">
             <Layers className="w-4 h-4 text-[#FF6B00]" />
             <h2 className="text-xs font-bold text-white uppercase tracking-wider">
-              Studio / Assets
+              Gráficas y capas
             </h2>
           </div>
           <p className="text-[11px] text-slate-400 mt-1">15 plantillas + {Object.keys(customComponents).length} gráficas independientes</p>
@@ -829,7 +930,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
                   return (
                     <button
                       key={type}
-                      onClick={() => selectTemplate(type)}
+                      aria-pressed={isSelected} onClick={() => selectTemplate(type)}
                       className={`w-full flex items-center justify-between p-2.5 rounded-xl text-left text-xs font-semibold transition-all ${
                         isSelected
                           ? 'bg-[#FF6B00]/15 text-white border border-[#FF6B00]/40 shadow-sm'
@@ -839,7 +940,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
                       <span className="truncate">{comp.name}</span>
                       <div className="flex items-center gap-1.5 shrink-0">
                         {isLive && (
-                          <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" title="Al aire en OBS" />
+                          <span className="w-2 h-2 rounded-full bg-rose-500" title="Al aire en OBS" role="img" aria-label="Al aire en OBS" />
                         )}
                       </div>
                     </button>
@@ -875,16 +976,16 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
       {/* ======================================================== */}
       {/* 2. CENTER PANEL: 16:9 HIGH-DPI CANVAS & CONTROLS         */}
       {/* ======================================================== */}
-      <main aria-label="Lienzo de diseño y previsualización" className="flex-1 flex flex-col overflow-hidden bg-[#07080A]">
+      <main  aria-label="Lienzo de diseño y previsualización" className="flex-1 flex flex-col overflow-hidden bg-[#07080A]">
         {/* Canvas Toolbar */}
         <div className="studio-topbar shrink-0" aria-label="Estado y publicación del estudio">
           <div className="studio-topbar-primary">
             <div className="flex items-center gap-3 min-w-0">
               <div className="studio-app-mark"><Sparkles size={15}/></div>
-              <div className="min-w-0"><div className="studio-eyebrow">CONTENT STUDIO <span className="mx-1.5 opacity-40">/</span> V4.2</div>
+              <div className="min-w-0"><div className="studio-eyebrow">CONTENT STUDIO</div>
                 <div className="text-sm font-semibold text-white truncate" title={selectedConfig.name}>{selectedConfig.name}</div></div>
-              {selectedCustomId && <button type="button" className="studio-subtle-action" onClick={()=>{
-                const name=window.prompt('Nombre de esta gráfica independiente',selectedConfig.name);
+              {selectedCustomId && <button type="button" className="studio-subtle-action" onClick={async()=>{
+                const name=await askName('Nombre de esta gráfica independiente',selectedConfig.name);
                 if(name?.trim())handleUpdate({name:name.trim().slice(0,72)});
               }}>Renombrar</button>}
               <span className="hidden 2xl:inline studio-resolution-label">1920 × 1080</span>
@@ -1010,7 +1111,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
           </div>
         </div>
 
-        <div className="min-h-11 px-4 py-1 shrink-0 border-b border-white/10 flex items-center justify-between gap-2 bg-[#0d0e13] flex-wrap">
+        <div className="studio-dock min-h-11 px-4 py-1 shrink-0 border-b border-white/10 flex items-center justify-between gap-2 bg-[#0d0e13] flex-wrap">
           <div className="flex items-center gap-1 text-slate-400 text-[11px]">
             <button onClick={()=>setTool('select')} aria-pressed={tool==='select'} title="Seleccionar (V)" className={`studio-tool ${tool==='select'?'studio-tool-active':''}`}><MousePointer2 size={15}/> Seleccionar <kbd className="text-[9px] opacity-50">V</kbd></button>
             <button onClick={()=>setTool('hand')} aria-pressed={tool==='hand'} title="Mover vista (H) · Espacio + arrastrar" className={`studio-tool ${tool==='hand'?'studio-tool-active':''}`}><Hand size={15}/> Mano <kbd className="text-[9px] opacity-50">H</kbd></button>
@@ -1047,26 +1148,14 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
           </div>
         </div>
 
-        {selectedIds.length>0 && !previewOnly && <div className="studio-selection-toolbar" aria-label="Operaciones de selección">
-          <span className="text-[10px] font-mono text-orange-300 shrink-0">{selectedIds.length} {selectedIds.length===1?'CAPA':'CAPAS'}</span>
-          <span className="h-4 w-px bg-white/10"/>
-          <button disabled={selectedIds.length<2} onClick={groupSelected} title="Agrupar selección (Ctrl+G)" className="studio-tool"><Group size={14}/> Agrupar</button>
-          <button onClick={ungroupSelected} title="Desagrupar selección (Ctrl+Mayús+G)" className="studio-tool"><Ungroup size={14}/></button>
-          <button disabled={!selectedIds.some(id=>selectedConfig.layers?.some(l=>l.id===id))} onClick={duplicateSelected} title="Duplicar capas propias (Ctrl+D)" className="studio-tool"><CopyPlus size={14}/> Duplicar</button>
-          <span className="h-4 w-px bg-white/10"/>
-          <button disabled={selectedIds.length<2} onClick={()=>alignSelected('left')} title="Alinear a izquierda" className="studio-tool"><AlignStartVertical size={14}/></button>
-          <button disabled={selectedIds.length<2} onClick={()=>alignSelected('center-x')} title="Alinear centros horizontales" className="studio-tool"><AlignHorizontalJustifyCenter size={14}/></button>
-          <button disabled={selectedIds.length<2} onClick={()=>alignSelected('right')} title="Alinear a derecha" className="studio-tool"><AlignEndVertical size={14}/></button>
-          <button disabled={selectedIds.length<2} onClick={()=>alignSelected('top')} title="Alinear arriba" className="studio-tool"><AlignStartHorizontal size={14}/></button>
-          <button disabled={selectedIds.length<2} onClick={()=>alignSelected('center-y')} title="Alinear centros verticales" className="studio-tool"><AlignVerticalJustifyCenter size={14}/></button>
-          <button disabled={selectedIds.length<2} onClick={()=>alignSelected('bottom')} title="Alinear abajo" className="studio-tool"><AlignEndHorizontal size={14}/></button>
-          <span className="h-4 w-px bg-white/10"/>
-          <button disabled={selectedIds.length<3} onClick={()=>distributeSelected('x')} title="Distribuir equitativamente en horizontal" className="studio-tool"><Columns3 size={14}/></button>
-          <button disabled={selectedIds.length<3} onClick={()=>distributeSelected('y')} title="Distribuir equitativamente en vertical" className="studio-tool"><Rows3 size={14}/></button>
-          <button onClick={()=>selectIds([])} title="Limpiar selección (Escape)" className="studio-tool">×</button>
-        </div>}
         {assetError && <div role="alert" className="px-5 py-2 text-xs text-rose-300 border-b border-rose-500/20">{assetError} <button onClick={()=>setAssetError('')} className="ml-2 underline">Cerrar</button></div>}
 
+        {!comparePublished&&!previewOnly&&previewPhase==='idle'&&<HeadlineFit
+          key={selectionKey+':'+timelineReplay} canvas={elementRef} config={selectedConfig}
+          onFit={fontSize=>{
+            const headline=selectedConfig.layerOverrides?.headline;
+            if(!headline?.locked)applyEdit({layerOverrides:{...selectedConfig.layerOverrides,headline:{...headline,fontSize}}});
+          }}/>}
         {/* Scaled 16:9 Canvas Viewport */}
         <div ref={workspaceRef} className={`flex-1 min-h-0 overflow-hidden relative select-none ${isPanning||tool==='hand'||holdingSpace?'cursor-grabbing':'cursor-default'}`}
           onPointerDownCapture={startPan} onPointerMove={movePan} onPointerUp={stopPan} onPointerCancel={stopPan}
@@ -1079,6 +1168,32 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
             <span className="rounded-lg bg-black/60 px-2.5 py-1.5 border border-white/10">{comparePublished?'VISTA PUBLICADA · SOLO LECTURA':'BORRADOR · PREVIEW SEGURA'}</span>
             <span className="rounded-lg bg-black/60 px-2.5 py-1.5 border border-white/10">{zoom}% · {selectedConfig.name}</span>
           </div>
+        {context.entries.length>0 && !previewOnly && !comparePublished && !inlineEditor && !isPanning && <div data-floating-tools="" ref={floating} role="group" onPointerDown={e=>e.stopPropagation()} className="studio-selection-toolbar" aria-label="Operaciones de selección">
+          <span className="floating-name" title={context.name}>{context.name}</span>
+          <span className="h-4 w-px bg-white/10"/>
+          {context.locked&&<span>Bloqueada</span>}
+          {context.canEditText&&selectedLayerId&&<button className="studio-tool" onClick={()=>startInlineEdit(selectedLayerId)} title="Editar texto seleccionado"><Type size={15}/>Texto</button>}
+          {context.single&&!context.locked&&(['up','down'] as const).map(direction=>{
+            const patch=orderPatch(direction);
+            return <button className="studio-tool" key={direction} disabled={!patch.layerOrder} title={direction==='up'?'Subir un nivel':'Bajar un nivel'}
+              onClick={()=>applyEdit(patch)}>{direction==='up'?<Raise size={16}/>:<Lower size={16}/>}</button>;
+          })}
+          {canGroup&&<button onClick={groupSelected} title="Agrupar selección (Ctrl+G)" className="studio-tool"><Group size={14}/> Agrupar</button>}
+          {canUngroup&&<button onClick={ungroupSelected} title="Desagrupar selección (Ctrl+Mayús+G)" className="studio-tool"><Ungroup size={14}/> Separar</button>}
+          {context.canDuplicate&&<button onClick={duplicateSelected} title="Duplicar capas propias (Ctrl+D)" className="studio-tool"><CopyPlus size={14}/> Duplicar</button>}
+          {context.editable.length>1&&<>
+          <button onClick={()=>alignSelected('left')} title="Alinear a izquierda" className="studio-tool"><AlignStartVertical size={14}/></button>
+          <button onClick={()=>alignSelected('center-x')} title="Alinear centros horizontales" className="studio-tool"><AlignHorizontalJustifyCenter size={14}/></button>
+          <button onClick={()=>alignSelected('right')} title="Alinear a derecha" className="studio-tool"><AlignEndVertical size={14}/></button>
+          <button onClick={()=>alignSelected('top')} title="Alinear arriba" className="studio-tool"><AlignStartHorizontal size={14}/></button>
+          <button onClick={()=>alignSelected('center-y')} title="Alinear centros verticales" className="studio-tool"><AlignVerticalJustifyCenter size={14}/></button>
+          <button onClick={()=>alignSelected('bottom')} title="Alinear abajo" className="studio-tool"><AlignEndHorizontal size={14}/></button>
+          <span className="h-4 w-px bg-white/10"/>
+          <button disabled={context.editable.length<3} onClick={()=>distributeSelected('x')} title="Distribuir equitativamente en horizontal" className="studio-tool"><Columns3 size={14}/></button>
+          <button disabled={context.editable.length<3} onClick={()=>distributeSelected('y')} title="Distribuir equitativamente en vertical" className="studio-tool"><Rows3 size={14}/></button>
+          </>}
+          <button onClick={()=>selectIds([])} title="Limpiar selección (Escape)" className="studio-tool">×</button>
+        </div>}
           <div ref={viewportRef}
             style={{width:previewWidth, left:'50%',top:'50%',transform:`translate(-50%, -50%) translate(${pan.x}px, ${pan.y}px) scale(${zoom/100})`,transformOrigin:'center center'}}
             className={`absolute aspect-video rounded-xl shadow-[0_18px_90px_rgba(0,0,0,.65)] border border-white/15 overflow-hidden ${
@@ -1155,15 +1270,16 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
               onPointerMove={previewOnly||comparePublished?undefined:updateTransform}
               onPointerUp={stopTransform}
               onPointerCancel={stopTransform}
+              ref={elementRef}
               title="Arrastrar el componente para moverlo"
             >
-              <AnimatePresence initial={false}>
-              {previewPhase==='show' && (
+              <AnimatePresence key={timelineReplay} initial={previewPhase!=='idle'}>
+              {previewPhase!=='hide' && (
                 <Motion.div
                   key={motionReplayKey(selectedType,timelineReplay)}
-                  ref={elementRef}
+
                   className="absolute origin-top-left"
-                  initial={previewMotion.initial}
+                  initial={previewPhase==='idle'?false:previewMotion.initial}
                   animate={previewMotion.animate}
                   exit={previewMotion.exit}
                   transition={previewMotion.transition}
@@ -1179,8 +1295,8 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
                     transform: `scale(${previewWidth / 1920 * canvasConfig.geometry.scale}) rotate(${canvasConfig.geometry.rotation}deg)`,
                     transformOrigin: 'top left',
                   }}>
-                    <div className="relative" style={{ width: canvasConfig.geometry.width, height: canvasConfig.geometry.height }}>
-                      <GraphicComponentRenderer config={canvasConfig} isCanvasPreview={true} selectedLayerId={previewOnly||selectedIds.length>1?null:selectedLayerId} />
+                    <div className="relative text-slate-100 studio-output-frame" style={{ width: canvasConfig.geometry.width, height: canvasConfig.geometry.height, fontFamily:"var(--font-sans)", letterSpacing:"-0.011rem" }}>
+                      <GraphicComponentRenderer config={canvasConfig} countdown={canvasConfig.type==="waiting"||canvasConfig.type==="break"?countdown:undefined} isCanvasPreview={true} selectedLayerId={previewOnly||selectedIds.length>1?null:selectedLayerId} />
                       {!Array.isArray(selectedConfig.layerOrder) && <BrandLogoLayer config={canvasConfig}/>}
                     </div>
                   </div>
@@ -1246,7 +1362,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
         </div>
 
         {/* Bottom Bar: Browser Source URL & OBS Integration */}
-        <div className="p-3 px-5 glass-panel border-t border-white/10 flex items-center justify-between gap-2 text-xs text-slate-300">
+        <div className="studio-url p-3 px-5 glass-panel border-t border-white/10 flex items-center justify-between gap-2 text-xs text-slate-300">
           <div className="flex items-center gap-3">
             <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">URL Fuente OBS:</span>
             <code className="px-2.5 py-1 rounded bg-black/60 border border-white/10 font-mono text-sky-400 text-[11px]">
@@ -1274,23 +1390,32 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
       {/* ======================================================== */}
       {!focusMode && <div role="separator" aria-orientation="vertical" aria-label="Ajustar ancho inspector" title="Arrastra para cambiar el ancho del Inspector" className="studio-panel-divider"
         onPointerDown={e=>beginPanelDrag(e,'right')} onPointerMove={movePanelDrag} onPointerUp={endPanelDrag} onPointerCancel={endPanelDrag}/>}
-      {!focusMode && <aside aria-label="Inspector de propiedades" style={{width:panelWidths.right}} className="glass-panel studio-inspector-shell border-l border-white/10 flex flex-col shrink-0 min-w-0 overflow-y-auto overflow-x-hidden">
+      {!focusMode && <aside aria-label="Inspector de propiedades" style={{width:right}} className="glass-panel studio-inspector-shell border-l border-white/10 flex flex-col shrink-0 min-w-0 overflow-y-auto overflow-x-hidden">
         {/* Inspector Tab Bar */}
         <div className="studio-inspector-header" aria-label="Herramientas de edición">
-          <div className="studio-inspector-heading"><span>HERRAMIENTAS</span><span className="studio-inspector-hint">Selecciona un panel</span></div>
-          <div className="studio-inspector-tabs" role="group" aria-label="Pestañas del inspector">
+          <div className="studio-inspector-heading">
+            <div className="inspector-subject">
+              <small>{comparePublished?'Vista publicada':layerScope?inspectorKindLabel[context.kind]:'Gráfica completa'}</small>
+              <strong>{layerScope?context.name:selectedConfig.name}</strong>
+            </div>
+          </div>
+          {!comparePublished && context.entries.length>0 && <div role="group" aria-label="Alcance de edición" className="inspector-scope">
+            <button type="button" aria-pressed={layerScope} onClick={()=>setActiveInspectorTab('smart')}>Selección</button>
+            <button type="button" aria-pressed={!layerScope} onClick={()=>setActiveInspectorTab('content')}>Gráfica completa</button>
+          </div>}
+          {!comparePublished && <div data-layer={layerScope} className="studio-inspector-tabs" role="group" aria-label="Pestañas del inspector">
           {[
-            { id: 'smart', label: 'Rápido', icon: '◉' },
-            { id: 'layers', label: 'Capas', icon: '▧' },
-            { id: 'content', label: 'Contenido', icon: '📝' },
-            { id: 'design', label: 'Texto', icon: '🔤' },
-            { id: 'geometry', label: 'Forma', icon: '📐' },
-            { id: 'animation', label: 'Motion', icon: '⚡' },
-            { id: 'branding', label: 'Logo', icon: '◈' },
-            { id: 'broadcast', label: 'OBS', icon: '📡' },
-          ].map((tab) => (
+            { id: 'smart', label: 'Rápido', icon: <SlidersHorizontal size={15}/> },
+            { id: 'layers', label: 'Capas', icon: <Layers3 size={15}/> },
+            { id: 'content', label: 'Contenido', icon: <TextCursorInput size={15}/> },
+            { id: 'design', label: 'Texto', icon: <Type size={15}/> },
+            { id: 'geometry', label: 'Forma', icon: <Shapes size={15}/> },
+            { id: 'animation', label: 'Motion', icon: <Zap size={15}/> },
+            { id: 'branding', label: 'Logo', icon: <ImageIcon size={15}/> },
+            { id: 'broadcast', label: 'OBS', icon: <Monitor size={15}/> },
+          ].filter(tab=>layerScope ? tab.id==='smart'||(tab.id==='layers'&&singleEditable) : !context.entries.length||!['smart','layers'].includes(tab.id)).map((tab) => (
             <button
-              key={tab.id}
+              key={tab.id} aria-pressed={activeInspectorTab===tab.id}
               onClick={() => setActiveInspectorTab(tab.id as any)}
               className={`studio-inspector-tab ${
                 activeInspectorTab === tab.id 
@@ -1299,10 +1424,10 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
               }`}
             >
               <span>{tab.icon}</span>
-              <span>{tab.label}</span>
+              <span>{layerScope?(tab.id==="smart"?"Propiedades":"Avanzado"):tab.label}</span>
             </button>
           ))}
-          </div>
+          </div>}
         </div>
 
         {/* Inspector Body */}
@@ -1320,11 +1445,11 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
             <p className="text-slate-300">Agrupa, alinea o distribuye desde la barra del lienzo. Arrastra cualquiera de las seleccionadas para moverlas juntas. Ctrl+clic para sumar o quitar capas.</p>
             <button className="text-orange-200 underline" onClick={()=>selectIds([])}>Limpiar selección</button>
           </div>}
-          {activeInspectorTab==='smart'&&<SmartInspector config={selectedConfig} ids={selectedIds} onUpdate={handleUpdate}
+          {activeInspectorTab==='smart'&&<SmartInspector canvas={elementRef} key={JSON.stringify([selectionKey,...selectedIds])} config={selectedConfig} ids={context.entries.map(e=>e.id)} onUpdate={handleUpdate}
             onOpenAdvanced={()=>setActiveInspectorTab('layers')} onEditText={startInlineEdit} onClearSelection={()=>selectIds([])}/>}
-          {activeInspectorTab === 'layers' && (
-            <LayerEditorPanel config={selectedConfig} selectedId={selectedIds.length===1?selectedLayerId:null} onSelect={selectOne} onSelectNewLayer={id=>selectIds([id])}
-              onUpdate={handleUpdate} onBranding={()=>setActiveInspectorTab('branding')} onReplay={()=>setTimelineReplay(v=>v+1)} />
+          {activeInspectorTab === 'layers' && (!layerScope||singleEditable) && (
+            <LayerEditorPanel key={selectionKey} readOnly={comparePublished} config={selectedConfig} selectedId={selectedIds.length===1?selectedLayerId:null} onSelect={selectOne} onSelectNewLayer={id=>selectIds([id])}
+              onUpdate={handleUpdate} onBranding={()=>setActiveInspectorTab('branding')} onReplay={()=>playPreview(false)} />
           )}
           {/* TAB 1: CONTENIDO */}
           {activeInspectorTab === 'content' && (
@@ -1462,6 +1587,18 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
                   <button type="button" onClick={()=>playPreview(false)} className="rounded-lg bg-white/10 hover:bg-white/20 text-white px-2 py-2 text-[11px] font-semibold flex items-center justify-center gap-1"><Play size={13}/> Probar entrada</button>
                   <button type="button" onClick={()=>playPreview(true)} className="rounded-lg bg-[#FF6B00] hover:bg-[#f07721] text-white px-2 py-2 text-[11px] font-semibold flex items-center justify-center gap-1"><PlayCircle size={13}/> Entrada + salida</button>
                 </div>
+                <div className="space-y-2 text-[11px] text-slate-200 tabular-nums" data-rehearsal={previewPhase}>
+                  <div className="flex items-center justify-between">
+                    <span>Ensayo local · {(timing.total/1000).toFixed(2)} s</span>
+                    <button type="button" className="rounded-lg bg-white/10 px-3 py-2 disabled:opacity-50"
+                      disabled={previewPhase==='idle'} onClick={stopPreview}>Detener ensayo</button>
+                  </div>
+                  <div className="flex h-2 overflow-hidden rounded-full" aria-hidden="true">
+                    {[timing.delay,timing.entry,timing.hold,timing.exit].map((ms,i)=>
+                      <span key={i} style={{width:(100*ms/timing.total)+'%',background:['#64748b','#60a5fa','#34d399','#fb923c'][i]}}/>)}
+                  </div>
+                  <p>Retraso {timing.delay} · Entrada {timing.entry} · Permanencia {timing.hold} · Salida {timing.exit} ms</p>
+                </div>
                 {publishedSelected?.visibleInOBS && <p className="text-amber-200 text-[11px]">La animación publicada sigue al aire. Los cambios de Motion de este borrador solo se verán tras una nueva publicación.</p>}
               </div>
 
@@ -1491,7 +1628,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
                     type="number"
                     step="50"
                     value={selectedConfig.animation.entryDurationMs}
-                    onChange={(e) => handleAnimationChange('entryDurationMs', Number(e.target.value))}
+                    onChange={(e) => handleAnimationChange('entryDurationMs', Math.max(0,Number(e.target.value)))}
                     className="w-full px-3 py-2 text-xs rounded-xl glass-input text-white font-mono"
                   />
                 </div>
@@ -1502,7 +1639,7 @@ export const ContentStudioSpace: React.FC<ContentStudioSpaceProps> = ({
                     type="number"
                     step="50"
                     value={selectedConfig.animation.exitDurationMs}
-                    onChange={(e) => handleAnimationChange('exitDurationMs', Number(e.target.value))}
+                    onChange={(e) => handleAnimationChange('exitDurationMs', Math.max(0,Number(e.target.value)))}
                     className="w-full px-3 py-2 text-xs rounded-xl glass-input text-white font-mono"
                   />
                 </div>

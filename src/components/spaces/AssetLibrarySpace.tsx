@@ -1,3 +1,5 @@
+import libraryStyle from './libraryV10.css?inline';
+import { assetPage, exploreAssets, type ResourceFilter, type ResourceStatus, type ResourceSort } from "../../utils/libraryExplorer";
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Archive, ArrowDownToLine, Check, CheckCircle2, ChevronRight, CircleAlert,
@@ -10,9 +12,10 @@ import type {
   BroadcastStateSnapshot, ComponentType, CountdownState, EditorialComponentConfig,
   EpisodeData, LibraryCatalog, LibrarySettings, MediaAsset, CustomComponentRegistry,
 } from '../../types';
+import { INITIAL_COMPONENTS } from '../../constants/initialData';
 import { LibraryService } from '../../services/libraryService';
 import { StorageService } from '../../services/storage';
-import { emptyLibrary, isEpisode, isLibrary, makeEpisode, nextEpisodeNumber } from '../../utils/libraryCatalog';
+import { emptyLibrary, isEpisode, isLibrary, makeEpisode, nextEpisodeNumber, restoreSizeError } from '../../utils/libraryCatalog';
 import {isCustomRegistry} from '../../utils/componentRegistry';
 
 interface Props {
@@ -22,20 +25,66 @@ interface Props {
   countdown: CountdownState;
   onUpdateEpisode: (episode: EpisodeData) => void;
   onUpdateComponent: (component: EditorialComponentConfig) => void;
-  onRestoreSnapshot: (snapshot: BroadcastStateSnapshot) => void;
+  onRestoreSnapshot: (snapshot: BroadcastStateSnapshot) => Promise<void>;
   onShowToast: (type: 'success'|'warning'|'error'|'info', title: string, message?: string) => void;
 }
 
-const panel = 'rounded-2xl border border-white/10 bg-white/[0.035]';
-const field = 'w-full min-w-0 rounded-xl border border-white/10 bg-black/25 px-3 py-2.5 text-sm text-white outline-none focus:border-[#FF6B00]/70';
-const subtleButton = 'inline-flex items-center justify-center gap-2 rounded-xl border border-white/10 bg-white/[0.055] px-3 py-2 text-xs font-semibold text-slate-200 transition-colors hover:bg-white/[0.11] disabled:opacity-40';
-const primaryButton = 'inline-flex items-center justify-center gap-2 rounded-xl bg-[#FF6B00] px-4 py-2 text-xs font-bold text-white transition-colors hover:bg-[#FF812A] disabled:opacity-40';
-const textButton = 'inline-flex items-center gap-1.5 text-xs font-semibold text-slate-300 hover:text-white';
+function LibraryDialog({label, close, children}: {label: string; close: () => void; children: React.ReactNode}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const el = dialog.current!;
+    const previous = document.activeElement;
+    el.showModal();
+    return () => {
+      el.close();
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
+    };
+  }, []);
+  return <dialog className="lib-modal" ref={dialog} aria-label={label} onCancel={close}>{children}</dialog>;
+}
+
+function Segmented<T extends string>({label,value,options,onChange,disabled=false}:{disabled?:boolean;label:string;value:T;options:readonly {value:T;label:string;count?:number;icon?:React.ReactNode}[];onChange:(v:T)=>void}){
+ return <div className="v4-segment" role="group" aria-label={label}>{options.map(opt=><button type="button" key={opt.value} disabled={disabled} aria-pressed={opt.value===value} onClick={()=>onChange(opt.value)}>{opt.icon}<span>{opt.label}</span>{opt.count!==undefined&&<small>{opt.count}</small>}</button>)}</div>
+}
+function LabMetricCard({label,icon,children,detail,emphasis=false,compact=false,tone='neutral'}:{
+ label:string;icon:React.ReactNode;children:React.ReactNode;detail?:React.ReactNode;emphasis?:boolean;compact?:boolean;tone?:"neutral"|"warning";
+}){
+ return <div className={'lab-metric-card '+(compact?'is-compact ':'')+(emphasis?'is-emphasis':'')} data-tone={tone}>
+  <div className="lab-metric-head"><span>{label}</span><span className="lab-metric-icon" aria-hidden="true">{icon}</span></div>
+  <div className="lab-metric-body"><div className="lab-metric-value">{children}</div>{detail!=null&&<div className="lab-metric-detail">{detail}</div>}</div>
+ </div>
+
+}
+const panel = 'lib-panel rounded-2xl border border-white/10 bg-white/[0.035]';
+const field = 'lib-field w-full min-w-0 rounded-xl border border-white/10 bg-black/25 px-3 py-2.5 text-sm text-white outline-none focus:border-[#347CF5]/70';
+const subtleButton = 'lib-subtleButton inline-flex items-center justify-center gap-2 rounded-xl border border-white/10 bg-white/[0.055] px-3 py-2 text-xs font-semibold text-slate-200 transition-colors hover:bg-white/[0.11] disabled:opacity-40';
+const primaryButton = 'lib-primaryButton inline-flex items-center justify-center gap-2 rounded-xl bg-[#347CF5] px-4 py-2 text-xs font-bold text-white transition-colors hover:bg-[#448CFF] disabled:opacity-40';
+const textButton = 'lib-textButton inline-flex items-center gap-1.5 text-xs font-semibold text-slate-300 hover:text-white';
 const formatSize = (bytes?: number) => bytes === undefined ? '—' : bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB`;
 const dateLabel = (date: string) => { const n = new Date(date); return Number.isNaN(n.valueOf()) ? date : n.toLocaleDateString('es-CL'); };
 
+function checkBackup(snapshot: BroadcastStateSnapshot) {
+  const { components, episode, customComponents, countdown, library } = snapshot;
+  const record = (v: unknown) => !!v && typeof v === 'object' && !Array.isArray(v);
+  if (!record(components) || Object.keys(components).some(key => !Object.hasOwn(INITIAL_COMPONENTS, key))) {
+    throw new Error('El respaldo contiene plantillas desconocidas.');
+  }
+  for (const id of Object.keys(INITIAL_COMPONENTS) as ComponentType[]) {
+    const g = components?.[id];
+    if (!g || g.id !== id || g.type !== id || !record(g.content) || !record(g.geometry) ||
+        !record(g.font) || !record(g.animation) || typeof g.visibleInOBS !== 'boolean') {
+      throw new Error('Plantilla incompleta o inválida: ' + id);
+    }
+  }
+  if (!Number.isFinite(countdown?.remainingSeconds) || typeof countdown?.isRunning !== 'boolean') {
+    throw new Error('El temporizador del respaldo no es válido.');
+  }
+  const error = restoreSizeError({ episode, draftComponents: components, draftCustomComponents: customComponents, countdown }, library);
+  if (error) throw new Error(error);
+}
+
 function downloadJSON(name: string, obj: unknown) {
-  const blob = new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' });
+  const blob = new Blob([JSON.stringify(obj)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url; link.download = name; document.body.append(link); link.click(); link.remove();
@@ -49,8 +98,19 @@ export const AssetLibrarySpace: React.FC<Props> = ({
   const [tab, setTab] = useState<'episodes'|'assets'|'backups'>('episodes');
   const [isLoading, setIsLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [search, setSearch] = useState('');
-  const [typeFilter, setTypeFilter] = useState<'all'|'image'|'video'|'audio'>('all');
+  const [search, updateSearch] = useState('');
+  const [requestedPage, setPage] = useState(1);
+  function setSearch(value: string) {
+    updateSearch(value);
+    setPage(1);
+  }
+  const [typeFilter, setTypeFilter] = useState<ResourceFilter>('all');
+  const [resourceStatus,setResourceStatus]=useState<ResourceStatus>('all');
+  const [resourceSort,setResourceSort]=useState<ResourceSort>('recent');
+  const [selectedAssetId,setSelectedAssetId]=useState<string>('');
+  const linkedIds=episode.assetIds||[];
+  const linked = new Set(linkedIds);
+
   const [selectedId, setSelectedId] = useState<string>('');
   const [draft, setDraft] = useState<EpisodeData | null>(null);
   const [newTitle, setNewTitle] = useState('');
@@ -110,7 +170,7 @@ export const AssetLibrarySpace: React.FC<Props> = ({
     if (!clone) next.subtitle = newSubtitle.trim();
     const result = await act(() => LibraryService.saveEpisode(next), clone ? 'Episodio duplicado' : 'Episodio creado', setLibrary);
     if (result) {
-      if (library.settings.backupBeforeSwitch) { try { StorageService.createBackup(episode, components, countdown, library); } catch (err: any) { onShowToast('warning', 'No se pudo respaldar el episodio anterior', err.message); } }
+      if (library.settings.backupBeforeSwitch) { try { StorageService.createBackup(episode, components, countdown, library, customComponents); } catch (err: any) { onShowToast('warning', 'No se pudo respaldar el episodio anterior', err.message); } }
       onUpdateEpisode(next); setSelectedId(next.id); setNewTitle(''); setNewSubtitle('');
       setBackups(StorageService.getBackups());
     }
@@ -120,7 +180,7 @@ export const AssetLibrarySpace: React.FC<Props> = ({
     if (record.id === episode.id) return;
     // Current episode is saved by App whenever preparation or its details change.
     if (library.settings.backupBeforeSwitch) {
-      try { StorageService.createBackup(episode, components, countdown, library); setBackups(StorageService.getBackups()); }
+      try { StorageService.createBackup(episode, components, countdown, library, customComponents); setBackups(StorageService.getBackups()); }
       catch (err: any) { onShowToast('error', 'No se pudo crear el respaldo de seguridad', err.message); return; }
     }
     onUpdateEpisode(record); setSelectedId(record.id);
@@ -154,7 +214,13 @@ export const AssetLibrarySpace: React.FC<Props> = ({
       for (const file of Array.from(files)) {
         if (file.size > 150 * 1024 * 1024) throw new Error(`${file.name}: máximo 150 MB por archivo`);
         const result = await LibraryService.upload(file);
-        setLibrary(result.library); completed++;
+        setLibrary(result.library);
+        setSearch('');
+        setResourceSort('recent');
+        setTypeFilter('all');
+        setResourceStatus('all');
+        setSelectedAssetId(result.asset.id);
+        completed++;
       }
       onShowToast('success', `${completed} recurso(s) incorporados`, 'Guardados en .stdq-runtime/media.');
     } catch (err: any) { onShowToast('error', 'Error al importar recurso', `${err.message}. Se guardaron ${completed} archivos.`); }
@@ -189,69 +255,88 @@ export const AssetLibrarySpace: React.FC<Props> = ({
     if (asset.type !== 'image' || asset.isMissing) return;
     const cfg = components['logo-bug'];
     onUpdateComponent({ ...cfg, branding: { ...(cfg.branding || { visible:true, width:120, x:18, y:5, rotation:0, opacity:1 }), assetUrl: asset.url }, updatedAt: new Date().toISOString() });
-    onShowToast('info', 'Imagen aplicada a la mosca', 'Se está sincronizando con la fuente de OBS.');
+    onShowToast('info', 'Imagen aplicada al borrador de la mosca', 'Publica desde Content Studio para actualizar OBS.');
   }
 
   function exportStation() {
-    downloadJSON(`STDQ_estacion_biblioteca_${new Date().toISOString().slice(0,10)}.json`, {
-      version: 3, timestamp: new Date().toISOString(), episode, components, customComponents, countdown, library,
-    });
-    onShowToast('info', 'Respaldo JSON descargado', 'Incluye catálogo y diseños; no incluye los archivos multimedia físicos.');
+    const snapshot = { version: 3, timestamp: new Date().toISOString(), episode, components, customComponents, countdown, library };
+    try { checkBackup(snapshot); }
+    catch (err: any) { onShowToast('error', 'No se pudo exportar', err.message); return; }
+    downloadJSON(`STDQ_estacion_biblioteca_${snapshot.timestamp.slice(0,10)}.json`, snapshot);
+    onShowToast('info', 'Descarga de respaldo iniciada', 'Incluye catálogo y diseños; no incluye los archivos multimedia físicos.');
   }
 
   async function importFile(file?: File) {
     if (!file) return;
     try {
-      if (file.size > 10 * 1024 * 1024) throw new Error('JSON demasiado grande (máx. 10 MB).');
+      if (file.size > 10 * 1024 * 1024) throw new Error('JSON demasiado grande (máx. 10 MiB).');
       const parsed = JSON.parse(await file.text());
       if (!isEpisode(parsed.episode) || !parsed.components || typeof parsed.components !== 'object' || !parsed.countdown || typeof parsed.countdown.remainingSeconds !== 'number') throw new Error('El archivo no es un respaldo de estación válido.');
-      if (parsed.library && !isLibrary(parsed.library)) throw new Error('El catálogo incluido no es válido.');
+      if (parsed.library !== undefined && !isLibrary(parsed.library)) throw new Error('El catálogo incluido no es válido.');
       if (parsed.customComponents !== undefined && !isCustomRegistry(parsed.customComponents)) throw new Error('El registro de gráficas personalizadas no es válido.');
+      checkBackup(parsed);
       if (!window.confirm('¿Restaurar la estación y reemplazar la configuración actual? Se creará primero un respaldo local.')) return;
-      StorageService.createBackup(episode, components, countdown, library);
-      if (parsed.library) {
-        const result = await LibraryService.replace(parsed.library);
-        setLibrary(result);
-      }
       const snapshot: BroadcastStateSnapshot = { timestamp: parsed.timestamp || new Date().toISOString(), episode: parsed.episode,
         components: parsed.components, customComponents:parsed.customComponents, countdown: parsed.countdown, library: parsed.library };
-      onRestoreSnapshot(snapshot);
-      await LibraryService.saveEpisode(snapshot.episode);
-      setBackups(StorageService.getBackups()); setSelectedId(snapshot.episode.id);
-      onShowToast('success', 'Respaldo restaurado', 'Comprueba los medios vinculados: el JSON no contiene archivos binarios.');
+      await applyBackup(snapshot);
     } catch (err: any) { onShowToast('error', 'No se pudo importar', err.message); }
     finally { if (importRef.current) importRef.current.value = ''; }
   }
 
   async function restoreBackup(snapshot: BroadcastStateSnapshot) {
     if (!window.confirm(`¿Restaurar la estación guardada el ${new Date(snapshot.timestamp).toLocaleString('es-CL')}?`)) return;
-    StorageService.createBackup(episode, components, countdown, library);
-    if (snapshot.library) {
-      const result = await act(() => LibraryService.replace(snapshot.library!), 'Catálogo recuperado', setLibrary);
-      if (!result) return;
-    }
-    onRestoreSnapshot(snapshot); setSelectedId(snapshot.episode.id);
-    setBackups(StorageService.getBackups());
-    onShowToast('success', 'Estación restaurada', 'Se restauraron episodio, gráficas y temporizador.');
+    await applyBackup(snapshot);
+  }
+
+  const restoring = useRef(false);
+  async function applyBackup(snapshot: BroadcastStateSnapshot) {
+    if (busy || restoring.current) return;
+    restoring.current = true;
+    try {
+      await act(async () => {
+        checkBackup(snapshot);
+        StorageService.createBackup(episode, components, countdown, library, customComponents);
+        setBackups(StorageService.getBackups());
+        await onRestoreSnapshot(snapshot);
+        const restored = await LibraryService.read();
+        if (!restored.episodes.some(item => item.id === snapshot.episode.id)) {
+          throw new Error('El catálogo no confirmó el episodio restaurado.');
+        }
+        return restored;
+      }, 'Estación restaurada', restored => {
+        setLibrary(restored);
+        setSelectedId(snapshot.episode.id);
+      });
+    } finally { restoring.current = false; }
   }
 
   function createBackup() {
-    try { StorageService.createBackup(episode, components, countdown, library); setBackups(StorageService.getBackups()); onShowToast('success', 'Punto de restauración creado', 'El catálogo y los ajustes quedaron guardados en este navegador.'); }
+    try { StorageService.createBackup(episode, components, countdown, library, customComponents); setBackups(StorageService.getBackups()); onShowToast('success', 'Punto de restauración creado', 'El catálogo y los ajustes quedaron guardados en este navegador.'); }
     catch (err: any) { onShowToast('error', 'No se pudo crear el respaldo', err.message); }
   }
 
   const filteredEpisodes = library.episodes.filter(e => `${e.title} ${e.subtitle} ${e.number} ${(e.tags || []).join(' ')}`.toLowerCase().includes(search.toLowerCase()));
-  const filteredAssets = library.assets.filter(a => (typeFilter === 'all' || a.type === typeFilter) && `${a.name} ${a.type} ${(a.tags || []).join(' ')}`.toLowerCase().includes(search.toLowerCase()));
+  const filteredAssets=exploreAssets(library.assets,search,typeFilter,resourceStatus,resourceSort,linkedIds);
+  const { page, pages, items } = assetPage(filteredAssets, requestedPage);
+  const selectedAsset=items.find(a=>a.id===selectedAssetId)??items[0];
+  function navigatePage(next: number) {
+    setPage(next);
+    setSelectedAssetId('');
+  }
+  const resourceTypes: {value:ResourceFilter;label:string}[]=[{value:'all',label:'Todos'},{value:'image',label:'Imágenes'},{value:'video',label:'Videos'},{value:'audio',label:'Audio'},{value:'svg',label:'Vectores'}];
+  const typeLabel:Record<MediaAsset['type'],string>={image:'Imagen',video:'Video',audio:'Audio',svg:'Vector'};
+  const previewAsset=(asset:MediaAsset,detail=false)=>asset.isMissing?<div className="v9-resource-placeholder"><CircleAlert size={detail?28:22}/><span>Archivo no encontrado</span></div>:(asset.type==='image'||asset.type==='svg')?<img src={detail?asset.url:(asset.url)} alt={asset.name} className="h-full w-full object-contain"/>:asset.type==='video'?(detail?<video src={asset.url} controls preload="metadata" className="h-full w-full object-contain"/>:<div className="v9-resource-placeholder"><Clapperboard size={32}/><span>Video</span></div>):detail?<div className="v9-resource-placeholder"><FileImage size={28}/><audio src={asset.url} controls preload="none" className="w-full max-w-[260px]"/></div>:<div className="v9-resource-placeholder"><FileImage size={28}/><span>Audio</span></div>;
+
   const missingAssets = library.assets.filter(a => a.isMissing).length;
 
   return (
-    <div className="flex-1 overflow-y-auto bg-[#090A0E] px-5 py-6 lg:px-8 lg:py-7">
-      <div className="mx-auto w-full max-w-[1560px] space-y-6 pb-12 animate-in fade-in duration-200">
+    <div className="om09d flex-1 min-w-0 overflow-y-auto">
+      <style>{libraryStyle}</style>
+      <div className="lib-body">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
-            <div className="mb-1 text-[10px] font-bold uppercase tracking-[0.22em] text-[#FF6B00]">Espacio E · Gestión de producción</div>
             <h1 className="text-2xl font-extrabold tracking-tight text-white lg:text-3xl">Biblioteca</h1>
-            <p className="mt-1 text-xs text-slate-400">Capítulos recuperables, recursos reales, seguridad y preferencias de trabajo.</p>
+            <p className="mt-1 text-xs text-slate-400">Episodios, medios y respaldos del estudio.</p>
           </div>
           <div className="flex flex-wrap gap-2">
             <button className={subtleButton} onClick={async () => { setIsLoading(true); try { setLibrary(await LibraryService.read()); onShowToast('info', 'Biblioteca actualizada'); } catch (e:any) { onShowToast('error','No se pudo actualizar',e.message); } finally { setIsLoading(false); } }}><RefreshCw size={14}/> Actualizar</button>
@@ -259,33 +344,27 @@ export const AssetLibrarySpace: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          {[
-            [<Clapperboard size={18}/>, String(library.episodes.length), 'Episodios archivados'],
-            [<HardDrive size={18}/>, String(library.assets.length), 'Recursos multimedia'],
-            [<CircleAlert size={18}/>, String(missingAssets), 'Recursos no encontrados'],
-            [<ShieldCheck size={18}/>, String(backups.length), 'Puntos de restauración'],
-          ].map(([icon, value, label], i) => <div key={i} className={`${panel} flex items-center gap-3 p-3.5`}><div className="rounded-xl bg-[#FF6B00]/10 p-2 text-[#FF8534]">{icon}</div><div><div className="text-xl font-extrabold text-white">{value}</div><div className="text-[10px] text-slate-400">{label}</div></div></div>)}
-        </div>
+        {tab!=='assets'&&<div className="v7-metric-grid">
+          <LabMetricCard emphasis label="Episodios archivados" icon={<Clapperboard size={18}/>}>{library.episodes.length}</LabMetricCard>
+          <LabMetricCard label="Recursos multimedia" icon={<HardDrive size={18}/>}>{library.assets.length}</LabMetricCard>
+          <LabMetricCard label="Recursos no encontrados" icon={<CircleAlert size={18}/>} tone={missingAssets?'warning':'neutral'}>{missingAssets}</LabMetricCard>
+          <LabMetricCard label="Puntos de restauración" icon={<ShieldCheck size={18}/>}>{backups.length}</LabMetricCard>
+        </div>}
 
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3">
-          <div className="flex rounded-xl border border-white/10 bg-white/[0.035] p-1">
-            {([['episodes','Episodios'],['assets','Recursos'],['backups','Respaldos']] as const).map(([key, label]) =>
-              <button key={key} onClick={() => void selectTab(key)} className={`rounded-lg px-4 py-2 text-xs font-bold ${tab === key ? 'bg-white/15 text-white' : 'text-slate-400 hover:text-white'}`}>{label}</button>
-            )}
-          </div>
+          <Segmented label="Apartados de biblioteca" value={tab} options={[{value:'episodes',label:'Episodios'},{value:'assets',label:'Recursos'},{value:'backups',label:'Respaldos'}]} onChange={key=>void selectTab(key)}/>
           {tab !== 'backups' && <div className="flex w-full items-center gap-2 rounded-xl border border-white/10 bg-white/[0.035] px-3 sm:w-72"><Search size={14} className="text-slate-400"/><input aria-label="Buscar en Biblioteca" placeholder="Buscar por nombre, etiqueta o número…" className="w-full bg-transparent py-2.5 text-xs text-white outline-none placeholder:text-slate-500" value={search} onChange={e => setSearch(e.target.value)}/>{search && <button onClick={()=>setSearch('')} title="Limpiar búsqueda"><X size={13}/></button>}</div>}
         </div>
 
         {isLoading && <div className={`${panel} flex items-center gap-3 p-6 text-sm text-slate-300`}><LoaderCircle className="animate-spin" size={17}/> Cargando biblioteca local…</div>}
 
-        {!isLoading && tab === 'episodes' && <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-[minmax(0,1fr)_minmax(330px,0.85fr)]">
+        {!isLoading && tab === 'episodes' && <div className="lib-episodes grid grid-cols-1 items-start gap-5 xl:grid-cols-[minmax(0,1fr)_minmax(330px,0.85fr)]">
           <section className={`${panel} overflow-hidden`}>
             <div className="flex items-center justify-between gap-2 border-b border-white/10 p-4"><div><h2 className="text-sm font-bold text-white">Catálogo de episodios</h2><p className="mt-0.5 text-[11px] text-slate-400">Selecciona un episodio para editar o activarlo.</p></div><span className="text-[10px] text-slate-500">{filteredEpisodes.length} resultados</span></div>
             <div className="max-h-[620px] divide-y divide-white/5 overflow-y-auto">
               {filteredEpisodes.length === 0 && <div className="p-10 text-center text-xs text-slate-400">Aún no hay capítulos que coincidan con tu búsqueda.</div>}
-              {filteredEpisodes.map(ep => <button key={ep.id} onClick={() => setSelectedId(ep.id)} className={`flex w-full items-center gap-3 p-4 text-left transition-colors hover:bg-white/[0.055] ${selectedId === ep.id ? 'bg-[#FF6B00]/[0.08]' : ''}`}>
-                <div className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl font-black ${ep.id === episode.id ? 'bg-[#FF6B00] text-white' : 'bg-white/10 text-slate-300'}`}>{ep.number}</div>
+              {filteredEpisodes.map(ep => <button key={ep.id} aria-pressed={selectedId===ep.id} onClick={() => setSelectedId(ep.id)} className={`flex w-full items-center gap-3 p-4 text-left transition-colors hover:bg-white/[0.055] ${selectedId === ep.id ? 'bg-[#347CF5]/[0.08]' : ''}`}>
+                <div className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl font-black ${ep.id === episode.id ? 'bg-[#347CF5] text-white' : 'bg-white/10 text-slate-300'}`}>{ep.number}</div>
                 <div className="min-w-0 flex-1"><div className="truncate text-sm font-bold text-white">{ep.title}</div><div className="truncate text-[11px] text-slate-400">{ep.subtitle || 'Sin subtítulo'} · T{ep.season} · {dateLabel(ep.date)}</div></div>
                 {ep.id === episode.id && <span className="rounded-md bg-emerald-500/10 px-2 py-1 text-[10px] font-bold text-emerald-400">ACTIVO</span>}
                 <ChevronRight size={15} className="text-slate-500"/>
@@ -314,30 +393,53 @@ export const AssetLibrarySpace: React.FC<Props> = ({
           </div>
         </div>}
 
-        {!isLoading && tab === 'assets' && <div className="space-y-5">
-          <section className={`${panel} flex flex-wrap items-center justify-between gap-3 p-5`}>
-            <div><h2 className="text-sm font-bold text-white">Medios de producción</h2><p className="mt-1 text-xs text-slate-400">Sube imágenes, videos y audio a la biblioteca local. Máximo 150 MB por archivo.</p></div>
-            <div className="flex flex-wrap items-center gap-2"><select aria-label="Filtrar recursos por tipo" className="rounded-xl border border-white/10 bg-[#16171C] px-3 py-2 text-xs text-white" value={typeFilter} onChange={e=>setTypeFilter(e.target.value as typeof typeFilter)}><option value="all">Todos los tipos</option><option value="image">Imágenes</option><option value="video">Videos</option><option value="audio">Audio</option></select><button className={subtleButton} title="Vista cuadrícula" onClick={()=>void updateSettings({...library.settings,assetView:'grid'})}><LayoutGrid size={15}/></button><button className={subtleButton} title="Vista lista" onClick={()=>void updateSettings({...library.settings,assetView:'list'})}><List size={15}/></button><button className={primaryButton} disabled={busy} onClick={()=>fileRef.current?.click()}><Upload size={14}/> Importar recursos</button></div>
-            <input ref={fileRef} className="hidden" multiple type="file" accept="image/png,image/jpeg,image/webp,video/mp4,video/webm,audio/mpeg,audio/wav,audio/x-wav" onChange={e=>void uploadFiles(e.target.files)}/>
+        {!isLoading && tab === 'assets' && <div className="v9-library-explorer">
+          <section className={`${panel} v9-explorer-head`}>
+            <div className="v9-explorer-title"><div><h2>Medios de producción</h2><p>{library.assets.length} {library.assets.length===1?'recurso':'recursos'} en Biblioteca</p></div><button className={primaryButton} disabled={busy} onClick={()=>fileRef.current?.click()}><Upload size={15}/> Importar recursos</button>
+              <input ref={fileRef} className="hidden" multiple type="file" accept="image/png,image/jpeg,image/webp,video/mp4,video/webm,audio/mpeg,audio/wav,audio/x-wav" onChange={e=>void uploadFiles(e.target.files)}/>
+            </div>
+            <div className="v9-explorer-filters">
+              <Segmented label="Tipo de recurso" value={typeFilter} options={resourceTypes.filter(t=>t.value!=='svg'||library.assets.some(a=>a.type==='svg')).map(t=>({...t,count:library.assets.filter(a=>t.value==='all'||a.type===t.value).length}))} onChange={type=>{setTypeFilter(type);setPage(1)}}/>
+              <div className="v9-explorer-selects"><select aria-label="Estado del recurso" className={field} value={resourceStatus} onChange={e=>{setResourceStatus(e.target.value as ResourceStatus);setPage(1)}}><option value="all">Todos los estados</option><option value="linked">En episodio activo</option><option value="missing">Sin archivo</option></select>
+                <select aria-label="Ordenar recursos" className={field} value={resourceSort} onChange={e=>{setResourceSort(e.target.value as ResourceSort);setPage(1)}}><option value="recent">Más recientes</option><option value="name">Nombre A–Z</option><option value="size">Mayor tamaño</option></select>
+                <Segmented disabled={busy} label="Vista de recursos" value={library.settings.assetView} options={[{value:'grid',label:'Tarjetas',icon:<LayoutGrid size={14}/>},{value:'list',label:'Lista',icon:<List size={14}/>}]} onChange={view=>void updateSettings({...library.settings,assetView:view})}/>
+              </div>
+            </div>
           </section>
-          {missingAssets > 0 && <div className="flex gap-2 rounded-xl border border-amber-500/20 bg-amber-500/5 p-3 text-xs text-amber-300"><CircleAlert size={16}/> {missingAssets} recurso(s) sin archivo físico. Si importaste un JSON en otro equipo, vuelve a cargar los medios correspondientes.</div>}
-          {filteredAssets.length === 0 && <div className={`${panel} p-12 text-center`}><FolderOpen size={30} className="mx-auto mb-2 text-slate-500"/><p className="text-sm font-semibold text-white">No hay recursos disponibles</p><p className="mt-1 text-xs text-slate-400">Importa tu primer archivo o cambia la búsqueda.</p></div>}
-          <div className={library.settings.assetView==='grid'?'grid grid-cols-1 gap-4 sm:grid-cols-2 2xl:grid-cols-3':'space-y-3'}>
-            {filteredAssets.map(asset => <article key={asset.id} className={`${panel} overflow-hidden ${library.settings.assetView==='list'?'flex flex-wrap items-center gap-4 p-3':'p-3'}`}>
-              <div className={`flex shrink-0 items-center justify-center overflow-hidden rounded-xl bg-black/40 ${library.settings.assetView==='grid'?'mb-3 aspect-video w-full':'h-20 w-32'}`}>
-                {asset.isMissing ? <CircleAlert size={25} className="text-amber-400"/> : asset.type === 'image' ? <img src={asset.url} alt={asset.name} className="h-full w-full object-contain"/> : asset.type === 'video' ? <video src={asset.url} className="h-full w-full object-contain" muted preload="metadata" controls/> : asset.type === 'audio' ? <div className="flex flex-col items-center gap-2"><Clapperboard size={20} className="text-[#FF6B00]"/><audio src={asset.url} controls preload="none" className="h-8 max-w-[240px]"/></div> : <FileImage size={24} className="text-slate-300"/>}
+          {missingAssets > 0 && <div className="flex gap-2 rounded-xl border border-amber-500/20 bg-amber-500/5 p-3 text-xs text-amber-300"><CircleAlert size={16}/> {missingAssets} recurso(s) sin archivo físico. Vuelve a cargar los medios correspondientes.</div>}
+          <div className="v9-explorer-results"><span role="status">{filteredAssets.length} de {library.assets.length} {library.assets.length===1?'recurso':'recursos'} · Vinculados al episodio: {library.assets.filter(a=>linked.has(a.id)).length}</span>{(search||typeFilter!=='all'||resourceStatus!=='all')&&<button className={subtleButton} onClick={()=>{setSearch('');setTypeFilter('all');setResourceStatus('all')}}><X size={13}/> Limpiar filtros</button>}</div>
+          {pages > 1 && <nav aria-label="Páginas de recursos" className="lib-pages">
+            <button className={subtleButton} disabled={page===1} onClick={()=>navigatePage(page-1)}>Anterior</button>
+            <select className={field} aria-label="Página de recursos" value={page} onChange={e=>navigatePage(Number(e.target.value))}>
+              {Array.from({length:pages},(_,i)=><option key={i} value={i+1}>Página {i+1} de {pages}</option>)}
+            </select>
+            <button className={subtleButton} disabled={page===pages} onClick={()=>navigatePage(page+1)}>Siguiente</button>
+          </nav>}
+          {filteredAssets.length===0?<div className={`${panel} v9-assets-empty`}><FolderOpen size={30}/><h3>{library.assets.length?'No hay coincidencias':'Aún no hay recursos'}</h3><p>{library.assets.length?'Prueba otros filtros o cambia la búsqueda.':'Importa imágenes, videos o audio para comenzar.'}</p><button className={library.assets.length?subtleButton:primaryButton} onClick={()=>library.assets.length?(setSearch(''),setTypeFilter('all'),setResourceStatus('all')):fileRef.current?.click()}>{library.assets.length?'Restablecer filtros':'Importar recursos'}</button></div>:
+          <div className="v9-explorer-body">
+            <div className={library.settings.assetView==='grid'?'v9-asset-grid':'v9-asset-list'} role="group" aria-label="Recursos disponibles">
+              {items.map(asset=><button key={asset.id} type="button" aria-pressed={selectedAsset?.id===asset.id} onClick={()=>setSelectedAssetId(asset.id)} className="v9-asset-card" aria-label={asset.name} title={asset.name}>
+                <div className="v9-asset-thumb">{previewAsset(asset)}<span className="v9-asset-type">{typeLabel[asset.type]}</span>{linkedIds.includes(asset.id)&&<span className="v9-asset-linked" title="Vinculado al episodio"><Check size={13}/></span>}</div>
+                <div className="v9-asset-info"><strong title={asset.name}>{asset.name}</strong><small>{formatSize(asset.sizeBytes)} · {dateLabel(asset.uploadedAt)}</small><div className="v9-asset-tags">{asset.isMissing&&<span className="v9-missing-tag">Sin archivo</span>}{(asset.tags||[]).slice(0,3).map(t=><span key={t}>{t}</span>)}</div></div>
+                {library.settings.assetView==='list'&&<ChevronRight size={16}/>}
+              </button>)}
+            </div>
+            {selectedAsset&&<aside className={`${panel} v9-asset-inspector`} aria-label="Detalles del recurso" key={selectedAsset.id}>
+              <div className="v9-asset-inspector-title"><span>Vista previa</span><span className={selectedAsset.isMissing?'v9-missing-tag':'v9-available-tag'}>{selectedAsset.isMissing?'Sin archivo':'Disponible'}</span></div>
+              <div className="v9-detail-preview">{previewAsset(selectedAsset,true)}</div>
+              <div><h2>{selectedAsset.name}</h2><p className="v9-asset-meta">{typeLabel[selectedAsset.type]} · {formatSize(selectedAsset.sizeBytes)}</p></div>
+              <dl className="v9-asset-facts"><div><dt>Importado</dt><dd>{dateLabel(selectedAsset.uploadedAt)}</dd></div><div><dt>Episodio activo</dt><dd>{linkedIds.includes(selectedAsset.id)?'Vinculado':'Sin vínculo'}</dd></div>{selectedAsset.durationSeconds!==undefined&&<div><dt>Duración</dt><dd>{selectedAsset.durationSeconds} s</dd></div>}</dl>
+              <div className="v9-asset-tags">{(selectedAsset.tags||[]).map(t=><span key={t}>{t}</span>)}{!selectedAsset.tags?.length&&<small>Sin etiquetas</small>}</div>
+              {selectedAsset.notes&&<p className="text-xs text-slate-300">{selectedAsset.notes}</p>}
+              <button className={primaryButton} disabled={busy || (selectedAsset.isMissing && !linkedIds.includes(selectedAsset.id))} aria-pressed={linkedIds.includes(selectedAsset.id)} onClick={()=>void toggleEpisodeAsset(selectedAsset)}>{linkedIds.includes(selectedAsset.id)?<CheckCircle2 size={15}/>:<Plus size={15}/>} {linkedIds.includes(selectedAsset.id)?'Desvincular del episodio':'Vincular al episodio'}</button>
+              <div className="v9-detail-actions"><button className={subtleButton} onClick={()=>setAssetEditor({...selectedAsset})}><Pencil size={14}/> Editar</button><button className={subtleButton} disabled={selectedAsset.isMissing} onClick={()=>{if (!navigator.clipboard) return onShowToast('warning','Portapapeles no disponible');void navigator.clipboard.writeText(new URL(selectedAsset.url,window.location.origin).href).then(()=>onShowToast('success','Enlace copiado')).catch(()=>onShowToast('warning','No se pudo copiar el enlace'))}}><Copy size={14}/> Copiar URL</button>
+                {!selectedAsset.isMissing&&<a className={subtleButton} href={selectedAsset.url} download={selectedAsset.name}><Download size={14}/> Descargar</a>}
+                {selectedAsset.type==='image'&&<button className={subtleButton} disabled={selectedAsset.isMissing} onClick={()=>useAsLogo(selectedAsset)}><ImagePlus size={14}/> Usar como logo</button>}
               </div>
-              <div className="min-w-0 flex-1 space-y-2"><div className="flex flex-wrap items-start justify-between gap-2"><div className="min-w-0"><h3 title={asset.name} className="truncate text-xs font-bold text-white">{asset.name}</h3><p className="mt-1 text-[10px] text-slate-400">{asset.type.toUpperCase()} · {formatSize(asset.sizeBytes)} · {dateLabel(asset.uploadedAt)}</p></div><span className={`rounded-md px-2 py-0.5 text-[10px] font-bold ${asset.isMissing?'bg-amber-500/10 text-amber-300':'bg-emerald-500/10 text-emerald-400'}`}>{asset.isMissing?'SIN ARCHIVO':'DISPONIBLE'}</span></div>
-                <div className="flex flex-wrap gap-1">{(asset.tags || []).slice(0,4).map(t=><span key={t} className="rounded bg-white/5 px-1.5 py-0.5 text-[10px] text-slate-400">{t}</span>)}</div>
-                <div className="flex flex-wrap gap-2 pt-1"><button className={subtleButton} onClick={()=>setAssetEditor({...asset})}><Pencil size={12}/> Editar</button><button className={subtleButton} disabled={asset.isMissing} onClick={()=>{void navigator.clipboard.writeText(`${window.location.origin}${asset.url}`).then(()=>onShowToast('success','Enlace copiado')).catch(()=>onShowToast('warning','No se pudo copiar el enlace'));}}><Copy size={12}/> URL</button><a className={subtleButton} href={asset.isMissing?undefined:asset.url} download={asset.name} onClick={e=>{if(asset.isMissing)e.preventDefault();}}><Download size={12}/></a>
-                  {asset.type === 'image' && <button className={subtleButton} disabled={asset.isMissing} title="Aplicar como logo del programa" onClick={()=>useAsLogo(asset)}><ImagePlus size={12}/> Mosca</button>}
-                  <button className={subtleButton} title="Vincular o desvincular del episodio activo" onClick={()=>void toggleEpisodeAsset(asset)}>{(episode.assetIds||[]).includes(asset.id)?<CheckCircle2 size={12}/>:<Plus size={12}/>} Episodio</button>
-                  <button disabled={busy} onClick={()=>void removeAsset(asset)} title="Eliminar de biblioteca" className="rounded-lg p-2 text-red-400 hover:bg-red-500/10"><Trash2 size={13}/></button>
-                </div>
-              </div>
-            </article>)}
-          </div>
-          <p className="text-xs text-slate-500">Los archivos subidos se guardan en <code>.stdq-runtime/media</code>. El enlace sirve para Browser Sources y elementos HTML; un archivo local de OBS Media Source se configura por separado. La carga no inicia reproducción ni transmisión automáticamente.</p>
+              <button type="button" className="v9-delete-resource" disabled={busy} onClick={()=>void removeAsset(selectedAsset)}><Trash2 size={14}/> Eliminar recurso</button>
+            </aside>}
+          </div>}
+          <p className="v9-library-note">Máximo 150 MB por archivo. Importar o vincular no inicia la transmisión. Los archivos de OBS Media Source se configuran por separado.</p>
         </div>}
 
         {!isLoading && tab === 'backups' && <div className="space-y-5">
@@ -346,9 +448,9 @@ export const AssetLibrarySpace: React.FC<Props> = ({
         </div>}
       </div>
 
-      {assetEditor && <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Editar recurso"><div className={`${panel} w-full max-w-lg space-y-4 bg-[#16171C] p-6`}><div className="flex justify-between"><h2 className="text-base font-bold text-white">Editar recurso</h2><button onClick={()=>setAssetEditor(null)}><X size={18}/></button></div><label className="block space-y-1 text-xs text-slate-400">Nombre<input className={field} value={assetEditor.name} onChange={e=>setAssetEditor({...assetEditor,name:e.target.value})}/></label><label className="block space-y-1 text-xs text-slate-400">Etiquetas<input className={field} value={(assetEditor.tags||[]).join(', ')} onChange={e=>setAssetEditor({...assetEditor,tags:e.target.value.split(',').map(t=>t.trim()).filter(Boolean)})}/></label><label className="block space-y-1 text-xs text-slate-400">Notas<textarea className={field} rows={3} value={assetEditor.notes||''} onChange={e=>setAssetEditor({...assetEditor,notes:e.target.value})}/></label><p className="break-all font-mono text-[10px] text-slate-500">{assetEditor.url}</p><div className="flex justify-end gap-2"><button className={subtleButton} onClick={()=>setAssetEditor(null)}>Cancelar</button><button className={primaryButton} disabled={busy} onClick={()=>void saveAssetEditor()}><Save size={13}/> Guardar</button></div></div></div>}
+      {assetEditor && <LibraryDialog label="Editar recurso" close={()=>setAssetEditor(null)}><div className={`${panel} w-full max-w-lg space-y-4 bg-[#16171C] p-6`}><div className="flex justify-between"><h2 className="text-base font-bold text-white">Editar recurso</h2><button aria-label="Cerrar editor" onClick={()=>setAssetEditor(null)}><X size={18}/></button></div><label className="block space-y-1 text-xs text-slate-400">Nombre<input className={field} value={assetEditor.name} onChange={e=>setAssetEditor({...assetEditor,name:e.target.value})}/></label><label className="block space-y-1 text-xs text-slate-400">Etiquetas<input className={field} value={(assetEditor.tags||[]).join(', ')} onChange={e=>setAssetEditor({...assetEditor,tags:e.target.value.split(',').map(t=>t.trim()).filter(Boolean)})}/></label><label className="block space-y-1 text-xs text-slate-400">Notas<textarea className={field} rows={3} value={assetEditor.notes||''} onChange={e=>setAssetEditor({...assetEditor,notes:e.target.value})}/></label><p className="break-all font-mono text-[10px] text-slate-500">{assetEditor.url}</p><div className="flex justify-end gap-2"><button className={subtleButton} onClick={()=>setAssetEditor(null)}>Cancelar</button><button className={primaryButton} disabled={busy} onClick={()=>void saveAssetEditor()}><Save size={13}/> Guardar</button></div></div></LibraryDialog>}
 
-      {showSettings && <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Preferencias de Biblioteca"><div className={`${panel} w-full max-w-lg space-y-5 bg-[#16171C] p-6`}><div className="flex items-center justify-between"><h2 className="text-base font-bold text-white">Preferencias de Biblioteca</h2><button onClick={()=>setShowSettings(false)}><X size={18}/></button></div><label className="block space-y-2 text-xs text-slate-400">Pestaña inicial<select value={library.settings.startTab} className={field} onChange={e=>void updateSettings({...library.settings,startTab:e.target.value as LibrarySettings['startTab']})}><option value="episodes">Episodios</option><option value="assets">Recursos</option><option value="backups">Respaldos</option></select></label><label className="block space-y-2 text-xs text-slate-400">Vista de recursos<select value={library.settings.assetView} className={field} onChange={e=>void updateSettings({...library.settings,assetView:e.target.value as LibrarySettings['assetView']})}><option value="grid">Cuadrícula</option><option value="list">Lista</option></select></label><label className="flex items-center gap-3 text-xs text-slate-300"><input type="checkbox" checked={library.settings.confirmDeletion} onChange={e=>void updateSettings({...library.settings,confirmDeletion:e.target.checked})}/> Confirmar antes de eliminar recursos y episodios</label><label className="flex items-center gap-3 text-xs text-slate-300"><input type="checkbox" checked={library.settings.backupBeforeSwitch} onChange={e=>void updateSettings({...library.settings,backupBeforeSwitch:e.target.checked})}/> Crear respaldo antes de activar otro episodio</label><div className="rounded-xl border border-amber-500/20 bg-amber-500/5 p-3 text-[11px] text-amber-200">Los respaldos del navegador pueden perderse al borrar los datos del sitio. Exporta el JSON y conserva por separado la carpeta .stdq-runtime/media.</div><button className={`${primaryButton} w-full`} onClick={()=>setShowSettings(false)}>Cerrar preferencias</button></div></div>}
+      {showSettings && <LibraryDialog label="Preferencias de Biblioteca" close={()=>setShowSettings(false)}><div className={`${panel} w-full max-w-lg space-y-5 bg-[#16171C] p-6`}><div className="flex items-center justify-between"><h2 className="text-base font-bold text-white">Preferencias de Biblioteca</h2><button aria-label="Cerrar preferencias" onClick={()=>setShowSettings(false)}><X size={18}/></button></div><label className="block space-y-2 text-xs text-slate-400">Pestaña inicial<select disabled={busy} value={library.settings.startTab} className={field} onChange={e=>void updateSettings({...library.settings,startTab:e.target.value as LibrarySettings['startTab']})}><option value="episodes">Episodios</option><option value="assets">Recursos</option><option value="backups">Respaldos</option></select></label><label className="block space-y-2 text-xs text-slate-400">Vista de recursos<select disabled={busy} value={library.settings.assetView} className={field} onChange={e=>void updateSettings({...library.settings,assetView:e.target.value as LibrarySettings['assetView']})}><option value="grid">Cuadrícula</option><option value="list">Lista</option></select></label><label className="flex items-center gap-3 text-xs text-slate-300"><input type="checkbox" disabled={busy} checked={library.settings.confirmDeletion} onChange={e=>void updateSettings({...library.settings,confirmDeletion:e.target.checked})}/> Confirmar antes de eliminar recursos y episodios</label><label className="flex items-center gap-3 text-xs text-slate-300"><input type="checkbox" disabled={busy} checked={library.settings.backupBeforeSwitch} onChange={e=>void updateSettings({...library.settings,backupBeforeSwitch:e.target.checked})}/> Crear respaldo antes de activar otro episodio</label><div className="rounded-xl border border-amber-500/20 bg-amber-500/5 p-3 text-[11px] text-amber-200">Los respaldos del navegador pueden perderse al borrar los datos del sitio. Exporta el JSON y conserva por separado la carpeta .stdq-runtime/media.</div><button className={`${primaryButton} w-full`} onClick={()=>setShowSettings(false)}>Cerrar preferencias</button></div></LibraryDialog>}
     </div>
   );
 };

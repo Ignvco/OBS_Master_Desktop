@@ -42,6 +42,8 @@ export function moveSelection(config:EditorialComponentConfig,ids:string[],dx:nu
   };
 }
 export function assignGroup(config:EditorialComponentConfig,ids:string[],groupId:string|undefined):Partial<EditorialComponentConfig> {
+  // Never split an existing group around a locked member.
+  if(ids.some(id=>membersOfGroup(config,id).some(member=>isLocked(config,member))))return {};
   const target=new Set(ids);
   const overrides={...config.layerOverrides};
   for(const original of editableTemplateLayersFor(config)){
@@ -100,6 +102,12 @@ export function translateIndividual(config:EditorialComponentConfig,movements:{i
 export function duplicateCustomSelection(config:EditorialComponentConfig,ids:string[],makeId:()=>string):{patch:Partial<EditorialComponentConfig>;ids:string[]} {
   const selected=new Set(ids);
   const source=(config.layers??[]).filter(layer=>selected.has(layer.id)&&!layer.locked);
+  // Appended copies must follow the operator's manual bottom-to-top order.
+  const order=config.layerOrder;
+  if(order){
+    const ranks=new Map(order.map((id,i)=>[id,i]));
+    source.sort((a,b)=>(ranks.get(a.id)??order.length)-(ranks.get(b.id)??order.length));
+  }
   const groups=new Map<string,string>();
   const copies:GraphicLayer[]=source.map(layer=>{
     let groupId: string|undefined;

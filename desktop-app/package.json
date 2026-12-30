@@ -1,7 +1,7 @@
 {
   "name": "stdq-obs-master-desktop",
   "productName": "Si Te Dijera Que - OBS MASTER",
-  "version": "4.2.0-rc.7",
+  "version": "4.2.0",
   "description": "OBS MASTER Desktop - Fase 1 estabilidad y Fase 2 Content Studio premium",
   "private": true,
   "type": "module",
@@ -10,7 +10,7 @@
     "package:linux": "node ../scripts/package-desktop.mjs --platform=linux --arch=x64",
     "package:win": "node ../scripts/package-desktop.mjs --platform=win32 --arch=x64",
     "package:mac": "node ../scripts/package-desktop.mjs --platform=darwin --arch=x64",
-    "package:deb": "bash ../scripts/build-linux-deb.sh",
+    "package:deb": "bash ../packaging/stable/build.sh",
     "dist:win": "node ../scripts/package-desktop.mjs --platform=win32 --arch=x64",
     "start": "electron .",
     "check:runtime": "node ../scripts/check-runtime.mjs"

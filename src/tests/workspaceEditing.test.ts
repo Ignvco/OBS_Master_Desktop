@@ -77,3 +77,16 @@ test('duplicates only editable custom layers and assigns new IDs/group IDs',()=>
   assert.equal(clones[0].x,30);
   assert.equal(config.layers?.length,3);
 });
+
+test('group membership is unchanged when a selected layer is locked',()=>{
+  const c=fixture();c.layers![1].locked=true;
+  assert.deepEqual(assignGroup(c,['a','b'],'group'),{});
+  c.layers![0].groupId=c.layers![1].groupId='existing';
+  assert.deepEqual(assignGroup(c,['a'],undefined),{});
+});
+test('duplicate respects manual stacking and places newly added layers last',()=>{
+  const c=fixture();c.layerOrder=['b','a'];
+  let n=0;
+  const result=duplicateCustomSelection(c,['a','b','c'],()=>String(++n));
+  assert.deepEqual(result.patch.layers!.slice(-3).map(l=>l.name),['B (copia)','A (copia)','C (copia)']);
+});

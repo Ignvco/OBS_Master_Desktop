@@ -140,15 +140,20 @@ export class StorageService {
   }
 
   /** Restore the complete snapshot to local persistence and the shared OBS state. */
-  public static restoreSnapshot(snapshot: BroadcastStateSnapshot): void {
-    this.saveEpisode(snapshot.episode);
+  public static async restoreSnapshot(snapshot: BroadcastStateSnapshot): Promise<void> {
+    await SharedStation.publish({
+      restoreLibrary: snapshot.library ?? true,
+      episode: snapshot.episode,
+      draftComponents: snapshot.components,
+      draftCustomComponents: snapshot.customComponents,
+      countdown: snapshot.countdown,
+    });
     this.saveDraftComponents(snapshot.components);
-    void SharedStation.publish({draftComponents:snapshot.components}).catch(err=>console.error('No se pudo recuperar el borrador',err));
-    if (snapshot.customComponents) {
-      this.saveDraftCustomComponents(snapshot.customComponents);
-      void SharedStation.publish({draftCustomComponents:snapshot.customComponents}).catch(err=>console.error('No se pudo recuperar el registro borrador',err));
-    }
-    if (snapshot.countdown) this.saveCountdown(snapshot.countdown);
+    if (snapshot.customComponents) this.saveDraftCustomComponents(snapshot.customComponents);
+    try {
+      localStorage.setItem(STORAGE_KEYS.EPISODE, JSON.stringify(snapshot.episode));
+      if (snapshot.countdown) localStorage.setItem(STORAGE_KEYS.COUNTDOWN, JSON.stringify(snapshot.countdown));
+    } catch (error) { console.warn('Estación restaurada sin copia local', error); }
   }
 
   public static createBackup(episode: EpisodeData, components: Record<ComponentType, EditorialComponentConfig>, countdown: CountdownState, library?: LibraryCatalog, customComponents:CustomComponentRegistry = this.loadCustomComponents()): BroadcastStateSnapshot {

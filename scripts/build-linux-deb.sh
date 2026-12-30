@@ -6,6 +6,10 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+if [[ -f "$ROOT_DIR/packaging/stable/build.sh" ]]; then
+  echo "Legacy RC builder disabled. Use packaging/stable/build.sh for obs-master-stdq." >&2
+  exit 1
+fi
 DESKTOP_DIR="${ROOT_DIR}/desktop-app"
 DEFAULT_SRC="${DESKTOP_DIR}/release/STDQ OBS MASTER-linux-x64"
 if [ ! -d "${DEFAULT_SRC}" ] && [ -d "${ROOT_DIR}/STDQ OBS MASTER-linux-x64" ]; then
@@ -30,7 +34,7 @@ for cand in \
 done
 
 PKG_NAME="obs-master"
-DEB_VERSION="4.2.0~rc7"
+DEB_VERSION="4.2.0~rc8"
 ARCH="amd64"
 DEB_FILE="${OUT_DIR}/${PKG_NAME}_${DEB_VERSION}_${ARCH}.deb"
 

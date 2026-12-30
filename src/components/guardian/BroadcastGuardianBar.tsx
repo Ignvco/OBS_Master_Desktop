@@ -734,7 +734,8 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
         </div>
       </div>
 
-      {/* Guardian Runtime Context Summary Strip */}
+      <details className="guardian-runtime">
+        <summary className="cursor-pointer text-xs text-slate-300">Detalles técnicos de Guardian</summary>
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 border-t border-white/5 pt-2">
         <div className="flex flex-wrap items-center gap-3 font-mono">
           <span>PERFIL: <strong className="text-slate-200">{profile.mode}</strong></span>
@@ -748,6 +749,8 @@ export const BroadcastGuardianBar: React.FC<BroadcastGuardianBarProps> = ({
           Guardian protege acciones desde OBS MASTER · Acciones directas en OBS Studio son externas.
         </span>
       </div>
+
+      </details>
 
       {/* Guardian Status / Decision Feedback */}
       {guardianStatusNote && (

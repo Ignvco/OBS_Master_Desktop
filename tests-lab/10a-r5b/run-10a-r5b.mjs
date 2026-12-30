@@ -101,7 +101,9 @@ const ctrlPort = ctrlServer.address().port;
 
 const driverPath = path.resolve(import.meta.dirname, 'electronDriverR5B.cjs');
 const electronBin = path.join(WORKTREE, 'desktop-app', 'node_modules', '.bin', 'electron');
-const eProc = spawn(electronBin, [driverPath], {
+const flags = process.platform === 'linux' && process.env.STDQ_QA_HEADLESS === '1'
+  ? ['--ozone-platform=headless', '--disable-gpu'] : [];
+const eProc = spawn(electronBin, [...flags, driverPath], {
   env: {
     PATH: process.env.PATH || '',
     HOME: tmpDir,

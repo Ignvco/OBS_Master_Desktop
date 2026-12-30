@@ -14,12 +14,23 @@ const outDir = path.dirname(EVIDENCE_PATH);
 
 describe('10A-R5B Additional Sandboxed Electron Verification (InputSettingsChanged + Recovery + Controls + Emergency Clear)', () => {
   it('R5B-E00: Safety invariants, simulator source existence, 0 forbidden/audio calls, 0 external requests, exact RPC trace parity', () => {
-    assert.equal(report.meta.rcVersion, '4.2.0-rc.7');
+    assert.equal(report.meta.rcVersion, '4.2.0');
+    assert.equal(ev.directHome.engineVersion, report.meta.rcVersion);
     assert.equal(report.meta.forbiddenCallsCount, 0);
     assert.equal(report.meta.blockedExternalNetworkRequests.length, 0);
     assert.equal(report.meta.obsRealVideoVerified, false);
     assert.equal(report.meta.totalObsRpcCallsRecorded, report.fullSimulatorRpcTrace.length);
     assert.equal(ev.sourceExistsInSimulator, true);
+  });
+
+  it('OM-11G.6: Inicio directo con motor disponible y cámara virtual apagada', () => {
+    const home = ev.directHome;
+    assert.equal(home.engineStatus, 'READY');
+    assert.equal(home.virtualCamActive, false);
+    assert.equal(home.camera, 'false');
+    assert.equal(home.ok, true);
+    assert.match(home.label, /Opcional/);
+    assert.match(home.message, /Confirma.*YouTube/);
   });
 
   it('R5B-E01: InputSettingsChanged on final read BEFORE Fade -> INVALIDATED, 0 writes, Program unchanged, 1 audit, deliberate reconfirmation succeeds', () => {

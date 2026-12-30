@@ -205,6 +205,8 @@ export class OBSWebSocketService {
   private readonly clientSessionId = generateId('obs-sess');
   private readonly clientSessionStartedAt = Date.now();
   private activeGeneration = 0;
+  // An ACK confirms a command, not the scene currently selected by another operator.
+  private readonly sceneEvents = { currentProgramScene: 0, currentPreviewScene: 0 };
   private visibilitySequence = 0;
   private activeConnectionId: string | null = null;
   private connectionState: OBSConnectionState = 'DISCONNECTED';
@@ -1291,6 +1293,7 @@ export class OBSWebSocketService {
     switch (eventType) {
       case 'CurrentProgramSceneChanged':
         if (typeof eventData.sceneName === 'string' && eventData.sceneName) {
+          this.sceneEvents.currentProgramScene += 1;
           this.status.currentProgramScene = eventData.sceneName;
           this.graph.currentProgramScene = eventData.sceneName;
           if (typeof eventData.sceneUuid === 'string' && eventData.sceneUuid) {
@@ -1305,6 +1308,7 @@ export class OBSWebSocketService {
 
       case 'CurrentPreviewSceneChanged':
         if (typeof eventData.sceneName === 'string' && eventData.sceneName) {
+          this.sceneEvents.currentPreviewScene += 1;
           this.status.currentPreviewScene = eventData.sceneName;
           this.graph.currentPreviewScene = eventData.sceneName;
           if (typeof eventData.sceneUuid === 'string' && eventData.sceneUuid) {
@@ -2306,21 +2310,53 @@ export class OBSWebSocketService {
   // Explicit & Backward-Compatible Operational Commands (04.11)
   // ---------------------------------------------------------------------------
 
-  public async setProgramScene(sceneName: string): Promise<boolean> {
-    await this.sendRequest('SetCurrentProgramScene', { sceneName });
-    this.status.currentProgramScene = sceneName;
-    this.graph.currentProgramScene = sceneName;
-    this.notify();
-    this.addLog('success', `Escena en Program confirmada: ${sceneName}`);
+  private async selectScene(bus: 'Program' | 'Preview', sceneName: string): Promise<boolean> {
+    const key = bus === 'Program' ? 'currentProgramScene' : 'currentPreviewScene';
+    const generation = this.activeGeneration;
+    const socket = this.ws;
+    const before = this.sceneEvents[key];
+    const checkSession = () => {
+      if (socket !== this.ws || !this.hasActiveControl(generation)) {
+        throw new Error('Cambió la sesión OBS. Verifica la escena actual antes de continuar.');
+      }
+    };
+
+    await this.sendRequest(`SetCurrent${bus}Scene`, { sceneName });
+    checkSession();
+
+    // OBS may omit the event, e.g. when selecting the same scene. Read once;
+    // never replay a scene mutation or discard a newer event during the read.
+    if (this.sceneEvents[key] === before) {
+      const scenes = await this.sendRequest<{
+        currentProgramSceneName?: string;
+        currentPreviewSceneName?: string | null;
+      }>('GetSceneList');
+      checkSession();
+      if (this.sceneEvents[key] === before) {
+        const actual = bus === 'Program' ? scenes.currentProgramSceneName : scenes.currentPreviewSceneName;
+        if (!actual) throw new Error(`OBS no informó la escena actual de ${bus}.`);
+        if (this.status[key] !== actual || this.graph[key] !== actual) {
+          this.status[key] = actual;
+          this.graph[key] = actual;
+          this.graph.revision += 1;
+          this.notify();
+        }
+      }
+    }
+
+    if (this.status[key] !== sceneName || this.graph[key] !== sceneName) {
+      throw new Error(`La escena solicitada ya no está en ${bus}. Comprueba el estado de OBS.`);
+    }
+    if (bus === 'Program') this.addLog('success', `Escena en Program confirmada: ${sceneName}`);
     return true;
   }
 
+  public async setProgramScene(sceneName: string): Promise<boolean> {
+    return this.selectScene('Program', sceneName);
+  }
+
   public async setPreviewScene(sceneName: string): Promise<boolean> {
-    await this.sendRequest('SetCurrentPreviewScene', { sceneName });
-    this.status.currentPreviewScene = sceneName;
-    this.graph.currentPreviewScene = sceneName;
-    this.notify();
-    return true;
+    return this.selectScene('Preview', sceneName);
   }
 
   public async executeTransition(transitionName: string = 'Fade'): Promise<boolean> {

@@ -1,0 +1,79 @@
+.om8c.stdq-studio-shell {overflow:auto;min-height:0;min-width:0;background:#0d0e11;--studio-accent:#94bbff;font-family:var(--studio-font);scrollbar-width:thin}
+.om8c>aside,.om8c>main {min-height:660px;min-width:0}
+.om8c>main {container-type:inline-size;background:#101115}
+.om8c>.glass-panel,.om8c .studio-topbar,.om8c .studio-inspector-header {background:#191b20}
+.om8c .studio-topbar-primary,.om8c .studio-topbar-publish,.om8c .studio-view-controls {padding:6px 12px;gap:6px;min-height:42px}
+.om8c .studio-topbar-primary {min-height:48px}
+.om8c .studio-inspector-heading {font-size:13px;text-transform:none;letter-spacing:0;color:#f4f6fa}
+.om8c .studio-inspector-tab {min-height:46px;gap:4px;border-radius:10px;font-size:11px}
+.om8c .studio-inspector-tab[aria-pressed=true],.om8c .studio-tool-active,.om8c nav button[aria-pressed=true] {background:#203559;color:#cee1ff;border-color:#43649a}
+.om8c .studio-dock,.om8c .studio-selection-toolbar {order:1;align-self:center;background:#202229;border:1px solid #ffffff24;border-radius:16px;max-width:calc(100% - 16px);padding:4px 8px;gap:4px;margin:4px auto 7px;box-shadow:0 4px 14px #0004}
+.om8c .studio-selection-toolbar {order:0;margin-bottom:0;flex-wrap:wrap;justify-content:center}
+.om8c .studio-dock {justify-content:center;min-height:38px}
+.om8c .studio-url {order:2;padding:7px 12px;flex:none;flex-wrap:wrap;background:#17181d}
+.om8c .studio-url>div {min-width:0;gap:7px;flex-wrap:wrap}
+.om8c .studio-url code {overflow-wrap:anywhere;max-width:100%}
+.om8c>aside:first-of-type>div:first-child {padding:12px}
+.om8c [role=separator] {width:8px;background:#101115}
+.om8c [role=separator]:hover {background:#385884}
+.om8c>main>div.select-none {min-height:240px}
+.om8c>main {overflow-y:auto;scrollbar-width:thin}
+@container (max-width:900px){
+.om8c .studio-url>div:last-child,.om8c .studio-dock kbd {display:none}
+.om8c .studio-dock .studio-tool {padding:5px}
+.om8c .studio-topbar-publish {justify-content:center}
+}
+.om8c[data-compact=true] {display:block}
+.om8c>nav {display:flex;gap:4px;position:sticky;top:0;z-index:50;background:#111318;padding:5px 10px}
+.om8c>nav button {flex:1;border-radius:9px;font-size:13px;padding:6px;color:#bbc2d1}
+.om8c[data-compact=true]>[role=separator],
+.om8c[data-compact=true]:not([data-pane=left])>aside:first-of-type,
+.om8c[data-compact=true]:not([data-pane=right])>aside:last-of-type,
+.om8c[data-compact=true]:not([data-pane=canvas])>main {display:none}
+.om8c[data-compact=true]>aside,.om8c[data-compact=true]>main {width:100%!important;height:calc(100% - 42px);min-height:640px}
+.om8c[data-compact=true]>main {height:auto;min-height:calc(100% - 42px)}
+.om8c[data-compact=true]>main>div.select-none {flex:1 0 clamp(270px,48vw,540px)}
+.om8c .studio-topbar-publish>div:last-child {flex-wrap:wrap;justify-content:center;gap:5px}
+.om8c .studio-topbar-publish>div:first-child {flex-wrap:wrap}
+.om8c .studio-topbar-publish .studio-stage-label {display:none}
+.om8c .studio-history-select {max-width:105px}
+.om8c .studio-topbar-publish button {padding-inline:8px}
+.om8c>aside:first-of-type button[aria-pressed=true] {background:#203559;border-color:#43649a}
+.om8c .studio-dock button[aria-pressed=true] {background:#243e66;color:#d2e6ff;box-shadow:none}
+.om8c .studio-topbar-primary>div:first-child {flex:1}
+.om8c[data-compact=true] {scroll-padding-top:48px}
+.om8c[data-compact=true]>main {overflow:visible}
+.om8c .studio-topbar {z-index:auto}
+@container(max-width:610px){
+.om8c .studio-topbar-primary>div:first-child {flex-basis:100%}
+.om8c .studio-topbar-primary>div:last-child {width:100%;justify-content:space-between}
+}
+.om8c .inspector-subject {min-width:0;text-transform:none;letter-spacing:normal}
+.om8c .inspector-subject small {color:#9fbff6;font-size:11px}
+.om8c .inspector-subject strong {display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:15px}
+.om8c .inspector-scope {display:flex;padding:3px;background:#101217;border-radius:12px;margin:8px 0}
+.om8c .inspector-scope button {flex:1;padding:7px 2px;border-radius:9px;color:#c6cbd6;font-size:12px}
+.om8c .inspector-scope button[aria-pressed=true] {background:#324665;color:white}
+.om8c .studio-inspector-tabs[data-layer=true] {grid-template-columns:repeat(auto-fit,minmax(95px,1fr))}
+.om8c .studio-inspector-shell fieldset label {display:block;font-size:12px;color:#ccd2de}
+.om8c .studio-selection-toolbar[data-floating-tools] {
+  position:absolute;z-index:65;width:max-content;max-width:calc(100% - 16px);
+  border:1px solid #ffffff30;border-radius:15px;background:#20232bf7;
+  margin:0;gap:3px;padding:5px 7px;box-shadow:0 6px 18px #0006;
+  color:#cdd5df;font-size:12px;cursor:default;
+}
+.om8c [data-floating-tools] .floating-name {max-width:105px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#bad4ff;font-weight:600}
+.om8c [data-floating-tools] .studio-tool {min-height:30px;min-width:28px;justify-content:center;color:#e3e9f2;padding:5px}
+.om8c [data-floating-tools] button:hover:not(:disabled) {background:#354764;color:white}
+
+/* The authored frame targets 1920×1080 even when editor zoom narrows the viewport.
+   Keep template breakpoints aligned with the output. Inline layer edits still win. */
+@media (width < 48rem) {
+  .om8c .studio-output-frame .md\:text-base {font-size:var(--text-base)}
+  .om8c .studio-output-frame .md\:text-7xl {font-size:var(--text-7xl);line-height:var(--text-7xl--line-height)}
+}
+
+/* The inspector surface is opaque. Keep save feedback static during typing.
+   Motion rehearsals, the actual overlay and the on-air ticker stay independent. */
+.om8c .studio-inspector-header {backdrop-filter:none;-webkit-backdrop-filter:none}
+.om8c .studio-save-saving .studio-status-dot {animation:none}

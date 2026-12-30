@@ -37,16 +37,16 @@ jobs:
           (cd desktop-app && npm ci --include=optional) 2>&1 | tee evidence/desktop-ci.txt
           npm ls --all > evidence/root-tree.txt
           (cd desktop-app && npm ls --all) > evidence/desktop-tree.txt
-      - name: TypeScript and historical tests
-        run: |
-          npm run lint 2>&1 | tee evidence/lint.txt
-          npm run test:core 2>&1 | tee evidence/tests.txt
-          node -e "const log = require('fs').readFileSync('evidence/tests.txt','utf8'); require('assert').ok(Number(log.match(/^[^\w]*pass (\d+)/m)?.[1]) >= 158)"
       - name: Production build and HTTP checks
         run: |
           npm run build 2>&1 | tee evidence/build.txt
           npm run desktop:server 2>&1 | tee evidence/server.txt
           node scripts/smoke-server.mjs 2>&1 | tee evidence/smoke.txt
+      - name: TypeScript and historical tests
+        run: |
+          npm run lint 2>&1 | tee evidence/lint.txt
+          npm run test:core 2>&1 | tee evidence/tests.txt
+          node -e "const log = require('fs').readFileSync('evidence/tests.txt','utf8'); require('assert').ok(Number(log.match(/^[^\w]*pass (\d+)/m)?.[1]) >= 158)"
       - name: Audit both dependency graphs
         if: always()
         run: |

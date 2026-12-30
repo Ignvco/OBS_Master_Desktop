@@ -11,7 +11,7 @@ const DESKTOP = join(ROOT, 'desktop-app');
 
 test('01C packaging manifest pins @electron/packager 20.3.1 and electron 45.8.1 with zero runtime deps', () => {
   const pkg = JSON.parse(readFileSync(join(DESKTOP, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '4.2.0-rc.7');
+  assert.equal(pkg.version, '4.2.0');
   assert.equal(pkg.dependencies, undefined);
   assert.equal(pkg.devDependencies.electron, '45.8.1');
   assert.equal(pkg.devDependencies['@electron/packager'], '20.3.1');
@@ -60,7 +60,7 @@ test('01C native Linux .deb script enforces /opt/obs-master, chrome-sandbox 4755
   const debSrc = readFileSync(join(ROOT, 'scripts/build-linux-deb.sh'), 'utf8');
   const activeLines = debSrc.split('\n').filter(line => !line.trim().startsWith('#')).join('\n');
   assert.match(activeLines, /PKG_NAME="obs-master"/);
-  assert.match(activeLines, /DEB_VERSION="4\.2\.0~rc7"/);
+  assert.match(activeLines, /DEB_VERSION="4\.2\.0~rc8"/);
   assert.match(activeLines, /chmod 0755 "\$\{STAGE_DIR\}"/);
   assert.match(activeLines, /Categories=AudioVideo;Video;$/m);
   assert.doesNotMatch(activeLines, /Categories=.*Broadcasting/);
@@ -70,7 +70,7 @@ test('01C native Linux .deb script enforces /opt/obs-master, chrome-sandbox 4755
   assert.doesNotMatch(activeLines, /DEBIAN\/(preinst|postinst|prerm|postrm)/);
 });
 
-test('01C staging payload produces exact 25 runtime files with zero dev tools or credentials', async (t) => {
+test('01C staging payload produces exact runtime files including offline typography with zero dev tools or credentials', async (t) => {
   if (!existsSync(join(ROOT, 'dist/index.html')) || !existsSync(join(DESKTOP, 'compiled/desktop-app/server.js'))) {
     t.skip('dist/ and desktop-app/compiled/ not built yet in pre-build test phase');
     return;
@@ -78,9 +78,11 @@ test('01C staging payload produces exact 25 runtime files with zero dev tools or
   const stageDir = mkdtempSync(join(tmpdir(), 'obs-master-test-stage-'));
   try {
     const { stagedFiles } = await stageRuntimePayload(stageDir);
-    // 39 (Fase 08/09A) + 1 frontendProcessGuard.cjs (Fase 09D B01-ENG-004).
+    // Original 40 files plus 13 Latin fonts and one combined license file.
     // Lab scenarios chunk is strictly compiled OUT of production builds (08.1.B / 09A.2)!
-    assert.equal(stagedFiles.length, 40);
+    assert.equal(stagedFiles.length, 54);
+    assert.ok(stagedFiles.includes('dist/fonts/LICENSES.txt'));
+    assert.equal(stagedFiles.filter((f:string)=>f.startsWith('dist/fonts/')&&f.endsWith('.woff2')).length,13);
     assert.ok(stagedFiles.some((f: string) => f.startsWith('dist/assets/overlay-runtime-') && f.endsWith('.js')));
     assert.ok(!stagedFiles.some((f: string) => f.includes('lab-scenarios')));
     assert.ok(stagedFiles.includes('main.cjs'));
@@ -125,8 +127,26 @@ test('01C CycloneDX 1.5 SBOM generator emits distinct development, packaging, an
       assert.ok(Array.isArray(sbom.components) && sbom.components.length > 0);
     }
     assert.equal(pack.components.length, 52);
-    assert.equal(dist.components.length, 40); // 1 electron framework + 39 payload files (including frontendProcessGuard.cjs; lab-scenarios excluded)
+    assert.equal(dist.components.length,54);
+    const fonts=dist.components.filter((c:any)=>c.name.startsWith('dist/fonts/')&&c.name.endsWith('.woff2'));
+    assert.equal(fonts.length,13);
+    for(const font of fonts)assert.equal(font.licenses[0].license.id,'OFL-1.1');
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }
+});
+
+test('STDQ 4.2.0 uses an independent package, launcher and sandbox', () => {
+  const pkg = JSON.parse(readFileSync(join(DESKTOP, 'package.json'), 'utf8'));
+  assert.equal(pkg.scripts['package:deb'], 'bash ../packaging/stable/build.sh');
+  const script = readFileSync(join(ROOT, 'packaging/stable/build.sh'), 'utf8');
+  assert.match(script, /^Package: obs-master-stdq$/m);
+  assert.match(script, /^Version: 4\.2\.0-1$/m);
+  assert.match(script, /^Exec=\/usr\/bin\/obs-master-stdq --iniciar$/m);
+  assert.match(script, /chmod 4755 "\$app\/chrome-sandbox"/);
+  assert.doesNotMatch(script, /--no-sandbox|DEBIAN\/(preinst|postinst|prerm|postrm)|^(Conflicts|Replaces|Breaks):/m);
+  const launcher = readFileSync(join(ROOT, 'packaging/stable/launcher.py'), 'utf8');
+  assert.match(launcher, /station\.EXPECTED_VERSION = '4\.2\.0'/);
+  assert.match(launcher, /SOURCE = HOME \/ 'OBS-MASTER-RC8'/);
+  assert.match(launcher, /DEST = HOME \/ 'OBS-MASTER-STDQ'/);
 });

@@ -16,6 +16,7 @@ import { SharedStation } from './services/sharedStation';
 import { LibraryService } from './services/libraryService';
 import { obsService } from './services/obsWebSocket';
 import { Header } from './components/common/Header';
+import shellV10Css from './components/common/shellV10.css?inline';
 import { ConnectionModal } from './components/common/ConnectionModal';
 import { NotificationToast, ToastMessage } from './components/common/NotificationToast';
 import {
@@ -51,6 +52,7 @@ const BroadcastOverlayRenderer = lazy(() =>
   import('./components/overlays/BroadcastOverlayRenderer').then((m) => ({ default: m.BroadcastOverlayRenderer })),
 );
 import { matchingLiveSources } from './utils/liveSources';
+import { intentMatches, type GraphicIntent } from './utils/liveCatalog';
 import {addCustomGraphic,createCustomGraphic,createBlankGraphic,removeCustomGraphic,isCustomRegistry,CUSTOM_ID_PATTERN,matchesCustomOverlayUrl,customOverlayPath,defaultCustomSourceName} from './utils/componentRegistry';
 
 export default function App() {
@@ -76,6 +78,38 @@ export default function App() {
       ? 'en-vivo'
       : 'inicio';
   const [activeSpace, setActiveSpace] = useState<NavigationSpace>(initialSpace);
+  const [railCollapsed, setRailCollapsed] = useState<boolean>(() => {
+    try { return JSON.parse(localStorage.getItem('om-v10-rail') || 'false') === true; } catch { return false; }
+  });
+  const [density, setDensity] = useState<'balanced' | 'compact'>(() => {
+    try { return localStorage.getItem('om-v10-density') === 'compact' ? 'compact' : 'balanced'; } catch { return 'balanced'; }
+  });
+  const [viewportNarrow, setViewportNarrow] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth <= 900 : false,
+  );
+  useEffect(() => {
+    const onResize = () => setViewportNarrow(window.innerWidth <= 900);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+  const railForced = activeSpace === 'content-studio' || viewportNarrow;
+  const effectiveRailCollapsed = railCollapsed || railForced;
+  const effectiveDensity = activeSpace === 'en-vivo' ? 'balanced' : density;
+  const handleToggleRail = () => {
+    if (railForced) return;
+    setRailCollapsed((prev) => {
+      const next = !prev;
+      try { localStorage.setItem('om-v10-rail', JSON.stringify(next)); } catch {}
+      return next;
+    });
+  };
+  const handleToggleDensity = () => {
+    setDensity((prev) => {
+      const next = prev === 'compact' ? 'balanced' : 'compact';
+      try { localStorage.setItem('om-v10-density', next); } catch {}
+      return next;
+    });
+  };
   const [studioFocusGraphic,setStudioFocusGraphic]=useState<string|null>(null);
   const [episode, setEpisode] = useState<EpisodeData>(() => StorageService.loadEpisode());
   const [components, setComponents] = useState<Record<ComponentType, EditorialComponentConfig>>(() =>
@@ -121,7 +155,7 @@ export default function App() {
   const [scenePending, setScenePending] = useState(false);
   const sceneBusy = useRef(false);
   const transitionBusy = useRef(false);
-  const [liveFeedback, setLiveFeedback] = useState('Conecta OBS y prepara una escena para comenzar.');
+  const [liveFeedback, setLiveFeedback] = useState('');
   const [componentSaveStatus, setComponentSaveStatus] = useState<'saved'|'saving'|'error'>('saved');
   const componentRevision = useRef(0);
   const componentsRef = useRef(components);
@@ -346,7 +380,7 @@ export default function App() {
 
   // Handlers for components & OBS
   /** A graphic is ON AIR only after its real OBS source and bridge respond. */
-  const handleToggleComponentVisibility = async (type: ComponentType | string, selectedSource?: string) => {
+  const handleToggleComponentVisibility = async (type: ComponentType | string, selectedSource?: string, intent?: GraphicIntent) => {
     if (pendingLive.current.has(type)) return;
     if (publishClearCoordinator.current.isClearInFlight()) {
       showToast('warning', 'Despeje de emergencia en curso', 'Espera a que finalice el despeje antes de cambiar visibilidad.');
@@ -376,7 +410,22 @@ export default function App() {
       if (publishClearCoordinator.current.getClearEpoch() !== clearEpochAtStart || publishClearCoordinator.current.isClearInFlight()) {
         throw new Error('Operación cancelada por despeje de emergencia en curso.');
       }
+      if (intent && isCustom) {
+        // Browser URL lookup yielded control. Reject a changed scene, binding or publication.
+        const latest = obsService.getStatus();
+        const program = latest.scenes.find(s => s.name === latest.currentProgramScene);
+        const current = matchingLiveSources(program?.sources ?? [], comp, comp.type, selectedSource);
+        if (!latest.connected || program?.name !== scene.name || current.length !== 1 ||
+            current[0].id !== source.id || current[0].enabled !== source.enabled ||
+            publishedCustomRef.current[type] !== comp) {
+          throw new Error('El estado cambió durante la verificación. Revisa la gráfica antes de continuar.');
+        }
+      }
       const willBeVisible = !(comp.visibleInOBS && source.enabled);
+      // A stale Retirar click must never show a graphic or operate on another scene.
+      if (intent && !intentMatches(intent, scene.name, comp.visibleInOBS && source.enabled)) {
+        throw new Error('Program o la visibilidad cambió. Revisa la gráfica antes de continuar.');
+      }
       const updatedConfig = { ...comp, visibleInOBS: willBeVisible, updatedAt: new Date().toISOString() };
       const updated = isCustom
         ? addCustomGraphic(publishedCustomRef.current, updatedConfig)
@@ -861,13 +910,9 @@ export default function App() {
       .catch(err => showToast('warning', 'Episodio activo actualizado, pero no archivado', err.message));
   };
 
-  const handleRestoreSnapshot = (snapshot: BroadcastStateSnapshot) => {
-    StorageService.restoreSnapshot(snapshot);
-    // Library restoration is handled by Biblioteca before invoking this callback.
-    // Avoid running a second asynchronous replace that could overwrite newer edits.
-    void LibraryService.saveEpisode(snapshot.episode).catch(err =>
-      showToast('warning', 'Episodio recuperado, pero el catálogo no confirmó el guardado', err.message)
-    );
+  const handleRestoreSnapshot = async (snapshot: BroadcastStateSnapshot) => {
+    await episodeSaveQueue.current;
+    await StorageService.restoreSnapshot(snapshot);
     setEpisode(snapshot.episode);
     if (snapshot.customComponents && isCustomRegistry(snapshot.customComponents)) {
       customRef.current=snapshot.customComponents;
@@ -896,7 +941,7 @@ export default function App() {
       setLiveFeedback(`Program: escena «${sceneName}» confirmada por OBS.`);
       return true;
     } catch (err: any) {
-      showToast('error', 'No cambió la escena', err.message);
+      showToast('error', 'Program sin confirmar', err.message);
       setLiveFeedback(`Error al enviar escena: ${err.message}`);
       return false;
     } finally { sceneBusy.current = false; setScenePending(false); }
@@ -910,7 +955,7 @@ export default function App() {
       setLiveFeedback(`Preview: «${sceneName}» preparado.`);
       return true;
     } catch (err: any) {
-      showToast('error', 'No se preparó Preview', err.message);
+      showToast('error', 'Preview sin confirmar', err.message);
       setLiveFeedback(`Error de Preview: ${err.message}`);
       return false;
     } finally { sceneBusy.current = false; setScenePending(false); }
@@ -1106,8 +1151,13 @@ export default function App() {
   };
 
   return (
-    <div className="flex flex-col h-screen w-screen bg-[#090A0E] text-slate-100 overflow-hidden font-sans">
-      {/* Apple HIG Header Navigation */}
+    <div
+      className={`om05b-shell ${effectiveRailCollapsed ? 'compact-rail' : ''}`}
+      data-space={activeSpace}
+      data-density={effectiveDensity}
+    >
+      <style data-om05b-shell-v10="">{shellV10Css}</style>
+      {/* Studio Pro V10 Shell Navigation (Left Rail + Top Band) */}
       <Header
         activeSpace={activeSpace}
         onNavigate={setActiveSpace}
@@ -1117,10 +1167,16 @@ export default function App() {
         onOpenConnectionModal={() => setIsConnectionModalOpen(true)}
         onToggleVirtualCam={handleToggleVirtualCam}
         episodeNumber={episode.number}
+        episodeTitle={episode.title}
+        collapsed={effectiveRailCollapsed}
+        railForced={railForced}
+        onCollapse={handleToggleRail}
+        density={effectiveDensity}
+        onToggleDensity={handleToggleDensity}
       />
 
       {/* Main Workspace Frame */}
-      <div className="flex-1 flex overflow-hidden relative">
+      <div className="lab-workspace">
         <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs font-mono text-slate-400">Cargando espacio de producción…</div>}>
         {activeSpace === 'inicio' && (
           <MissionControlSpace
@@ -1130,6 +1186,7 @@ export default function App() {
             customComponents={publishedCustomComponents}
             countdown={countdown}
             components={publishedComponents}
+            productionProfile={productionProfile}
             onNavigate={setActiveSpace}
             onStartCountdown={handleStartCountdown}
             onPauseCountdown={handlePauseCountdown}
@@ -1213,6 +1270,7 @@ export default function App() {
 
         {activeSpace === 'content-studio' && (
           <ContentStudioSpace
+            countdown={countdown}
             components={components}
             customComponents={customComponents}
             onCreateCustom={handleCreateCustomComponent}
@@ -1220,9 +1278,10 @@ export default function App() {
             onUpdateComponent={handleUpdateComponent}
             saveStatus={componentSaveStatus}
             onRetrySave={() => {
+              const revision = componentRevision.current;
               setComponentSaveStatus('saving');
               void SharedStation.publish({draftComponents: componentsRef.current,draftCustomComponents:customRef.current})
-                .then(()=>setComponentSaveStatus('saved'))
+                .then(() => { if (revision === componentRevision.current) setComponentSaveStatus('saved'); })
                 .catch(err=>{setComponentSaveStatus('error');showToast('error','No se pudo guardar borrador',err.message);});
             }}
             publishedComponents={publishedComponents}
