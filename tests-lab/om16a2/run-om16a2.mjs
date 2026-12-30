@@ -1,19 +1,22 @@
 #!/usr/bin/env node
 /**
- * OBS MASTER V10 — OM-16A.3 Unified Characterization & Strict Regression Entrypoint.
+ * OBS MASTER V10 — OM-16B.1 Unified Characterization & Strict Regression Entrypoint.
  *
  * Modes:
  *   --mode=quick      Fast verification (OBS controls, 1 attempt H01-H03, 1 warmup + 2 runs M1-M4, 4s M1)
- *   --mode=integrity  Full H01-H03 suite (default 3 attempts per case) + Electron UI if available
- *   --mode=strict     Strict regression mode over H01-H03 (+ M4 linkage if requested); exits non-zero on
- *                     ANY violated mandatory property (1), harness/infra error (2), or incomplete evidence (3).
- *   --mode=perf       Full M1-M4 baseline (default 2 warmups discarded + 5 independent runs, 60s M1)
+ *   --mode=integrity  Full H01-H03 suite (or filtered via --suites=H02 / --cases=V-H02.1,V-H02.2)
+ *   --mode=strict     Strict regression mode over integrity suites; exits non-zero on ANY violated
+ *                     mandatory property (1), harness/infra error (2), or incomplete/zero evidence (3).
+ *   --mode=perf       M1-M4 baseline (ordinary perf exits 0; combining --mode=perf --strict-product
+ *                     with zero mandatory integrity checks returns exit 3 STRICT_INCOMPLETE_EVIDENCE).
  *   --mode=all        OBS controls + Electron UI (when available) + H01-H03 + M1-M4
  *
  * Options:
  *   --out=<dir>            Output directory for JSON results (MUST be outside git repository)
  *   --build-root=<dir>     Optional disposable compiled repo path (`dist/`, `desktop-app/compiled/`, Electron binary)
  *   --electron=auto|on|off Controls Electron UI execution (default: auto)
+ *   --suites=H01,H02,H03   Optional subset of integrity suites to run (default: H01,H02,H03)
+ *   --cases=V-H02.1,...    Optional subset of specific case IDs to evaluate (filters integrity cases)
  *   --scenarios=M1,M2..    Subset of M1..M4 for perf/all modes (default: M1,M2,M3,M4)
  *   --m1-variant=<v>       both | obs-connected | obs-disconnected (default: both)
  *   --attempts=<n>         Integrity attempts per case (default: 3; quick: 1)
@@ -21,13 +24,13 @@
  *   --runs=<n>             Benchmark independent runs (default: 5; quick: 2)
  *   --m1-seconds=<n>       M1 duration per cadence phase in seconds (default: 60; quick: 4)
  *   --m1-ui-seconds=<n>    Electron M1 UI sampling seconds per cell (default: 3)
- *   --strict-product       Enable strict exit codes on any mode (`1` violation, `3` incomplete)
+ *   --strict-product       Enable strict exit codes on any mode (`1` violation, `3` incomplete/zero checks)
  *
  * Exit codes (documented in statusModel.mjs):
- *   0 = OK (clean characterization, OR in strict mode ALL mandatory properties verified)
+ *   0 = OK (clean characterization/perf, OR in strict mode >=1 mandatory check AND ALL verified)
  *   1 = STRICT_PRODUCT_VIOLATION (one or more mandatory product properties failed)
  *   2 = HARNESS_OR_INFRA_ERROR (lab exception, simulator control failure, or fatal Electron driver error)
- *   3 = STRICT_INCOMPLETE_EVIDENCE (missing mandatory evidence: PENDING / INCONCLUSIVE / INFRA_BLOCKED)
+ *   3 = STRICT_INCOMPLETE_EVIDENCE (zero mandatory checks evaluated OR PENDING / INCONCLUSIVE / INFRA_BLOCKED)
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -60,6 +63,8 @@ function parseArgs(argv) {
     outDir: null,
     buildRoot: null,
     electron: 'auto',
+    suites: ['H01', 'H02', 'H03'],
+    cases: null,
     scenarios: ['M1', 'M2', 'M3', 'M4'],
     m1Variant: 'both',
     attempts: null,
@@ -75,6 +80,8 @@ function parseArgs(argv) {
     else if (raw.startsWith('--out=')) args.outDir = path.resolve(raw.slice('--out='.length));
     else if (raw.startsWith('--build-root=')) args.buildRoot = path.resolve(raw.slice('--build-root='.length));
     else if (raw.startsWith('--electron=')) args.electron = raw.slice('--electron='.length);
+    else if (raw.startsWith('--suites=')) args.suites = raw.slice('--suites='.length).split(',').map((s) => s.trim().toUpperCase()).filter(Boolean);
+    else if (raw.startsWith('--cases=')) args.cases = raw.slice('--cases='.length).split(',').map((s) => s.trim().toUpperCase()).filter(Boolean);
     else if (raw.startsWith('--scenarios=')) args.scenarios = raw.slice('--scenarios='.length).split(',').map((s) => s.trim().toUpperCase()).filter(Boolean);
     else if (raw.startsWith('--m1-variant=')) args.m1Variant = raw.slice('--m1-variant='.length);
     else if (raw.startsWith('--attempts=')) args.attempts = Number(raw.slice('--attempts='.length));
@@ -97,7 +104,7 @@ function parseArgs(argv) {
   args.warmups = args.warmups ?? (isQuick ? 1 : 2);
   args.runs = args.runs ?? (isQuick ? 2 : 5);
   args.m1Seconds = args.m1Seconds ?? (isQuick ? 4 : 60);
-  args.outDir = args.outDir ?? path.join(os.tmpdir(), `obs-master-om16a3-${Date.now()}`);
+  args.outDir = args.outDir ?? path.join(os.tmpdir(), `obs-master-om16b1-${Date.now()}`);
   return args;
 }
 
@@ -123,30 +130,33 @@ async function main() {
   const headSha = getGitHeadSha();
   const runIntegrity = ['quick', 'integrity', 'strict', 'all'].includes(args.mode);
   const runPerf = ['quick', 'perf', 'all'].includes(args.mode);
+  const needH01 = runIntegrity && args.suites.includes('H01') && (!args.cases || args.cases.some((c) => c.startsWith('V-H01')));
+  const needH02 = runIntegrity && args.suites.includes('H02') && (!args.cases || args.cases.some((c) => c.startsWith('V-H02')));
+  const needH03 = runIntegrity && args.suites.includes('H03') && (!args.cases || args.cases.some((c) => c.startsWith('V-H03')));
 
   console.log(
-    `[OM-16A.3] Inicio · mode=${args.mode} · strict=${args.strictProduct ? 'SI' : 'NO'} · seed=${args.seed} · node=${caps.nodeVersion} (esperado=${caps.expectedNodeVersion}) · gc=${caps.gcAvailable ? 'SI' : 'NO'} · electronUiCapable=${caps.canLaunchElectronUi ? 'SI' : 'NO'}`,
+    `[OM-16B.1 Lab] Inicio · mode=${args.mode} · strict=${args.strictProduct ? 'SI' : 'NO'} · seed=${args.seed} · node=${caps.nodeVersion} (esperado=${caps.expectedNodeVersion}) · gc=${caps.gcAvailable ? 'SI' : 'NO'} · electronUiCapable=${caps.canLaunchElectronUi ? 'SI' : 'NO'}`,
   );
 
-  // 1. Mandatory OBS Simulator & SSE positive/negative control gate (§09)
-  console.log('[OM-16A.3] Validando controles positivos y negativos del simulador OBS y canal SSE...');
+  // 1. Mandatory OBS Simulator & SSE positive/negative control gate
+  console.log('[OM-16B.1 Lab] Validando controles positivos y negativos del simulador OBS y canal SSE...');
   const obsControls = await runObsSimulatorControls({ seed: args.seed, buildRoot: args.buildRoot });
   if (!obsControls.allControlsPassed) {
-    console.error('[OM-16A.3] FALLO EN CONTROLES DEL SIMULADOR OBS/SSE — abortando confianza en evidencia de cero actividad.');
+    console.error('[OM-16B.1 Lab] FALLO EN CONTROLES DEL SIMULADOR OBS/SSE — abortando confianza en evidencia de cero actividad.');
   }
 
-  // 2. Optional / Automatic Electron UI execution (§08)
+  // 2. Optional / Automatic Electron UI execution (only when needed by selected suites/scenarios)
   let electronResults = null;
-  const shouldRunElectron = args.electron === 'on' || (args.electron === 'auto' && caps.canLaunchElectronUi);
+  const uiScenarios = [];
+  if (needH01) uiScenarios.push('H01.1', 'H01.2', 'H01.3', 'H01.4', 'H01.5');
+  if (runPerf) {
+    if (args.scenarios.includes('M1')) uiScenarios.push('M1');
+    if (args.scenarios.includes('M2')) uiScenarios.push('M2');
+    if (args.scenarios.includes('M3')) uiScenarios.push('M3');
+  }
+  const shouldRunElectron = uiScenarios.length > 0 && (args.electron === 'on' || (args.electron === 'auto' && caps.canLaunchElectronUi));
   if (shouldRunElectron) {
-    const uiScenarios = [];
-    if (runIntegrity) uiScenarios.push('H01.1', 'H01.2', 'H01.3', 'H01.4', 'H01.5');
-    if (runPerf) {
-      if (args.scenarios.includes('M1')) uiScenarios.push('M1');
-      if (args.scenarios.includes('M2')) uiScenarios.push('M2');
-      if (args.scenarios.includes('M3')) uiScenarios.push('M3');
-    }
-    console.log(`[OM-16A.3] Ejecutando Electron 45.8.1 sandboxed UI driver (${uiScenarios.join(',')})...`);
+    console.log(`[OM-16B.1 Lab] Ejecutando Electron sandboxed UI driver (${uiScenarios.join(',')})...`);
     electronResults = await runElectronUiSuite({
       buildRoot: args.buildRoot,
       seed: args.seed,
@@ -154,22 +164,24 @@ async function main() {
       m1UiSeconds: args.m1UiSeconds,
     });
     if (!electronResults.ok) {
-      console.error(`[OM-16A.3] Electron driver fallo/bloqueo: ${electronResults.blockedReason || JSON.stringify(electronResults.fatalError)}`);
+      console.error(`[OM-16B.1 Lab] Electron driver fallo/bloqueo: ${electronResults.blockedReason || JSON.stringify(electronResults.fatalError)}`);
     }
   } else {
     electronResults = {
       executed: false,
       ok: false,
-      blockedReason: args.electron === 'off'
-        ? 'Desactivado explícitamente mediante --electron=off.'
-        : 'Binario Electron / dist/ / pantalla gráfica no disponibles en este entorno.',
+      blockedReason: uiScenarios.length === 0
+        ? 'No aplica a los escenarios seleccionados (solo H02/M4).'
+        : args.electron === 'off'
+          ? 'Desactivado explícitamente mediante --electron=off.'
+          : 'Binario Electron / dist/ / pantalla gráfica no disponibles en este entorno.',
       cases: {},
     };
   }
 
   const report = {
     meta: {
-      phase: 'OM-16A.3',
+      phase: 'OM-16B.1',
       mode: args.mode,
       strictMode: args.strictProduct,
       seed: args.seed,
@@ -179,13 +191,14 @@ async function main() {
       exitCodesReference: EXIT_CODES,
       environment: {
         ...caps,
-        // Sanitize paths in report metadata
         distDirPath: caps.hasDistBuild ? '<build-root>/dist' : null,
         electronBinaryPath: caps.hasElectronBinary ? '<build-root>/desktop-app/node_modules/.bin/electron' : null,
         compiledEnginePath: caps.hasCompiledEngine ? '<build-root>/desktop-app/compiled/desktop-app/graphicsEngine.js' : null,
         sourceEnginePath: 'desktop-app/graphicsEngine.ts',
       },
       parameters: {
+        suites: args.suites,
+        cases: args.cases,
         scenarios: args.scenarios,
         m1Variant: args.m1Variant,
         attempts: args.attempts,
@@ -204,23 +217,33 @@ async function main() {
     summary: null,
   };
 
-  // 3. Integrity suites H01-H03
+  // 3. Integrity suites H01-H03 (filtered if requested)
   if (runIntegrity) {
-    console.log(`[OM-16A.3] Ejecutando suites H01–H03 (attempts=${args.attempts})...`);
-    const h01 = await runIntegrityH01({
+    console.log(`[OM-16B.1 Lab] Ejecutando integridad (suites=${args.suites.join(',')}, cases=${args.cases ? args.cases.join(',') : 'ALL'}, attempts=${args.attempts})...`);
+    const filterCases = (arr) => (!args.cases ? arr : arr.filter((c) => args.cases.includes(c.caseId.toUpperCase())));
+    const h01 = needH01 ? filterCases(await runIntegrityH01({
       attempts: args.attempts,
       seed: args.seed,
       buildRoot: args.buildRoot,
       electronResults: electronResults?.ok ? electronResults : null,
-    });
-    const h02 = await runIntegrityH02({ attempts: args.attempts, seed: args.seed, buildRoot: args.buildRoot });
-    const h03 = await runIntegrityH03({ attempts: args.attempts, seed: args.seed, buildRoot: args.buildRoot });
+    })) : [];
+    const h02 = needH02 ? filterCases(await runIntegrityH02({
+      attempts: args.attempts,
+      seed: args.seed,
+      buildRoot: args.buildRoot,
+      cases: args.cases,
+    })) : [];
+    const h03 = needH03 ? filterCases(await runIntegrityH03({
+      attempts: args.attempts,
+      seed: args.seed,
+      buildRoot: args.buildRoot,
+    })) : [];
     report.integrity = { H01: h01, H02: h02, H03: h03 };
   }
 
   // 4. Performance benchmarks M1-M4
   if (runPerf) {
-    console.log(`[OM-16A.3] Ejecutando M1–M4 (${args.scenarios.join(',')}, warmups=${args.warmups}, runs=${args.runs}, m1Seconds=${args.m1Seconds})...`);
+    console.log(`[OM-16B.1 Lab] Ejecutando M1–M4 (${args.scenarios.join(',')}, warmups=${args.warmups}, runs=${args.runs}, m1Seconds=${args.m1Seconds})...`);
     report.performance = await runPerfBenchmarks({
       warmups: args.warmups,
       runs: args.runs,
@@ -291,8 +314,7 @@ async function main() {
     strictMode: args.strictProduct,
   });
 
-  // If Electron was explicitly requested (--electron=on) or ran and crashed fatally, surface as harness error (exit 2)
-  if ((args.electron === 'on' && !electronResults?.ok) || (electronResults?.executed && !electronResults?.ok)) {
+  if ((args.electron === 'on' && uiScenarios.length > 0 && !electronResults?.ok) || (electronResults?.executed && !electronResults?.ok)) {
     report.summary.harnessErrors += 1;
     report.summary.infraErrors.push('ELECTRON_UI_DRIVER_FAILED');
     report.summary.exitCode = EXIT_CODES.HARNESS_OR_INFRA_ERROR;
@@ -304,7 +326,7 @@ async function main() {
   const outFile = path.join(args.outDir, 'om16a2-results.json');
   fs.writeFileSync(outFile, JSON.stringify(report, null, 2) + '\n', 'utf8');
 
-  console.log('\n=== RESUMEN OM-16A.3 ===');
+  console.log('\n=== RESUMEN DEL LABORATORIO ===');
   console.log(`JSON estructurado: ${outFile}`);
   console.log(`Controles OBS/SSE: ${obsControls.allControlsPassed ? 'VALIDADOS (5/5)' : 'FALLIDOS'}`);
   console.log(`Electron UI:       ${electronResults?.ok ? `EJECUTADO OK (Electron ${electronResults.electronVersion}, sandbox=${electronResults.securityAudit?.allWindowsSandboxed}, blockedForeign=${electronResults.securityAudit?.blockedConnections?.length})` : (electronResults?.blockedReason || 'FALLO')}`);
@@ -316,13 +338,15 @@ async function main() {
       }
     }
   }
-  console.log(`Resumen: verified=${report.summary.productVerified.length}, reproduced=${report.summary.productReproduced.length}, pending=${report.summary.productPending.length}, inconclusive=${report.summary.productInconclusive.length}, harnessErrors=${report.summary.harnessErrors}`);
-  console.log(`Exit code: ${report.summary.exitCode} — ${report.summary.exitCodeMeaning}`);
+  const b1 = report.summary.phaseVerdicts.OM16B1;
+  console.log(`Veredicto fase OM-16B.1 (H02.1+H02.2): ${b1.status} (approved=${b1.approved}, assertions=${b1.mandatoryAssertionsPassed}/${b1.mandatoryAssertionsTotal}) — ${b1.reason}`);
+  console.log(`Resumen global: mandatoryAssertions=${report.summary.mandatoryAssertionsPassed}/${report.summary.mandatoryAssertionsEvaluated}, verified=${report.summary.productVerified.length}, reproduced=${report.summary.productReproduced.length}, pending=${report.summary.productPending.length}, inconclusive=${report.summary.productInconclusive.length}, harnessErrors=${report.summary.harnessErrors}`);
+  console.log(`Exit code global: ${report.summary.exitCode} — ${report.summary.exitCodeMeaning}`);
 
   process.exit(report.summary.exitCode);
 }
 
 main().catch((err) => {
-  console.error('[OM-16A.3] ERROR TÉCNICO DEL LABORATORIO:', err);
+  console.error('[OM-16B.1 Lab] ERROR TÉCNICO DEL LABORATORIO:', err);
   process.exit(EXIT_CODES.HARNESS_OR_INFRA_ERROR);
 });

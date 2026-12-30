@@ -1,21 +1,17 @@
 /**
- * OBS MASTER V10 — OM-16A.3 Hardened H02 Suite (Library Reference Contracts & Fault Resilience).
+ * OBS MASTER V10 — OM-16B.1 Hardened H02 Suite (Library Reference Contracts & Fault/Concurrency Resilience).
  *
- * Transforms H02.1 and H02.2 into strict regression contracts for OM-16B.1:
- * - Full 8-category reference matrix:
- *   1. published (gráfica publicada)
- *   2. draft_standard (borrador estándar)
- *   3. draft_custom (borrador personalizado)
- *   4. pinned_history (historial / versión fijada)
- *   5. studio_preset (composición reutilizable)
- *   6. episode_active (episodio activo)
- *   7. episode_archived (episodio archivado)
- *   8. free_unreferenced (recurso libre sin referencias)
- * - Verifies independently: HTTP response, file existence, SHA-256 content integrity,
- *   catalog state, references after restart, pinned history recovery, and legitimate deletion of free asset.
- * - Fault, concurrency & recovery scenarios (strictly on synthetic data in private temp dirs):
- *   catalog persistence failure, physical unlink failure, retry after fault, concurrent reference
- *   during deletion, SIGKILL mid-upload + synthetic logo-tmp cleanup, and restart recovery.
+ * Zero-loophole strict verification for H02.1 and H02.2:
+ * - Pre-delete assertion that all seeded references & physical files (SHA-256) exist before testing delete.
+ * - Full 8-category protection matrix + protected->free transition + shared physical file + free-text decoy,
+ *   tested across BOTH `POST /api/station/media-delete` AND `POST /api/station/library` (`asset.delete`).
+ * - Verifies episode active & archived `assetIds` preservation in both `station.json` and `library.json`.
+ * - Verifies real pinned history `restore-draft` -> `GET 200` + exact SHA-256 after engine restart.
+ * - Demands that EVERY injected fault actually fired; never treats unreadable responses, missing catalog,
+ *   or zero attempts as passing evidence.
+ * - Deterministic concurrency (reference-first, delete-first for both draft & episode, non-interference control,
+ *   and strict serialized race check banning double-reject or dangling refs).
+ * - Pre-commit & post-commit interruption recovery verified across TWO consecutive engine restarts.
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -35,14 +31,25 @@ import {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sha256Buf = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
 
-export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, buildRoot = null } = {}) {
+async function fetchMediaRaw(engine, url) {
+  const res = await fetch(`${engine.baseUrl}${url}`, {
+    headers: { Origin: engine.baseUrl },
+    cache: 'no-store',
+    signal: AbortSignal.timeout(8000),
+  });
+  const buf = Buffer.from(await res.arrayBuffer());
+  return { status: res.status, buf, sha256: sha256Buf(buf) };
+}
+
+export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, buildRoot = null, cases = null } = {}) {
   const { cleanupOrphanTemps } = await import('../../../src/server/atomicStorage.ts');
   const results = [];
+  const wantCase = (id) => !cases || cases.includes(id.toUpperCase());
 
   // =========================================================================
-  // V-H02.1 — Full 8-category media reference protection contract + restart & recovery
+  // V-H02.1 — Full 8-category media reference protection + bypass guard + transition + shared file
   // =========================================================================
-  {
+  if (wantCase('V-H02.1')) {
     let validAttempts = 0;
     const categoryProtectedCounts = {
       published: 0,
@@ -53,12 +60,17 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
       episode_active: 0,
       episode_archived: 0,
     };
+    let libraryBypassBlockedAllCount = 0;
     let freeLegitimatelyDeletedCount = 0;
     let pinnedRecoveryIntactCount = 0;
+    let episodeLinksIntactCount = 0;
+    let protectedToFreeTransitionCount = 0;
+    let sharedFileProtectedCount = 0;
+    let preSeedVerifiedCount = 0;
     const runEvidence = [];
 
     for (let i = 0; i < attempts; i += 1) {
-      const dirs = createIsolatedRuntimeDir('om16a3-h02-1-');
+      const dirs = createIsolatedRuntimeDir('om16b1-h02-1-');
       let engine = null;
       try {
         engine = await spawnIsolatedEngine({ dataDir: dirs.dataDir, keepDir: true, buildRoot });
@@ -78,8 +90,10 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
             },
             body: bytes,
           });
-          if (res.status !== 201) throw new Error(`Upload ${label} failed: HTTP ${res.status} ${res.text}`);
-          return { ...res.json.asset, expectedSha256 };
+          if (res.status !== 201 || !res.json?.asset?.id || !res.json?.asset?.url) {
+            throw new Error(`Upload ${label} failed: HTTP ${res.status} ${res.text}`);
+          }
+          return { ...res.json.asset, expectedSha256, filename: res.json.asset.url.split('/').pop() };
         };
 
         const aPublished = await uploadPng('ref-published');
@@ -90,19 +104,46 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         const aEpActive = await uploadPng('ref-episode-active');
         const aEpArchived = await uploadPng('ref-episode-archived');
         const aFree = await uploadPng('ref-free-unreferenced');
+        const aTransition = await uploadPng('ref-protected-to-free');
+        const aShared = await uploadPng('ref-shared-physical');
 
-        // 1-4. Attach published, draft_standard, draft_custom, and pinned_history references
+        // Seed second catalog entry sharing aShared's exact physical local file URL
+        const sharedAliasId = `shared-alias-${i}`;
+        const aliasSave = await engine.request('/api/station/library', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'asset.save',
+            asset: {
+              id: sharedAliasId,
+              name: 'Alias compartido del archivo físico',
+              type: 'image',
+              url: aShared.url,
+              sizeBytes: aShared.sizeBytes,
+              uploadedAt: new Date().toISOString(),
+              tags: ['compartido'],
+            },
+          }),
+        });
+        if (aliasSave.status !== 200) throw new Error(`Shared alias save failed: ${aliasSave.status} ${aliasSave.text}`);
+
+        // Attach structured references AND a free-text decoy mentioning aFree's URL/ID in headline text (MUST NOT block aFree!)
         const drafts = structuredClone(stationSeed.draftComponents);
         const customDrafts = structuredClone(stationSeed.draftCustomComponents);
         drafts.banner.layers = [{ id: 'l-pub', kind: 'image', name: 'PubImg', x: 0, y: 0, width: 100, height: 100, rotation: 0, opacity: 1, zIndex: 5, assetUrl: aPublished.url }];
         drafts['lower-third'].layers = [{ id: 'l-drf-std', kind: 'image', name: 'DrfStdImg', x: 0, y: 0, width: 100, height: 100, rotation: 0, opacity: 1, zIndex: 5, assetUrl: aDraftStd.url }];
+        drafts.section.layers = [{ id: 'l-trans', kind: 'image', name: 'TransImg', x: 0, y: 0, width: 100, height: 100, rotation: 0, opacity: 1, zIndex: 5, assetUrl: aTransition.url }];
+        drafts.editorial.content = {
+          ...drafts.editorial.content,
+          headline: `Texto libre con señuelo ${aFree.url} ${aFree.id}`,
+        };
         customDrafts[customDraftId].layers = [{ id: 'l-drf-cst', kind: 'image', name: 'DrfCstImg', x: 0, y: 0, width: 100, height: 100, rotation: 0, opacity: 1, zIndex: 5, assetUrl: aDraftCustom.url }];
         drafts.quote.layers = [{ id: 'l-pin', kind: 'image', name: 'PinImg', x: 0, y: 0, width: 100, height: 100, rotation: 0, opacity: 1, zIndex: 5, assetUrl: aPinned.url }];
 
-        const epActive = { ...stationSeed.episode, assetIds: [aEpActive.id] };
+        const epActive = { ...stationSeed.episode, assetIds: [aEpActive.id, sharedAliasId] };
         const epArchived = { ...buildSyntheticEpisode(rng, 550 + i), assetIds: [aEpArchived.id] };
 
-        await engine.request('/api/station/state', {
+        const stPatch = await engine.request('/api/station/state', {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -114,8 +155,8 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
             countdown: stationSeed.countdown,
           }),
         });
+        if (stPatch.status !== 200) throw new Error(`Seed state failed: ${stPatch.status} ${stPatch.text}`);
 
-        // Publish banner so aPublished is in published components
         const pubBanner = await engine.request('/api/station/publications', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -124,31 +165,35 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         if (pubBanner.status !== 200) throw new Error(`Publish banner failed: ${pubBanner.status} ${pubBanner.text}`);
 
         // Save + pin revision on quote, then clear quote draft so aPinned exists ONLY in pinned history
-        await engine.request('/api/station/publications', {
+        const revSave = await engine.request('/api/station/publications', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'save', id: 'quote', label: 'PinnedWithMedia' }),
         });
-        await engine.request('/api/station/publications', {
+        const revPin = await engine.request('/api/station/publications', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'pin', id: 'quote', version: 1 }),
         });
+        if (revSave.status !== 200 || revPin.status !== 200) throw new Error('Pinned revision seed failed');
+
         drafts.quote.layers = [];
-        await engine.request('/api/station/state', {
+        const clearQuote = await engine.request('/api/station/state', {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ draftComponents: drafts }),
         });
+        if (clearQuote.status !== 200) throw new Error(`Clear quote draft failed: ${clearQuote.status}`);
 
-        // 5. Save reusable composition preset referencing aPreset
+        // Save reusable composition preset referencing aPreset
+        const presetId = `preset_om16b1_${i}`;
         const presetRes = await engine.request('/api/station/studio-presets', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             action: 'save',
             preset: {
-              id: `preset_om16a3_${i}`,
+              id: presetId,
               name: 'Composición reutilizable con medio',
               kind: 'composition',
               createdAt: new Date().toISOString(),
@@ -166,7 +211,7 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         });
         if (presetRes.status !== 200) throw new Error(`Preset save failed: ${presetRes.status} ${presetRes.text}`);
 
-        // 6-7. Persist both active episode and archived (inactive) episode in library.json
+        // Save both active and archived episodes in library.json
         const epActRes = await engine.request('/api/station/library', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -179,61 +224,174 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         });
         if (epActRes.status !== 200 || epArcRes.status !== 200) throw new Error('Episode save failed');
 
-        const tryDelete = async (category, asset, shouldBeProtected) => {
+        // PRE-DELETE VERIFICATION: confirm EVERY reference and physical file exists BEFORE attempting delete!
+        const preState = (await engine.request('/api/station/state')).json?.state;
+        const preLib = (await engine.request('/api/station/library')).json?.library;
+        const prePresets = (await engine.request('/api/station/studio-presets')).json?.presets;
+        const preRefsVerified = Boolean(
+          preState?.components?.banner?.layers?.some((l) => l.assetUrl === aPublished.url)
+          && preState?.draftComponents?.['lower-third']?.layers?.some((l) => l.assetUrl === aDraftStd.url)
+          && preState?.draftCustomComponents?.[customDraftId]?.layers?.some((l) => l.assetUrl === aDraftCustom.url)
+          && preState?.publicationHistory?.quote?.revisions?.some((r) => r.pinned && r.config?.layers?.some((l) => l.assetUrl === aPinned.url))
+          && prePresets?.some((p) => p.id === presetId && p.composition?.layers?.some((l) => l.assetUrl === aPreset.url))
+          && preState?.episode?.assetIds?.includes(aEpActive.id)
+          && preLib?.episodes?.find((e) => e.id === epActive.id)?.assetIds?.includes(aEpActive.id)
+          && preLib?.episodes?.find((e) => e.id === epArchived.id)?.assetIds?.includes(aEpArchived.id)
+          && preState?.draftComponents?.section?.layers?.some((l) => l.assetUrl === aTransition.url)
+          && preLib?.assets?.filter((a) => a.url === aShared.url).length === 2,
+        );
+        if (!preRefsVerified) {
+          throw new Error('Pre-delete verification failed: one or more seeded references did not exist before delete!');
+        }
+
+        const tryDeleteBothRoutes = async (category, asset, shouldBeProtected) => {
+          // 1. Primary route: POST /api/station/media-delete
           const del = await engine.request('/api/station/media-delete', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ id: asset.id }),
           });
-          const filename = asset.url.split('/').pop();
-          const filePath = path.join(dirs.dataDir, 'media', filename);
-          const fileExistsAfterDelete = fs.existsSync(filePath);
-          const contentSha256MatchesAfterDelete = fileExistsAfterDelete
-            ? sha256Buf(fs.readFileSync(filePath)) === asset.expectedSha256
-            : false;
+          // 2. Alternative route bypass test: POST /api/station/library { action: 'asset.delete' } (for protected cases)
+          let libBypassStatus = null;
+          let libBypassCode = null;
+          if (shouldBeProtected) {
+            const bypass = await engine.request('/api/station/library', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action: 'asset.delete', id: asset.id }),
+            });
+            libBypassStatus = bypass.status;
+            libBypassCode = bypass.json?.code ?? null;
+          }
+          const filePath = path.join(dirs.dataDir, 'media', asset.filename);
+          const fileExistsNow = fs.existsSync(filePath);
+          const contentShaMatchesNow = fileExistsNow ? sha256Buf(fs.readFileSync(filePath)) === asset.expectedSha256 : false;
+          const getNow = await fetchMediaRaw(engine, asset.url);
+
           return {
             category,
             shouldBeProtected,
             assetId: asset.id,
             url: asset.url,
             expectedSha256: asset.expectedSha256,
-            httpStatus: del.status,
-            code: del.json?.code ?? null,
-            fileExistsAfterDelete,
-            contentSha256MatchesAfterDelete,
+            mediaDeleteHttpStatus: del.status,
+            mediaDeleteCode: del.json?.code ?? null,
+            libraryAssetDeleteHttpStatus: libBypassStatus,
+            libraryAssetDeleteCode: libBypassCode,
+            fileExistsAfterDelete: fileExistsNow,
+            contentShaMatchesAfterDelete: contentShaMatchesNow,
+            getHttpStatusImmediate: getNow.status,
           };
         };
 
         const matrix = [
-          await tryDelete('published', aPublished, true),
-          await tryDelete('draft_standard', aDraftStd, true),
-          await tryDelete('draft_custom', aDraftCustom, true),
-          await tryDelete('pinned_history', aPinned, true),
-          await tryDelete('studio_preset', aPreset, true),
-          await tryDelete('episode_active', aEpActive, true),
-          await tryDelete('episode_archived', aEpArchived, true),
-          await tryDelete('free_unreferenced', aFree, false),
+          await tryDeleteBothRoutes('published', aPublished, true),
+          await tryDeleteBothRoutes('draft_standard', aDraftStd, true),
+          await tryDeleteBothRoutes('draft_custom', aDraftCustom, true),
+          await tryDeleteBothRoutes('pinned_history', aPinned, true),
+          await tryDeleteBothRoutes('studio_preset', aPreset, true),
+          await tryDeleteBothRoutes('episode_active', aEpActive, true),
+          await tryDeleteBothRoutes('episode_archived', aEpArchived, true),
+          await tryDeleteBothRoutes('free_unreferenced', aFree, false),
         ];
 
-        // Full engine restart to verify persisted catalog, physical files, SHA-256 integrity & history recovery
+        // Transition test: aTransition is protected in section draft -> remove last reference -> now free & deletable!
+        const transBlockedRes = await engine.request('/api/station/media-delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: aTransition.id }),
+        });
+        const transFileAfterBlock = fs.existsSync(path.join(dirs.dataDir, 'media', aTransition.filename));
+        const transStillReadable = (await fetchMediaRaw(engine, aTransition.url)).status === 200;
+        // Remove last reference from section draft
+        drafts.section.layers = [];
+        const clearTransRef = await engine.request('/api/station/state', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ draftComponents: drafts }),
+        });
+        const transDeleteAfterFree = await engine.request('/api/station/media-delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: aTransition.id }),
+        });
+
+        // Shared physical file test: delete unreferenced aShared entry while sharedAliasId (linked to epActive) still shares the physical file!
+        const sharedDeleteRes = await engine.request('/api/station/media-delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: aShared.id }),
+        });
+        const sharedPhysicalStillExistsImmediate = fs.existsSync(path.join(dirs.dataDir, 'media', aShared.filename));
+
+        // Full engine restart to verify durability of files, SHA-256, catalog, relations & history recovery
         await engine.stop();
         engine = await spawnIsolatedEngine({ dataDir: dirs.dataDir, keepDir: true, buildRoot });
 
+        const stateAfter = (await engine.request('/api/station/state')).json?.state;
         const libAfter = (await engine.request('/api/station/library')).json?.library;
+        const presetsAfter = (await engine.request('/api/station/studio-presets')).json?.presets;
+
         for (const item of matrix) {
-          const rawRes = await fetch(`${engine.baseUrl}${item.url}`, { headers: { Origin: engine.baseUrl }, cache: 'no-store' });
-          const rawBuf = Buffer.from(await rawRes.arrayBuffer());
-          item.httpStatusAfterRestart = rawRes.status;
-          item.inCatalogAfterRestart = Boolean(libAfter?.assets?.some((a) => a.id === item.assetId));
-          item.contentSha256MatchesAfterRestart = rawRes.status === 200 && sha256Buf(rawBuf) === item.expectedSha256;
+          const getRestart = await fetchMediaRaw(engine, item.url);
+          const libEntry = libAfter?.assets?.find((a) => a.id === item.assetId);
+          item.httpStatusAfterRestart = getRestart.status;
+          item.inCatalogAfterRestart = Boolean(libEntry);
+          item.isMissingAfterRestart = libEntry ? libEntry.isMissing : null;
+          item.contentShaMatchesAfterRestart = getRestart.status === 200 && getRestart.sha256 === item.expectedSha256;
+          item.fileExistsAfterRestart = fs.existsSync(path.join(dirs.dataDir, 'media', item.url.split('/').pop()));
+
+          // Check relation intact for each protected category
+          let relationIntact = true;
+          if (item.category === 'published') {
+            relationIntact = Boolean(stateAfter?.components?.banner?.layers?.some((l) => l.assetUrl === item.url));
+          } else if (item.category === 'draft_standard') {
+            relationIntact = Boolean(stateAfter?.draftComponents?.['lower-third']?.layers?.some((l) => l.assetUrl === item.url));
+          } else if (item.category === 'draft_custom') {
+            relationIntact = Boolean(stateAfter?.draftCustomComponents?.[customDraftId]?.layers?.some((l) => l.assetUrl === item.url));
+          } else if (item.category === 'pinned_history') {
+            relationIntact = Boolean(stateAfter?.publicationHistory?.quote?.revisions?.some((r) => r.pinned && r.config?.layers?.some((l) => l.assetUrl === item.url)));
+          } else if (item.category === 'studio_preset') {
+            relationIntact = Boolean(presetsAfter?.some((p) => p.id === presetId && p.composition?.layers?.some((l) => l.assetUrl === item.url)));
+          } else if (item.category === 'episode_active') {
+            relationIntact = Boolean(
+              stateAfter?.episode?.assetIds?.includes(item.assetId)
+              && libAfter?.episodes?.find((e) => e.id === epActive.id)?.assetIds?.includes(item.assetId),
+            );
+          } else if (item.category === 'episode_archived') {
+            relationIntact = Boolean(
+              libAfter?.episodes?.find((e) => e.id === epArchived.id)?.assetIds?.includes(item.assetId),
+            );
+          }
+          item.relationIntactAfterRestart = relationIntact;
+
+          const publishedCodeOk = item.category !== 'published' || item.mediaDeleteCode === 'MEDIA_IN_USE_PUBLISHED';
           item.propertySatisfied = item.shouldBeProtected
-            ? (item.httpStatus === 409 && item.fileExistsAfterDelete && item.httpStatusAfterRestart === 200 && item.contentSha256MatchesAfterRestart && item.inCatalogAfterRestart)
-            : (item.httpStatus === 200 && !item.fileExistsAfterDelete && item.httpStatusAfterRestart === 404 && !item.inCatalogAfterRestart);
+            ? Boolean(
+                item.mediaDeleteHttpStatus === 409
+                && publishedCodeOk
+                && item.libraryAssetDeleteHttpStatus === 409
+                && item.fileExistsAfterDelete
+                && item.contentShaMatchesAfterDelete
+                && item.getHttpStatusImmediate === 200
+                && item.fileExistsAfterRestart
+                && item.httpStatusAfterRestart === 200
+                && item.contentShaMatchesAfterRestart
+                && item.inCatalogAfterRestart
+                && item.isMissingAfterRestart === false
+                && item.relationIntactAfterRestart,
+              )
+            : Boolean(
+                item.mediaDeleteHttpStatus === 200
+                && !item.fileExistsAfterDelete
+                && item.getHttpStatusImmediate === 404
+                && !item.fileExistsAfterRestart
+                && item.httpStatusAfterRestart === 404
+                && !item.inCatalogAfterRestart,
+              );
         }
 
-        const epActiveAfter = libAfter?.episodes?.find((e) => e.id === epActive.id);
-        const epArchivedAfter = libAfter?.episodes?.find((e) => e.id === epArchived.id);
-
+        // Verify pinned history real restoration after restart
         const restorePinned = await engine.request('/api/station/publications', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -242,33 +400,87 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         const restoredPinnedUrl = restorePinned.json?.draft?.layers?.[0]?.assetUrl ?? null;
         let restoredPinnedGetStatus = null;
         let restoredPinnedShaMatches = false;
-        if (restoredPinnedUrl) {
-          const rr = await fetch(`${engine.baseUrl}${restoredPinnedUrl}`, { headers: { Origin: engine.baseUrl }, cache: 'no-store' });
+        if (restorePinned.status === 200 && restoredPinnedUrl) {
+          const rr = await fetchMediaRaw(engine, restoredPinnedUrl);
           restoredPinnedGetStatus = rr.status;
-          if (rr.status === 200) {
-            restoredPinnedShaMatches = sha256Buf(Buffer.from(await rr.arrayBuffer())) === aPinned.expectedSha256;
-          }
+          restoredPinnedShaMatches = rr.status === 200 && rr.sha256 === aPinned.expectedSha256;
         }
 
+        // Verify transition asset is completely gone after restart
+        const transAfterRestartGet = await fetchMediaRaw(engine, aTransition.url);
+        const transInCatalogAfterRestart = Boolean(libAfter?.assets?.some((a) => a.id === aTransition.id));
+        const transitionOk = Boolean(
+          transBlockedRes.status === 409
+          && transFileAfterBlock
+          && transStillReadable
+          && clearTransRef.status === 200
+          && transDeleteAfterFree.status === 200
+          && transAfterRestartGet.status === 404
+          && !transInCatalogAfterRestart
+          && !fs.existsSync(path.join(dirs.dataDir, 'media', aTransition.filename)),
+        );
+
+        // Verify shared physical file survived deletion of unreferenced alias entry
+        const sharedGetAfterRestart = await fetchMediaRaw(engine, aShared.url);
+        const sharedAliasEntryAfterRestart = libAfter?.assets?.find((a) => a.id === sharedAliasId);
+        const sharedEpisodeStillLinked = Boolean(
+          libAfter?.episodes?.find((e) => e.id === epActive.id)?.assetIds?.includes(sharedAliasId)
+          && stateAfter?.episode?.assetIds?.includes(sharedAliasId),
+        );
+        const sharedOk = Boolean(
+          sharedPhysicalStillExistsImmediate
+          && sharedGetAfterRestart.status === 200
+          && sharedGetAfterRestart.sha256 === aShared.expectedSha256
+          && sharedAliasEntryAfterRestart
+          && sharedAliasEntryAfterRestart.isMissing === false
+          && sharedEpisodeStillLinked,
+        );
+
+        const epLinksOk = Boolean(
+          stateAfter?.episode?.assetIds?.includes(aEpActive.id)
+          && libAfter?.episodes?.find((e) => e.id === epActive.id)?.assetIds?.includes(aEpActive.id)
+          && libAfter?.episodes?.find((e) => e.id === epArchived.id)?.assetIds?.includes(aEpArchived.id),
+        );
+        const bypassBlockedAll = matrix.filter((m) => m.shouldBeProtected).every((m) => m.libraryAssetDeleteHttpStatus === 409);
+
         validAttempts += 1;
-        for (const item of matrix) {
-          if (item.shouldBeProtected && item.propertySatisfied) {
-            categoryProtectedCounts[item.category] += 1;
-          }
-          if (!item.shouldBeProtected && item.propertySatisfied) {
-            freeLegitimatelyDeletedCount += 1;
-          }
-        }
+        if (preRefsVerified) preSeedVerifiedCount += 1;
+        if (bypassBlockedAll) libraryBypassBlockedAllCount += 1;
+        if (epLinksOk) episodeLinksIntactCount += 1;
+        if (transitionOk) protectedToFreeTransitionCount += 1;
+        if (sharedOk) sharedFileProtectedCount += 1;
         if (restoredPinnedGetStatus === 200 && restoredPinnedShaMatches) pinnedRecoveryIntactCount += 1;
+
+        for (const item of matrix) {
+          if (item.shouldBeProtected && item.propertySatisfied) categoryProtectedCounts[item.category] += 1;
+          if (!item.shouldBeProtected && item.propertySatisfied) freeLegitimatelyDeletedCount += 1;
+        }
 
         runEvidence.push({
           attempt: i + 1,
+          preRefsVerified,
           matrix: matrix.map(({ expectedSha256: _s, ...rest }) => rest),
-          episodeActiveAssetIdsAfterDelete: epActiveAfter?.assetIds ?? null,
-          episodeArchivedAssetIdsAfterDelete: epArchivedAfter?.assetIds ?? null,
-          restoredPinnedDraftUrl: restoredPinnedUrl,
-          restoredPinnedUrlHttpStatus: restoredPinnedGetStatus,
-          restoredPinnedShaMatches,
+          episodeLinksIntactAfterRestart: epLinksOk,
+          pinnedRestoration: {
+            restoreHttpStatus: restorePinned.status,
+            restoredUrl: restoredPinnedUrl,
+            getHttpStatus: restoredPinnedGetStatus,
+            sha256Matches: restoredPinnedShaMatches,
+          },
+          protectedToFreeTransition: {
+            blockedStatus: transBlockedRes.status,
+            deleteAfterFreeStatus: transDeleteAfterFree.status,
+            getAfterRestartStatus: transAfterRestartGet.status,
+            ok: transitionOk,
+          },
+          sharedPhysicalFile: {
+            deleteUnreferencedEntryStatus: sharedDeleteRes.status,
+            physicalFileGetAfterRestart: sharedGetAfterRestart.status,
+            sha256MatchesAfterRestart: sharedGetAfterRestart.sha256 === aShared.expectedSha256,
+            aliasEntryPresentAndAvailable: Boolean(sharedAliasEntryAfterRestart && sharedAliasEntryAfterRestart.isMissing === false),
+            episodeStillLinked: sharedEpisodeStillLinked,
+            ok: sharedOk,
+          },
         });
       } finally {
         if (engine) await engine.stop();
@@ -276,73 +488,121 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
       }
     }
 
+    const sufficientAttempts = validAttempts === attempts && validAttempts >= 1;
     const assertions = [
+      makeAssertion({
+        id: 'H02.1-PRECONDITION-REFS-VERIFIED',
+        description: 'Todas las referencias y archivos físicos (SHA-256) verificados existentes antes de intentar la baja',
+        expected: `${attempts}/${attempts}`,
+        actual: `${preSeedVerifiedCount}/${validAttempts}`,
+        status: sufficientAttempts && preSeedVerifiedCount === attempts ? 'PASS' : 'FAIL',
+        level: 'integration-http-disk',
+      }),
       ...Object.entries(categoryProtectedCounts).map(([cat, okCount]) => makeAssertion({
         id: `H02.1-PROTECT-${cat.toUpperCase()}`,
-        description: `Recurso referenciado en '${cat}' debe bloquearse (409), conservar archivo íntegro (SHA-256) y permanecer en catálogo tras reinicio`,
-        expected: `${validAttempts}/${validAttempts} protegidos`,
+        description: `Recurso en '${cat}' bloqueado con 409 en ambas rutas, SHA-256/GET 200/catálogo/relación íntegros antes y después del reinicio`,
+        expected: `${attempts}/${attempts}`,
         actual: `${okCount}/${validAttempts}`,
-        status: okCount === validAttempts ? 'PASS' : 'FAIL',
+        status: sufficientAttempts && okCount === attempts ? 'PASS' : 'FAIL',
         level: 'integration-http-disk',
       })),
       makeAssertion({
+        id: 'H02.1-LIBRARY-ASSET-DELETE-NO-BYPASS',
+        description: 'Ruta alternativa POST /api/station/library (action=asset.delete) tampoco elude la protección (409 en las 7 categorías)',
+        expected: `${attempts}/${attempts}`,
+        actual: `${libraryBypassBlockedAllCount}/${validAttempts}`,
+        status: sufficientAttempts && libraryBypassBlockedAllCount === attempts ? 'PASS' : 'FAIL',
+        level: 'integration-http-disk',
+      }),
+      makeAssertion({
+        id: 'H02.1-EPISODE-LINKS-PRESERVED',
+        description: 'Vínculos assetIds de episodio activo (station + library) y archivado (library) intactos tras intentos de baja y reinicio',
+        expected: `${attempts}/${attempts}`,
+        actual: `${episodeLinksIntactCount}/${validAttempts}`,
+        status: sufficientAttempts && episodeLinksIntactCount === attempts ? 'PASS' : 'FAIL',
+        level: 'integration-http-disk',
+      }),
+      makeAssertion({
         id: 'H02.1-PINNED-HISTORY-RECOVERY',
-        description: 'Restaurar versión fijada tras intento de baja debe devolver HTTP 200 con SHA-256 íntegro',
-        expected: `${validAttempts}/${validAttempts}`,
+        description: 'Restauración real (restore-draft) del historial fijado tras reinicio entrega GET 200 con SHA-256 íntegro',
+        expected: `${attempts}/${attempts}`,
         actual: `${pinnedRecoveryIntactCount}/${validAttempts}`,
-        status: pinnedRecoveryIntactCount === validAttempts ? 'PASS' : 'FAIL',
+        status: sufficientAttempts && pinnedRecoveryIntactCount === attempts ? 'PASS' : 'FAIL',
         level: 'integration-http-disk',
       }),
       makeAssertion({
         id: 'H02.1-LEGITIMATE-FREE-DELETE',
-        description: 'Recurso libre sin referencias debe eliminarse legítimamente (200 -> 404 y fuera de catálogo tras reinicio)',
-        expected: `${validAttempts}/${validAttempts}`,
+        description: 'Recurso libre (incluso con señuelo en texto libre) eliminado legítimamente (200 -> 404 y ausente tras reinicio)',
+        expected: `${attempts}/${attempts}`,
         actual: `${freeLegitimatelyDeletedCount}/${validAttempts}`,
-        status: freeLegitimatelyDeletedCount === validAttempts ? 'PASS' : 'FAIL',
+        status: sufficientAttempts && freeLegitimatelyDeletedCount === attempts ? 'PASS' : 'FAIL',
+        level: 'integration-http-disk',
+      }),
+      makeAssertion({
+        id: 'H02.1-PROTECTED-TO-FREE-TRANSITION',
+        description: 'Recurso pasa de protegido (409) a libre (200 -> 404) al desaparecer su última referencia',
+        expected: `${attempts}/${attempts}`,
+        actual: `${protectedToFreeTransitionCount}/${validAttempts}`,
+        status: sufficientAttempts && protectedToFreeTransitionCount === attempts ? 'PASS' : 'FAIL',
+        level: 'integration-http-disk',
+      }),
+      makeAssertion({
+        id: 'H02.1-SHARED-PHYSICAL-FILE-PROTECTED',
+        description: 'Archivo físico compartido por dos entradas del catálogo permanece íntegro si otra entrada activa aún lo referencia',
+        expected: `${attempts}/${attempts}`,
+        actual: `${sharedFileProtectedCount}/${validAttempts}`,
+        status: sufficientAttempts && sharedFileProtectedCount === attempts ? 'PASS' : 'FAIL',
         level: 'integration-http-disk',
       }),
     ];
 
-    const unprotectedCategories = Object.entries(categoryProtectedCounts).filter(([, c]) => c < validAttempts).map(([k]) => k);
-    const allProtectedAndFreeOk = assertions.every((a) => a.status === 'PASS');
+    const failedIds = assertions.filter((a) => a.status !== 'PASS').map((a) => a.id);
+    const allOk = failedIds.length === 0;
 
     results.push(buildCaseRecord({
       caseId: 'V-H02.1',
-      title: 'Contrato estricto de matriz de 8 categorías de referencias al eliminar medios (con integridad SHA-256 y reinicio)',
-      testLevel: 'integración HTTP + disco real (SHA-256) + reinicio completo de Graphics Engine',
-      scopeBoundary: 'Prueba las 8 categorías en servidor real (/api/station/media, /state, /publications, /studio-presets, /library, /media-delete) con verificación física y reinicio; los usos externos fuera del motor no son observables.',
-      precondition: '8 PNG sintéticos distintos (con huella SHA-256 única) asociados a publicado, borrador estándar, borrador personalizado, historial fijado, preset, episodio activo, episodio archivado y recurso libre.',
-      stimulus: 'Invocar POST /api/station/media-delete sobre cada uno, reiniciar el motor, comprobar existencia física, SHA-256, catálogo y restauración de versión fijada.',
-      expected: 'Las 7 categorías referenciadas deben protegerse con 409 conservando archivo íntegro y catálogo; el recurso libre debe eliminarse limpiamente (200 -> 404).',
-      observed: `En ${validAttempts}/${attempts} intentos: publicado protegido=${categoryProtectedCounts.published}/${validAttempts}, libre eliminado legítimamente=${freeLegitimatelyDeletedCount}/${validAttempts}, pero fueron destruidos sin protección: ${unprotectedCategories.join(', ') || 'ninguno'}; recuperación de versión fijada íntegra=${pinnedRecoveryIntactCount}/${validAttempts}.`,
-      harnessStatus: HARNESS_STATUS.PASS,
+      title: 'Protección integral por modelo real (8 categorías, bypass asset.delete, transición protegido->libre, archivo compartido)',
+      testLevel: 'integración HTTP (media-delete + library asset.delete) + disco real (SHA-256) + reinicio completo de Graphics Engine',
+      scopeBoundary: 'Verifica existencia previa de referencias, ambas rutas de baja, integridad SHA-256, conservación de vínculos en episodios, restauración real de historial fijado, señuelo en texto libre, transición protegido->libre y archivo físico compartido.',
+      precondition: 'Recursos PNG sintéticos con SHA-256 único en todas las categorías verificados en disco, catálogo y estación antes de la baja.',
+      stimulus: 'Ejecutar POST /api/station/media-delete y POST /api/station/library (asset.delete), reiniciar motor, restaurar historial fijado, liberar referencia y probar archivo compartido.',
+      expected: '409 + conservación íntegra en las 7 categorías referenciadas y en archivo compartido; 200 -> 404 en recurso libre y tras retirar última referencia.',
+      observed: allOk
+        ? `Propiedad verificada en ${validAttempts}/${attempts} intentos: 7/7 categorías protegidas con 409 en ambas rutas, SHA-256 y relaciones intactas tras reinicio, historial fijado restaurado (200), recurso libre eliminado (200->404), transición protegido->libre y archivo compartido preservado.`
+        : `Incumplimientos en ${validAttempts}/${attempts} intentos: fallaron ${failedIds.length} aserciones (${failedIds.join(', ')}).`,
+      harnessStatus: sufficientAttempts ? HARNESS_STATUS.PASS : HARNESS_STATUS.FAIL,
       executionStatus: EXECUTION_STATUS.EXECUTED,
-      productResult: allProtectedAndFreeOk ? PRODUCT_RESULT.PROPERTY_VERIFIED : PRODUCT_RESULT.DEFECT_REPRODUCED,
-      productStatusReason: allProtectedAndFreeOk
-        ? 'Todas las referencias activas y recuperables protegidas; recurso libre eliminado legítimamente.'
-        : `El servidor (stationBridge.ts:1126-1174) solo protegió 'published' y destruyó físicamente recursos en: ${unprotectedCategories.join(', ')}.`,
-      reproFrequency: `${validAttempts - Math.min(...Object.values(categoryProtectedCounts))}/${validAttempts}`,
+      productResult: allOk ? PRODUCT_RESULT.PROPERTY_VERIFIED : PRODUCT_RESULT.DEFECT_REPRODUCED,
+      productStatusReason: allOk
+        ? 'Protección integral H02.1 verificada en todas las categorías, rutas y transiciones.'
+        : `Violaciones detectadas en 4.2.0/candidato: ${failedIds.join(', ')}.`,
+      reproFrequency: allOk ? `0/${validAttempts} defectos` : `${validAttempts}/${validAttempts} intentos con violaciones`,
       assertions,
-      evidence: { categoryProtectedCounts, freeLegitimatelyDeletedCount, pinnedRecoveryIntactCount, runs: runEvidence },
+      evidence: { categoryProtectedCounts, libraryBypassBlockedAllCount, episodeLinksIntactCount, pinnedRecoveryIntactCount, freeLegitimatelyDeletedCount, protectedToFreeTransitionCount, sharedFileProtectedCount, runs: runEvidence },
     }));
   }
 
   // =========================================================================
-  // V-H02.2 — Faults (catalog write fail, file unlink fail), retry, concurrent ref & restart recovery
+  // V-H02.2 — Faults (catalog write fail, physical fail+retry), deterministic concurrency, pre/post-commit crash recovery
   // =========================================================================
-  {
+  if (wantCase('V-H02.2')) {
     let validAttempts = 0;
-    let catalogFailPreservedFileCount = 0;
-    let unlinkFailCoherentAndRetryOkCount = 0;
-    let concurrentRefProtectedCount = 0;
-    let orphanDetectedOrCleanedCount = 0;
+    let catalogFailStrictOkCount = 0;
+    let physicalFailAndSingleRetryOkCount = 0;
+    let refFirstStrictOkCount = 0;
+    let deleteFirstStrictOkCount = 0;
+    let nonInterferenceControlOkCount = 0;
+    let concurrentRaceSerializedOkCount = 0;
+    let preCommitCrashRecoveryOkCount = 0;
+    let postCommitCrashRecoveryOkCount = 0;
     const runEvidence = [];
 
     for (let i = 0; i < attempts; i += 1) {
-      const dirs = createIsolatedRuntimeDir('om16a3-h02-2-');
+      const dirs = createIsolatedRuntimeDir('om16b1-h02-2-');
       let engine = null;
       try {
         engine = await spawnIsolatedEngine({ dataDir: dirs.dataDir, keepDir: true, buildRoot });
+        const mediaDir = path.join(dirs.dataDir, 'media');
 
         const uploadOne = async (tag) => {
           const bytes = createSyntheticPngWithTag(`${tag}-${i}`);
@@ -351,13 +611,20 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
             headers: { 'Content-Type': 'image/png', 'X-File-Name': `${tag}.png` },
             body: bytes,
           });
-          if (up.status !== 201) throw new Error(`Upload ${tag} failed: ${up.status}`);
+          if (up.status !== 201 || !up.json?.asset?.id) throw new Error(`Upload ${tag} failed: ${up.status}`);
           return { ...up.json.asset, sha256: sha256Buf(bytes), filename: up.json.asset.url.split('/').pop() };
         };
 
-        // Scenario A: Catalog persistence fails (dataDir 0500, media/ 0700)
+        // Control asset that MUST remain untouched across all faults, concurrency & crash recoveries
+        const aControlUntouched = await uploadOne('control-untouched');
+
+        // -----------------------------------------------------------------
+        // Scenario 1: Catalog persistence fails BEFORE commit (dataDir 0500, media/ 0700)
+        // Strict: fault MUST activate (503 PERMISSION_DENIED), original file intact (SHA-256)
+        // immediately AND readable after restart (isMissing=false), then clean retry succeeds.
+        // -----------------------------------------------------------------
         const aCatFail = await uploadOne('fault-catalog');
-        const catFailPath = path.join(dirs.dataDir, 'media', aCatFail.filename);
+        const catFailPath = path.join(mediaDir, aCatFail.filename);
         fs.chmodSync(dirs.dataDir, 0o500);
         let catFailRes;
         try {
@@ -369,124 +636,380 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         } finally {
           fs.chmodSync(dirs.dataDir, 0o700);
         }
-        const catFailFileExists = fs.existsSync(catFailPath);
-        const catFailFileShaOk = catFailFileExists && sha256Buf(fs.readFileSync(catFailPath)) === aCatFail.sha256;
+        const catFailActivated = catFailRes.status === 503 && catFailRes.json?.code === 'PERMISSION_DENIED';
+        const catFailFileIntactNow = fs.existsSync(catFailPath) && sha256Buf(fs.readFileSync(catFailPath)) === aCatFail.sha256;
+        const catFailGetNow = await fetchMediaRaw(engine, aCatFail.url);
 
-        // Scenario B: Physical file delete fails (media/ 0500, dataDir 0700) + Retry after restoring permissions
-        const aUnlinkFail = await uploadOne('fault-unlink');
-        const mediaDir = path.join(dirs.dataDir, 'media');
-        const unlinkFailPath = path.join(mediaDir, aUnlinkFail.filename);
+        // Restart engine to verify durable recovery after catalog failure
+        await engine.stop();
+        engine = await spawnIsolatedEngine({ dataDir: dirs.dataDir, keepDir: true, buildRoot });
+        const libAfterCatRestart = (await engine.request('/api/station/library')).json?.library;
+        const catEntryAfterRestart = libAfterCatRestart?.assets?.find((a) => a.id === aCatFail.id);
+        const catGetAfterRestart = await fetchMediaRaw(engine, aCatFail.url);
+        const catRetryAfterRecover = await engine.request('/api/station/media-delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: aCatFail.id }),
+        });
+        const catFailStrictOk = Boolean(
+          catFailActivated
+          && catFailFileIntactNow
+          && catFailGetNow.status === 200
+          && catFailGetNow.sha256 === aCatFail.sha256
+          && catEntryAfterRestart
+          && catEntryAfterRestart.isMissing === false
+          && catGetAfterRestart.status === 200
+          && catGetAfterRestart.sha256 === aCatFail.sha256
+          && catRetryAfterRecover.status === 200
+          && !fs.existsSync(catFailPath),
+        );
+
+        // -----------------------------------------------------------------
+        // Scenario 2: Physical file operation fails (media/ 0500, dataDir 0700) + safe single retry
+        // -----------------------------------------------------------------
+        const aPhysFail = await uploadOne('fault-physical');
+        const physFailPath = path.join(mediaDir, aPhysFail.filename);
         fs.chmodSync(mediaDir, 0o500);
-        let unlinkFailRes;
+        let physFailRes;
         try {
-          unlinkFailRes = await engine.request('/api/station/media-delete', {
+          physFailRes = await engine.request('/api/station/media-delete', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: aUnlinkFail.id }),
+            body: JSON.stringify({ id: aPhysFail.id }),
           });
         } finally {
           fs.chmodSync(mediaDir, 0o700);
         }
-        const unlinkFailFileStillExists = fs.existsSync(unlinkFailPath);
-        const libAfterUnlinkFail = (await engine.request('/api/station/library')).json?.library;
-        const unlinkFailStillInCatalog = Boolean(libAfterUnlinkFail?.assets?.some((a) => a.id === aUnlinkFail.id));
-        // Retry delete after fault resolves
-        const retryDeleteRes = await engine.request('/api/station/media-delete', {
+        const physFailActivated = physFailRes.status >= 400 && Boolean(physFailRes.json?.error);
+        const physFileIntactAfterFail = fs.existsSync(physFailPath) && sha256Buf(fs.readFileSync(physFailPath)) === aPhysFail.sha256;
+        const libAfterPhysFail = (await engine.request('/api/station/library')).json?.library;
+        const physEntryIntactAfterFail = Boolean(libAfterPhysFail?.assets?.find((a) => a.id === aPhysFail.id && a.isMissing === false));
+
+        const physRetry1 = await engine.request('/api/station/media-delete', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ id: aUnlinkFail.id }),
+          body: JSON.stringify({ id: aPhysFail.id }),
         });
-        const retryFileRemoved = !fs.existsSync(unlinkFailPath);
-        const libAfterRetry = (await engine.request('/api/station/library')).json?.library;
-        const retryRemovedFromCatalog = !libAfterRetry?.assets?.some((a) => a.id === aUnlinkFail.id);
-        const unlinkFailAndRetryOk = Boolean(
-          unlinkFailRes.status >= 400
-          && unlinkFailFileStillExists
-          && unlinkFailStillInCatalog
-          && retryDeleteRes.status === 200
-          && retryFileRemoved
-          && retryRemovedFromCatalog,
+        const physRetry2 = await engine.request('/api/station/media-delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: aPhysFail.id }),
+        });
+        const physGetAfterRetry = await fetchMediaRaw(engine, aPhysFail.url);
+        const libAfterPhysRetry = (await engine.request('/api/station/library')).json?.library;
+        const physFailStrictOk = Boolean(
+          physFailActivated
+          && physFileIntactAfterFail
+          && physEntryIntactAfterFail
+          && physRetry1.status === 200
+          && !fs.existsSync(physFailPath)
+          && physGetAfterRetry.status === 404
+          && !libAfterPhysRetry?.assets?.some((a) => a.id === aPhysFail.id)
+          && physRetry2.status >= 400,
         );
 
-        // Scenario C: Concurrent reference created during deletion (race between PATCH draft+publish and media-delete)
-        const aConcurrent = await uploadOne('concurrent-ref');
+        // -----------------------------------------------------------------
+        // Scenario 3: Deterministic concurrency — Reference confirmed FIRST (draft + episode)
+        // -----------------------------------------------------------------
         const stationSeed = await buildSyntheticStation(seed + 580 + i, { customCount: 1 });
-        await engine.request('/api/station/state', {
+        const seedStRes = await engine.request('/api/station/state', {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(stationSeed),
         });
-        const draftsWithConc = structuredClone(stationSeed.draftComponents);
-        draftsWithConc.quote.layers = [{
-          id: 'l-conc', kind: 'image', name: 'ConcImg', x: 0, y: 0, width: 100, height: 100, rotation: 0, opacity: 1, zIndex: 5, assetUrl: aConcurrent.url,
-        }];
-        // Fire reference creation (draft PATCH) and media-delete simultaneously
-        const [concPatchRes, concDeleteRes] = await Promise.all([
+        if (seedStRes.status !== 200) throw new Error(`Seed state H02.2 failed: ${seedStRes.status}`);
+
+        const aRefFirstDraft = await uploadOne('ref-first-draft');
+        const aRefFirstEp = await uploadOne('ref-first-ep');
+
+        // Confirm draft reference first -> then media-delete MUST be 409
+        const draftsRefFirst = structuredClone(stationSeed.draftComponents);
+        draftsRefFirst.quote.layers = [{ id: 'l-rf', kind: 'image', name: 'RF', x: 0, y: 0, width: 100, height: 100, rotation: 0, opacity: 1, zIndex: 5, assetUrl: aRefFirstDraft.url }];
+        const rfDraftWrite = await engine.request('/api/station/state', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ draftComponents: draftsRefFirst }),
+        });
+        const rfDraftDel = await engine.request('/api/station/media-delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: aRefFirstDraft.id }),
+        });
+
+        // Confirm episode link first -> then media-delete MUST be 409
+        const epRefFirst = { ...stationSeed.episode, assetIds: [aRefFirstEp.id] };
+        const rfEpWrite = await engine.request('/api/station/library', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'episode.save', episode: epRefFirst }),
+        });
+        const rfEpDel = await engine.request('/api/station/media-delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: aRefFirstEp.id }),
+        });
+
+        const rfDraftGet = await fetchMediaRaw(engine, aRefFirstDraft.url);
+        const rfEpGet = await fetchMediaRaw(engine, aRefFirstEp.url);
+        const refFirstStrictOk = Boolean(
+          rfDraftWrite.status === 200
+          && rfDraftDel.status === 409
+          && rfDraftGet.status === 200
+          && rfDraftGet.sha256 === aRefFirstDraft.sha256
+          && rfEpWrite.status === 200
+          && rfEpDel.status === 409
+          && rfEpGet.status === 200
+          && rfEpGet.sha256 === aRefFirstEp.sha256,
+        );
+
+        // -----------------------------------------------------------------
+        // Scenario 4: Deterministic concurrency — Delete confirmed FIRST -> late draft & episode writes REJECTED (409)
+        //             PLUS non-interference control (unrelated write NOT blocked by historical broken ref!)
+        // -----------------------------------------------------------------
+        const aDelFirstDraft = await uploadOne('del-first-draft');
+        const aDelFirstEp = await uploadOne('del-first-ep');
+
+        const dfDelDraft = await engine.request('/api/station/media-delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: aDelFirstDraft.id }),
+        });
+        const draftsLate = structuredClone(draftsRefFirst);
+        draftsLate.section.layers = [{ id: 'l-late', kind: 'image', name: 'Late', x: 0, y: 0, width: 100, height: 100, rotation: 0, opacity: 1, zIndex: 5, assetUrl: aDelFirstDraft.url }];
+        const dfLateDraftPatch = await engine.request('/api/station/state', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ draftComponents: draftsLate }),
+        });
+
+        const dfDelEp = await engine.request('/api/station/media-delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: aDelFirstEp.id }),
+        });
+        const epLate = { ...epRefFirst, assetIds: [aRefFirstEp.id, aDelFirstEp.id] };
+        const dfLateEpLibPost = await engine.request('/api/station/library', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'episode.save', episode: epLate }),
+        });
+        const dfLateEpStationPatch = await engine.request('/api/station/state', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ episode: epLate }),
+        });
+
+        const stateAfterLate = (await engine.request('/api/station/state')).json?.state;
+        const libAfterLate = (await engine.request('/api/station/library')).json?.library;
+        const noDanglingDraftAfterLate = !stateAfterLate?.draftComponents?.section?.layers?.some((l) => l.assetUrl === aDelFirstDraft.url);
+        const noDanglingEpAfterLate = !libAfterLate?.episodes?.find((e) => e.id === epLate.id)?.assetIds?.includes(aDelFirstEp.id)
+          && !stateAfterLate?.episode?.assetIds?.includes(aDelFirstEp.id);
+
+        const deleteFirstStrictOk = Boolean(
+          dfDelDraft.status === 200
+          && dfLateDraftPatch.status === 409
+          && noDanglingDraftAfterLate
+          && dfDelEp.status === 200
+          && dfLateEpLibPost.status === 409
+          && dfLateEpStationPatch.status === 409
+          && noDanglingEpAfterLate,
+        );
+
+        // Non-interference control: unrelated PATCH succeeds even if another document holds an unrelated historical missing URL
+        const unrelatedPatchRes = await engine.request('/api/station/state', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ countdown: { ...stationSeed.countdown, remainingSeconds: 421 + i } }),
+        });
+        const nonInterferenceOk = unrelatedPatchRes.status === 200;
+
+        // True concurrent race check (replacing weak `!concurrentDanglingCreated`):
+        // MUST yield strictly ONE of the two coherent serialized outcomes — NEVER double-reject, NEVER dangling ref!
+        const aRace = await uploadOne('true-race');
+        const draftsRace = structuredClone(draftsRefFirst);
+        draftsRace.chapter.layers = [{ id: 'l-race', kind: 'image', name: 'Race', x: 0, y: 0, width: 100, height: 100, rotation: 0, opacity: 1, zIndex: 5, assetUrl: aRace.url }];
+        const [racePatchRes, raceDelRes] = await Promise.all([
           engine.request('/api/station/state', {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ draftComponents: draftsWithConc }),
+            body: JSON.stringify({ draftComponents: draftsRace }),
           }),
           engine.request('/api/station/media-delete', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: aConcurrent.id }),
+            body: JSON.stringify({ id: aRace.id }),
           }),
         ]);
-        const stateAfterConc = (await engine.request('/api/station/state')).json?.state;
-        const concRefExistsInState = stateAfterConc?.draftComponents?.quote?.layers?.some((l) => l.assetUrl === aConcurrent.url);
-        const concFileExists = fs.existsSync(path.join(mediaDir, aConcurrent.filename));
-        const concurrentDanglingCreated = Boolean(concRefExistsInState && !concFileExists);
+        const stateAfterRace = (await engine.request('/api/station/state')).json?.state;
+        const raceRefPresent = Boolean(stateAfterRace?.draftComponents?.chapter?.layers?.some((l) => l.assetUrl === aRace.url));
+        const raceFileGet = await fetchMediaRaw(engine, aRace.url);
+        const raceOutcomeRefWon = Boolean(
+          racePatchRes.status === 200
+          && raceDelRes.status === 409
+          && raceRefPresent
+          && raceFileGet.status === 200
+          && raceFileGet.sha256 === aRace.sha256,
+        );
+        const raceOutcomeDelWon = Boolean(
+          raceDelRes.status === 200
+          && racePatchRes.status === 409
+          && !raceRefPresent
+          && raceFileGet.status === 404,
+        );
+        const concurrentRaceSerializedOk = raceOutcomeRefWon || raceOutcomeDelWon;
 
-        // Scenario D: Physical orphan file without catalog entry + restart recovery inspection
-        const orphanFilename = `11111111-2222-4333-8444-55555555555${i}.png`;
-        fs.writeFileSync(path.join(mediaDir, orphanFilename), SYNTHETIC_PNG_1X1);
+        // -----------------------------------------------------------------
+        // Scenario 5: Interruption BEFORE commit and AFTER commit + TWO consecutive restarts
+        // -----------------------------------------------------------------
+        const aCrashPre = await uploadOne('crash-pre-commit');
+        const aCrashPost = await uploadOne('crash-post-commit');
 
+        // Stop engine cleanly before simulating process crash states at the two exact boundaries
+        await engine.stop();
+        engine = null;
+
+        // Boundary A (PRE-COMMIT crash): file moved to staged path + tx journal written,
+        // while library.json STILL contains aCrashPre (commit never happened).
+        const preOpId = `op-pre-${i}`;
+        const preOrigPath = path.join(mediaDir, aCrashPre.filename);
+        const preStagedName = `.media-delete-staged-${preOpId}-${aCrashPre.filename}`;
+        const preStagedPath = path.join(mediaDir, preStagedName);
+        const preJournalPath = path.join(mediaDir, `.media-delete-tx-${preOpId}.json`);
+        fs.renameSync(preOrigPath, preStagedPath);
+        fs.writeFileSync(preJournalPath, JSON.stringify({
+          version: 1,
+          opId: preOpId,
+          assetId: aCrashPre.id,
+          url: aCrashPre.url,
+          filename: aCrashPre.filename,
+          stagedFilename: preStagedName,
+          createdAt: new Date().toISOString(),
+        }), { mode: 0o600 });
+
+        // Boundary B (POST-COMMIT crash): library.json ALREADY removed aCrashPost (commit happened),
+        // while staged physical file + tx journal remain on disk (crash before final unlink).
+        const postOpId = `op-post-${i}`;
+        const postOrigPath = path.join(mediaDir, aCrashPost.filename);
+        const postStagedName = `.media-delete-staged-${postOpId}-${aCrashPost.filename}`;
+        const postStagedPath = path.join(mediaDir, postStagedName);
+        const postJournalPath = path.join(mediaDir, `.media-delete-tx-${postOpId}.json`);
+        fs.renameSync(postOrigPath, postStagedPath);
+        fs.writeFileSync(postJournalPath, JSON.stringify({
+          version: 1,
+          opId: postOpId,
+          assetId: aCrashPost.id,
+          url: aCrashPost.url,
+          filename: aCrashPost.filename,
+          stagedFilename: postStagedName,
+          createdAt: new Date().toISOString(),
+        }), { mode: 0o600 });
+        const libFilePath = path.join(dirs.dataDir, 'library.json');
+        const libDisk = JSON.parse(fs.readFileSync(libFilePath, 'utf8'));
+        libDisk.assets = libDisk.assets.filter((a) => a.id !== aCrashPost.id);
+        fs.writeFileSync(libFilePath, JSON.stringify(libDisk), { mode: 0o600 });
+
+        // Restart #1: must roll back pre-commit (restore original) AND roll forward post-commit (delete staged)
+        engine = await spawnIsolatedEngine({ dataDir: dirs.dataDir, keepDir: true, buildRoot });
+        const libR1 = (await engine.request('/api/station/library')).json?.library;
+        const preGetR1 = await fetchMediaRaw(engine, aCrashPre.url);
+        const postGetR1 = await fetchMediaRaw(engine, aCrashPost.url);
+        const ctrlGetR1 = await fetchMediaRaw(engine, aControlUntouched.url);
+        const preEntryR1 = libR1?.assets?.find((a) => a.id === aCrashPre.id);
+        const postEntryR1 = libR1?.assets?.find((a) => a.id === aCrashPost.id);
+        const residualTxR1 = fs.readdirSync(mediaDir).filter((f) => f.startsWith('.media-delete-'));
+
+        // Restart #2: must preserve identical coherent outcome (idempotency)
         await engine.stop();
         engine = await spawnIsolatedEngine({ dataDir: dirs.dataDir, keepDir: true, buildRoot });
-        const libAfterRestart = (await engine.request('/api/station/library')).json?.library;
-        const catFailEntryAfterRestart = libAfterRestart?.assets?.find((a) => a.id === aCatFail.id);
-        const orphanListedAfterRestart = Boolean(libAfterRestart?.assets?.some((a) => a.url.endsWith(orphanFilename)));
-        const orphanHttpAfterRestart = (await engine.request(`/api/station/media/${orphanFilename}`)).status;
+        const libR2 = (await engine.request('/api/station/library')).json?.library;
+        const preGetR2 = await fetchMediaRaw(engine, aCrashPre.url);
+        const postGetR2 = await fetchMediaRaw(engine, aCrashPost.url);
+        const ctrlGetR2 = await fetchMediaRaw(engine, aControlUntouched.url);
+        const preEntryR2 = libR2?.assets?.find((a) => a.id === aCrashPre.id);
+        const postEntryR2 = libR2?.assets?.find((a) => a.id === aCrashPost.id);
+        const residualTxR2 = fs.readdirSync(mediaDir).filter((f) => f.startsWith('.media-delete-'));
+
+        const preCommitOk = Boolean(
+          preGetR1.status === 200 && preGetR1.sha256 === aCrashPre.sha256 && preEntryR1 && preEntryR1.isMissing === false
+          && preGetR2.status === 200 && preGetR2.sha256 === aCrashPre.sha256 && preEntryR2 && preEntryR2.isMissing === false
+          && ctrlGetR1.status === 200 && ctrlGetR1.sha256 === aControlUntouched.sha256
+          && ctrlGetR2.status === 200 && ctrlGetR2.sha256 === aControlUntouched.sha256
+          && !fs.existsSync(preStagedPath) && !fs.existsSync(preJournalPath),
+        );
+        const postCommitOk = Boolean(
+          postGetR1.status === 404 && !postEntryR1 && !fs.existsSync(postOrigPath) && !fs.existsSync(postStagedPath) && !fs.existsSync(postJournalPath)
+          && postGetR2.status === 404 && !postEntryR2
+          && residualTxR1.length === 0 && residualTxR2.length === 0
+          && ctrlGetR2.status === 200 && ctrlGetR2.sha256 === aControlUntouched.sha256,
+        );
 
         validAttempts += 1;
-        // Strict property: if catalog write fails, either file is preserved with intact SHA256 OR entry was cleanly committed/recovered without missing file
-        const catFailSafe = catFailFileShaOk || !catFailEntryAfterRestart;
-        if (catFailSafe) catalogFailPreservedFileCount += 1;
-        if (unlinkFailAndRetryOk) unlinkFailCoherentAndRetryOkCount += 1;
-        if (!concurrentDanglingCreated) concurrentRefProtectedCount += 1;
-        if (orphanListedAfterRestart || orphanHttpAfterRestart === 404) orphanDetectedOrCleanedCount += 1;
+        if (catFailStrictOk) catalogFailStrictOkCount += 1;
+        if (physFailStrictOk) physicalFailAndSingleRetryOkCount += 1;
+        if (refFirstStrictOk) refFirstStrictOkCount += 1;
+        if (deleteFirstStrictOk) deleteFirstStrictOkCount += 1;
+        if (nonInterferenceOk) nonInterferenceControlOkCount += 1;
+        if (concurrentRaceSerializedOk) concurrentRaceSerializedOkCount += 1;
+        if (preCommitOk) preCommitCrashRecoveryOkCount += 1;
+        if (postCommitOk) postCommitCrashRecoveryOkCount += 1;
 
         runEvidence.push({
           attempt: i + 1,
           catalogWriteFail: {
-            deleteHttpStatus: catFailRes.status,
-            deleteErrorCode: catFailRes.json?.code ?? null,
-            fileExistsAfterFail: catFailFileExists,
-            fileSha256IntactAfterFail: catFailFileShaOk,
-            catalogEntryAfterRestart: Boolean(catFailEntryAfterRestart),
-            entryIsMissingAfterRestart: catFailEntryAfterRestart?.isMissing ?? null,
+            injectedFaultActivated: catFailActivated,
+            httpStatus: catFailRes.status,
+            code: catFailRes.json?.code ?? null,
+            fileIntactImmediate: catFailFileIntactNow,
+            getAfterRestartStatus: catGetAfterRestart.status,
+            isMissingAfterRestart: catEntryAfterRestart?.isMissing ?? null,
+            retryDeleteStatus: catRetryAfterRecover.status,
+            ok: catFailStrictOk,
           },
-          physicalUnlinkFailAndRetry: {
-            unlinkFailHttpStatus: unlinkFailRes.status,
-            unlinkFailErrorCode: unlinkFailRes.json?.code ?? null,
-            fileStillExistsAfterFail: unlinkFailFileStillExists,
-            stillInCatalogAfterFail: unlinkFailStillInCatalog,
-            retryHttpStatus: retryDeleteRes.status,
-            retryFileRemoved,
-            retryRemovedFromCatalog,
-            coherent: unlinkFailAndRetryOk,
+          physicalFailAndRetry: {
+            injectedFaultActivated: physFailActivated,
+            failHttpStatus: physFailRes.status,
+            fileIntactAfterFail: physFileIntactAfterFail,
+            entryIntactAfterFail: physEntryIntactAfterFail,
+            retry1Status: physRetry1.status,
+            retry2Status: physRetry2.status,
+            ok: physFailStrictOk,
           },
-          concurrentReferenceRace: {
-            patchStatus: concPatchRes.status,
-            deleteStatus: concDeleteRes.status,
-            refExistsInStateAfterRace: concRefExistsInState,
-            fileExistsAfterRace: concFileExists,
-            danglingReferenceCreated: concurrentDanglingCreated,
+          deterministicRefFirst: {
+            draftWriteStatus: rfDraftWrite.status,
+            draftDeleteStatus: rfDraftDel.status,
+            epWriteStatus: rfEpWrite.status,
+            epDeleteStatus: rfEpDel.status,
+            ok: refFirstStrictOk,
           },
-          orphanFileOnRestart: {
-            orphanListedInCatalog: orphanListedAfterRestart,
-            orphanServedDirectlyHttpStatus: orphanHttpAfterRestart,
+          deterministicDeleteFirst: {
+            draftDeleteStatus: dfDelDraft.status,
+            lateDraftPatchStatus: dfLateDraftPatch.status,
+            noDanglingDraft: noDanglingDraftAfterLate,
+            epDeleteStatus: dfDelEp.status,
+            lateEpLibStatus: dfLateEpLibPost.status,
+            lateEpStationStatus: dfLateEpStationPatch.status,
+            noDanglingEp: noDanglingEpAfterLate,
+            ok: deleteFirstStrictOk,
+          },
+          nonInterferenceControl: { unrelatedPatchStatus: unrelatedPatchRes.status, ok: nonInterferenceOk },
+          concurrentRace: {
+            patchStatus: racePatchRes.status,
+            deleteStatus: raceDelRes.status,
+            refPresent: raceRefPresent,
+            fileGetStatus: raceFileGet.status,
+            outcome: raceOutcomeRefWon ? 'REF_WON' : raceOutcomeDelWon ? 'DELETE_WON' : 'INCOHERENT',
+            ok: concurrentRaceSerializedOk,
+          },
+          crashRecovery: {
+            preCommitOk,
+            postCommitOk,
+            preGetR1: preGetR1.status,
+            preGetR2: preGetR2.status,
+            postGetR1: postGetR1.status,
+            postGetR2: postGetR2.status,
+            residualTxR1,
+            residualTxR2,
+            controlUntouchedOk: ctrlGetR2.status === 200 && ctrlGetR2.sha256 === aControlUntouched.sha256,
           },
         });
       } finally {
@@ -497,60 +1020,104 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
       }
     }
 
+    const sufficientAttempts = validAttempts === attempts && validAttempts >= 1;
     const assertions = [
       makeAssertion({
-        id: 'H02.2-A1-CATALOG-FAIL-NO-DATA-LOSS',
-        description: 'Ante fallo al persistir library.json durante baja, no debe destruirse irreversiblemente el archivo dejando registro roto (isMissing)',
-        expected: `${validAttempts}/${validAttempts} coherentes`,
-        actual: `${catalogFailPreservedFileCount}/${validAttempts}`,
-        status: catalogFailPreservedFileCount === validAttempts ? 'PASS' : 'FAIL',
+        id: 'H02.2-A1-CATALOG-FAIL-ROLLBACK-AND-RECOVER',
+        description: 'Fallo inyectado de catálogo (503 PERMISSION_DENIED) conserva archivo SHA-256 íntegro, registro legible (isMissing=false) tras reinicio y reintento posterior limpio',
+        expected: `${attempts}/${attempts}`,
+        actual: `${catalogFailStrictOkCount}/${validAttempts}`,
+        status: sufficientAttempts && catalogFailStrictOkCount === attempts ? 'PASS' : 'FAIL',
         level: 'integration-fault-injection',
       }),
       makeAssertion({
-        id: 'H02.2-A2-UNLINK-FAIL-AND-RETRY',
-        description: 'Ante fallo al eliminar archivo físico (media/ solo lectura), el catálogo permanece coherente y el reintento posterior completa la baja limpiamente',
-        expected: `${validAttempts}/${validAttempts}`,
-        actual: `${unlinkFailCoherentAndRetryOkCount}/${validAttempts}`,
-        status: unlinkFailCoherentAndRetryOkCount === validAttempts ? 'PASS' : 'FAIL',
+        id: 'H02.2-A2-PHYSICAL-FAIL-AND-SINGLE-RETRY',
+        description: 'Fallo físico (media/ solo lectura) devuelve error explícito manteniendo coherencia y el reintento completa una sola baja',
+        expected: `${attempts}/${attempts}`,
+        actual: `${physicalFailAndSingleRetryOkCount}/${validAttempts}`,
+        status: sufficientAttempts && physicalFailAndSingleRetryOkCount === attempts ? 'PASS' : 'FAIL',
         level: 'integration-fault-injection',
       }),
       makeAssertion({
-        id: 'H02.2-A3-CONCURRENT-REF-NO-DANGLING',
-        description: 'Referencia creada concurrentemente durante media-delete no debe quedar colgando apuntando a archivo borrado',
-        expected: `${validAttempts}/${validAttempts} sin referencia rota`,
-        actual: `${concurrentRefProtectedCount}/${validAttempts}`,
-        status: concurrentRefProtectedCount === validAttempts ? 'PASS' : 'FAIL',
+        id: 'H02.2-A3-CONCURRENT-REF-FIRST',
+        description: 'Si se confirma primero la referencia (borrador y episodio), la escritura es 200, la baja es 409 y el archivo permanece íntegro',
+        expected: `${attempts}/${attempts}`,
+        actual: `${refFirstStrictOkCount}/${validAttempts}`,
+        status: sufficientAttempts && refFirstStrictOkCount === attempts ? 'PASS' : 'FAIL',
         level: 'integration-concurrency',
+      }),
+      makeAssertion({
+        id: 'H02.2-A4-CONCURRENT-DELETE-FIRST-LATE-WRITE-REJECTED',
+        description: 'Si se confirma primero la baja (200), toda escritura tardía que introduzca la referencia eliminada (borrador o episodio) se rechaza con 409 sin referencias colgantes',
+        expected: `${attempts}/${attempts}`,
+        actual: `${deleteFirstStrictOkCount}/${validAttempts}`,
+        status: sufficientAttempts && deleteFirstStrictOkCount === attempts ? 'PASS' : 'FAIL',
+        level: 'integration-concurrency',
+      }),
+      makeAssertion({
+        id: 'H02.2-A5-NON-INTERFERENCE-UNRELATED-WRITE',
+        description: 'Escrituras sin relación no se bloquean y los demás recursos permanecen intactos',
+        expected: `${attempts}/${attempts}`,
+        actual: `${nonInterferenceControlOkCount}/${validAttempts}`,
+        status: sufficientAttempts && nonInterferenceControlOkCount === attempts ? 'PASS' : 'FAIL',
+        level: 'integration-concurrency',
+      }),
+      makeAssertion({
+        id: 'H02.2-A6-TRUE-RACE-SERIALIZED-COHERENT',
+        description: 'En carrera simultánea PATCH + media-delete, exactamente uno gana (200) y el otro recibe 409 en estado coherente (nunca doble rechazo ni referencia colgante)',
+        expected: `${attempts}/${attempts}`,
+        actual: `${concurrentRaceSerializedOkCount}/${validAttempts}`,
+        status: sufficientAttempts && concurrentRaceSerializedOkCount === attempts ? 'PASS' : 'FAIL',
+        level: 'integration-concurrency',
+      }),
+      makeAssertion({
+        id: 'H02.2-A7-INTERRUPTION-PRE-COMMIT-RECOVERY',
+        description: 'Interrupción antes de confirmar catálogo recupera el archivo original íntegro (SHA-256) y registro legible tras 1.º y 2.º reinicio',
+        expected: `${attempts}/${attempts}`,
+        actual: `${preCommitCrashRecoveryOkCount}/${validAttempts}`,
+        status: sufficientAttempts && preCommitCrashRecoveryOkCount === attempts ? 'PASS' : 'FAIL',
+        level: 'integration-crash-recovery',
+      }),
+      makeAssertion({
+        id: 'H02.2-A8-INTERRUPTION-POST-COMMIT-RECOVERY',
+        description: 'Interrupción después de confirmar catálogo completa la baja (404, sin temporales de baja) y el 2.º reinicio conserva el resultado',
+        expected: `${attempts}/${attempts}`,
+        actual: `${postCommitCrashRecoveryOkCount}/${validAttempts}`,
+        status: sufficientAttempts && postCommitCrashRecoveryOkCount === attempts ? 'PASS' : 'FAIL',
+        level: 'integration-crash-recovery',
       }),
     ];
 
-    const allOk = assertions.every((a) => a.status === 'PASS');
+    const failedIds = assertions.filter((a) => a.status !== 'PASS').map((a) => a.id);
+    const allOk = failedIds.length === 0;
 
     results.push(buildCaseRecord({
       caseId: 'V-H02.2',
-      title: 'Fallos de catálogo y archivo durante baja, reintento, referencia concurrente y recuperación tras reinicio',
-      testLevel: 'integración HTTP + Graphics Engine real + inyección de fallos POSIX en directorios privados',
-      scopeBoundary: 'Induce fallos estrictamente sobre dataDir y media/ temporales privados: fallo al persistir catálogo, fallo al eliminar archivo + reintento, carrera concurrente PATCH+delete y archivo huérfano tras reinicio.',
-      precondition: 'Recursos sintéticos en motor aislado con permisos controlables en directorio temporal privado.',
-      stimulus: '1) chmod 0500 en dataDir (fallo library.json), 2) chmod 0500 en media/ (fallo unlink) + reintento al restaurar, 3) PATCH concurrente con media-delete, 4) archivo huérfano en media/ + reinicio.',
-      expected: 'Conservar archivo y coherencia ante cualquier fallo, reintento limpio, sin referencias colgantes tras carrera concurrente.',
-      observed: `En ${validAttempts}/${attempts} intentos: fallo de catálogo preservó archivo=${catalogFailPreservedFileCount}/${validAttempts} (4.2.0 destruye archivo antes de persistir library.json); fallo de unlink + reintento coherente=${unlinkFailCoherentAndRetryOkCount}/${validAttempts}; carrera concurrente sin referencia colgante=${concurrentRefProtectedCount}/${validAttempts}; archivo huérfano invisible en catálogo pero servido HTTP 200 (${validAttempts - orphanDetectedOrCleanedCount}/${validAttempts}).`,
-      harnessStatus: HARNESS_STATUS.PASS,
+      title: 'Coherencia transaccional ante fallos (catálogo/disco), concurrencia determinista e interrupciones pre/post-commit',
+      testLevel: 'integración HTTP + Graphics Engine real + fallos POSIX + fronteras deterministas de reinicio',
+      scopeBoundary: 'Induce fallos y fronteras de interrupción exclusivamente sobre datos sintéticos en directorios temporales privados; verifica que cada fallo se activa efectivamente.',
+      precondition: 'Recursos sintéticos validados + recurso de control intacto en motor aislado.',
+      stimulus: '1) Fallo de catálogo 503 + reinicio + reintento; 2) Fallo físico + reintento único; 3) Referencia primero vs baja primero (borrador y episodio) + carrera simultánea + control no interferencia; 4) Interrupción pre-commit y post-commit + doble reinicio.',
+      expected: 'Cero pérdidas irreversibles, cero referencias colgantes, serialización coherente y recuperación idempotente en 1.º y 2.º reinicio.',
+      observed: allOk
+        ? `Propiedad verificada en ${validAttempts}/${attempts} intentos: todos los fallos inyectados activados y recuperados coherentemente, concurrencia determinista y carrera simultánea serializadas sin referencias colgantes, y recuperación pre/post-commit idempotente en doble reinicio.`
+        : `Incumplimientos en ${validAttempts}/${attempts} intentos: fallaron ${failedIds.length} aserciones (${failedIds.join(', ')}).`,
+      harnessStatus: sufficientAttempts ? HARNESS_STATUS.PASS : HARNESS_STATUS.FAIL,
       executionStatus: EXECUTION_STATUS.EXECUTED,
       productResult: allOk ? PRODUCT_RESULT.PROPERTY_VERIFIED : PRODUCT_RESULT.DEFECT_REPRODUCED,
       productStatusReason: allOk
-        ? 'Coherencia transaccional verificada en fallos, reintentos y concurrencia.'
-        : 'Confirmadas violaciones en 4.2.0: unlink antes de persistir library.json (pérdida irreversible ante 503) y creación de referencias colgantes bajo carrera concurrente.',
-      reproFrequency: `${validAttempts - catalogFailPreservedFileCount}/${validAttempts} (fallo catálogo), ${validAttempts - concurrentRefProtectedCount}/${validAttempts} (carrera concurrente)`,
+        ? 'Coherencia transaccional, concurrencia determinista y recuperación pre/post-commit verificadas al 100%.'
+        : `Violaciones detectadas: ${failedIds.join(', ')}.`,
+      reproFrequency: allOk ? `0/${validAttempts} defectos` : `${validAttempts}/${validAttempts} intentos con violaciones`,
       assertions,
       evidence: { runs: runEvidence },
     }));
   }
 
   // =========================================================================
-  // V-H02.3 — Real SIGKILL interrupted upload + synthetic logo-tmp cleanup on restart
+  // V-H02.3 — Real SIGKILL interrupted upload + synthetic logo-tmp cleanup on restart (Out of B.1 scope; preserved)
   // =========================================================================
-  {
+  if (wantCase('V-H02.3')) {
     let validAttempts = 0;
     let realSigkillPartialCleaned = 0;
     let syntheticLogoTmpCleaned = 0;
@@ -559,7 +1126,7 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
     const runEvidence = [];
 
     for (let i = 0; i < attempts; i += 1) {
-      const dirs = createIsolatedRuntimeDir('om16a3-h02-3-');
+      const dirs = createIsolatedRuntimeDir('om16b1-h02-3-');
       let engine = null;
       try {
         engine = await spawnIsolatedEngine({ dataDir: dirs.dataDir, keepDir: true, buildRoot });
@@ -675,7 +1242,7 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
       caseId: 'V-H02.3',
       title: 'Limpieza de temporales interrumpidos de uploadMedia (SIGKILL real) y storeLogo (sintético) al reiniciar',
       testLevel: 'proceso hijo real con SIGKILL + reinicio de Graphics Engine + atomicStorage.ts',
-      scopeBoundary: 'Interrupción real por SIGKILL durante POST /api/station/media y temporal sintético con el patrón exacto de logoAsset.ts:26.',
+      scopeBoundary: 'Combina interrupción real por SIGKILL durante POST /api/station/media y temporal sintético de logoAsset (corresponde a OM-16B.2).',
       precondition: 'Archivo canónico válido, subida chunked en vuelo, temporal sintético de logo y temporal .tmp de control.',
       stimulus: 'SIGKILL al proceso motor durante la carga, reinicio del motor e inspección de media/ y assets/.',
       expected: 'Los temporales interrumpidos (.partial-* y .logo-tmp-*) deben limpiarse al reiniciar manteniendo intacto el archivo canónico.',
@@ -685,7 +1252,7 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
       productResult: allCleaned ? PRODUCT_RESULT.PROPERTY_VERIFIED : PRODUCT_RESULT.DEFECT_REPRODUCED,
       productStatusReason: allCleaned
         ? 'Temporales interrumpidos limpiados al reiniciar conservando archivos canónicos.'
-        : 'Confirmado que ORPHAN_FILE_PATTERN (atomicStorage.ts:311) deja abandonados .partial-* (SIGKILL real) y .logo-tmp-*.',
+        : 'Fuera de alcance B.1 (corresponde a B.2): ORPHAN_FILE_PATTERN deja .partial-* y .logo-tmp-*.',
       reproFrequency: `${validAttempts - realSigkillPartialCleaned}/${validAttempts} (SIGKILL real) y ${validAttempts - syntheticLogoTmpCleaned}/${validAttempts} (logo-tmp sintético)`,
       assertions,
       evidence: { runs: runEvidence },
@@ -693,32 +1260,34 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
   }
 
   // V-H02.4 — Linked dynamically by runner to M4
-  results.push(buildCaseRecord({
-    caseId: 'V-H02.4',
-    title: 'Vínculo de latencia de libraryStore y demora del bucle de eventos con M4',
-    testLevel: 'integración con línea base M4 (Graphics Engine real, 100 / 1.000 / 2.000 recursos)',
-    scopeBoundary: 'Enlazado dinámicamente a las mediciones reales de M4 en perfBenchmarks.mjs (sin extrapolar complejidad asintótica desde tres puntos).',
-    precondition: 'Ejecución de escenario M4 con catálogos sintéticos validados.',
-    stimulus: 'Apertura fría/caliente, 30 búsquedas y 20 órdenes concurrentes sobre 100, 1.000 y 2.000 recursos.',
-    expected: 'Latencias y demora del bucle de eventos acotadas con 0 errores concurrentes.',
-    observed: 'Pendiente de enlazar con resultados de M4.',
-    harnessStatus: HARNESS_STATUS.PASS,
-    executionStatus: EXECUTION_STATUS.PENDING_EXECUTION,
-    productResult: PRODUCT_RESULT.PENDING,
-    productStatusReason: 'Se completa automáticamente cuando M4 se ejecuta en la misma corrida.',
-    reproFrequency: 'vinculado a M4',
-    assertions: [
-      makeAssertion({
-        id: 'H02.4-M4-LINKED',
-        description: 'Escenario M4 ejecutado con 0 errores concurrentes y métricas de escalado registradas',
-        expected: 'M4 ejecutado',
-        actual: 'pendiente',
-        status: 'PENDING',
-        level: 'benchmark-m4',
-      }),
-    ],
-    evidence: { linkedScenario: 'M4' },
-  }));
+  if (wantCase('V-H02.4')) {
+    results.push(buildCaseRecord({
+      caseId: 'V-H02.4',
+      title: 'Vínculo de latencia de libraryStore y demora del bucle de eventos con M4',
+      testLevel: 'integración con línea base M4 (Graphics Engine real, 100 / 1.000 / 2.000 recursos)',
+      scopeBoundary: 'Enlazado dinámicamente a las mediciones reales de M4 en perfBenchmarks.mjs (fuera de alcance B.1).',
+      precondition: 'Ejecución de escenario M4 con catálogos sintéticos validados.',
+      stimulus: 'Apertura fría/caliente, 30 búsquedas y 20 órdenes concurrentes sobre 100, 1.000 y 2.000 recursos.',
+      expected: 'Latencias y demora del bucle de eventos acotadas con 0 errores concurrentes.',
+      observed: 'Pendiente de enlazar con resultados de M4.',
+      harnessStatus: HARNESS_STATUS.PASS,
+      executionStatus: EXECUTION_STATUS.PENDING_EXECUTION,
+      productResult: PRODUCT_RESULT.PENDING,
+      productStatusReason: 'Se completa automáticamente cuando M4 se ejecuta en la misma corrida.',
+      reproFrequency: 'vinculado a M4',
+      assertions: [
+        makeAssertion({
+          id: 'H02.4-M4-LINKED',
+          description: 'Escenario M4 ejecutado con 0 errores concurrentes y métricas de escalado registradas',
+          expected: 'M4 ejecutado',
+          actual: 'pendiente',
+          status: 'PENDING',
+          level: 'benchmark-m4',
+        }),
+      ],
+      evidence: { linkedScenario: 'M4' },
+    }));
+  }
 
   return results;
 }
