@@ -1,11 +1,18 @@
 /**
- * OBS MASTER V10 — OM-16A.2 Reproducible M1–M4 Baseline Characterization Suite (Control 4.2.0).
+ * OBS MASTER V10 — OM-16A.3 Methodologically Hardened M1–M4 Baseline Suite (Control 4.2.0).
  *
- * Protocol:
- * - Deterministic seed 160421
- * - 2 warm-ups discarded + N=5 independent runs per variant (configurable via options)
- * - Preserves per-run results alongside pooled sample summaries (reporting p95 only when n>=20, p99 when n>=100)
- * - Marks inaccessible UI/Electron/GPU metrics explicitly as "N/D" (never substitutes 0)
+ * Preserves OM-16A.2 comparability & seed 160421 while resolving all methodological gaps (§10):
+ * - M1: Explicitly separates windowVisibility, missionControlVisibility, and obsConnectionState,
+ *       merging real Electron UI cells when available and marking headless cells explicitly.
+ * - M2: Explicitly labels `policySource: 'lab_simulated_policy'` vs `'real_content_studio_ui'`
+ *       (when Electron UI executed), and reports BOTH `confirmedRevisionsDelta` AND directly
+ *       instrumented physical atomic disk writes & fsync calls (`engineMetricsPreload.mjs`).
+ * - M3: Explicitly separates memory by process: driverProcess, graphicsEngineProcess,
+ *       electronMainProcess, electronRendererProcess, electronGpuProcess; and separates
+ *       structuralDataParity vs domRepresentationParity vs effectiveVisualParity.
+ * - M4: Maintains 100 / 1.000 / 2.000 synthetic validated catalogs, documenting exact
+ *       concurrent request breakdown, process-cache vs OS page-cache caveat, event-loop delay,
+ *       and instrumented disk I/O.
  */
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -13,10 +20,11 @@ import {
   connectSseWatcher,
   createIsolatedRuntimeDir,
   createLoopbackProxy,
+  diffDiskIo,
   REPO_ROOT,
   spawnIsolatedEngine,
 } from '../lib/engineHarness.mjs';
-import { startMockObsServer } from '../lib/mockObsServer.mjs';
+import { connectLoopbackObsWs, startMockObsServer } from '../lib/mockObsServer.mjs';
 import {
   buildMixedLayers,
   buildSyntheticStation,
@@ -42,69 +50,63 @@ function installLoopbackFetch(baseUrl) {
   return () => { globalThis.fetch = originalFetch; };
 }
 
-async function connectLoopbackObsWs(port) {
-  return await new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}`);
-    let reqCounter = 0;
-    const pending = new Map();
-    const timer = setTimeout(() => {
-      try { ws.close(); } catch { /* ignore */ }
-      reject(new Error('Mock OBS WS handshake timeout'));
-    }, 5000);
-
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(String(ev.data));
-        if (msg.op === 0) {
-          ws.send(JSON.stringify({ op: 1, d: { rpcVersion: 1 } }));
-        } else if (msg.op === 2) {
-          clearTimeout(timer);
-          resolve({
-            request(requestType, requestData = {}) {
-              const requestId = `om16a2-${++reqCounter}`;
-              return new Promise((resReq, rejReq) => {
-                const t = setTimeout(() => {
-                  pending.delete(requestId);
-                  rejReq(new Error(`OBS WS RPC timeout: ${requestType}`));
-                }, 3000);
-                pending.set(requestId, { resReq, t });
-                ws.send(JSON.stringify({ op: 6, d: { requestType, requestId, requestData } }));
-              });
-            },
-            close() {
-              try { ws.close(); } catch { /* ignore */ }
-            },
-          });
-        } else if (msg.op === 7 && msg.d?.requestId) {
-          const entry = pending.get(msg.d.requestId);
-          if (entry) {
-            clearTimeout(entry.t);
-            pending.delete(msg.d.requestId);
-            entry.resReq(msg.d.responseData);
-          }
-        }
-      } catch { /* ignore */ }
-    };
-    ws.onerror = (err) => {
-      clearTimeout(timer);
-      reject(err instanceof Error ? err : new Error('Mock OBS WS error'));
-    };
-  });
-}
-
 /**
- * M1 — Graphics Engine + hostTelemetry.cjs + loopback health/SSE + optional Mock OBS WebSocket v5 baseline.
- * Supports variants: 'obs-connected' (2s visible cadence + GetStats WS), 'obs-disconnected' (4s hidden cadence), or 'both'.
+ * M1 — Engine + hostTelemetry.cjs + loopback health/SSE + Mock OBS WS v5,
+ * with explicit separation of windowVisibility, missionControlVisibility, and obsConnectionState.
  */
-export async function runM1({ warmups = 2, runs = 5, phaseSeconds = 60, variant = 'both', seed = DEFAULT_SEED } = {}) {
+export async function runM1({
+  warmups = 2,
+  runs = 5,
+  phaseSeconds = 60,
+  variant = 'both',
+  seed = DEFAULT_SEED,
+  buildRoot = null,
+  electronResults = null,
+} = {}) {
   const variantsToRun = variant === 'both'
     ? [
-        { key: 'obs_simulated_2s_cadence', withMockObs: true, pollEverySec: 2 },
-        { key: 'obs_disconnected_4s_cadence', withMockObs: false, pollEverySec: 4 },
+        {
+          key: 'obs_simulated_2s_cadence',
+          withMockObs: true,
+          pollEverySec: 2,
+          axes: {
+            windowVisibility: 'N/D_headless_engine_only',
+            missionControlVisibility: 'simulated_2s_visible_cadence',
+            obsConnectionState: 'connected_simulated',
+          },
+        },
+        {
+          key: 'obs_disconnected_4s_cadence',
+          withMockObs: false,
+          pollEverySec: 4,
+          axes: {
+            windowVisibility: 'N/D_headless_engine_only',
+            missionControlVisibility: 'simulated_4s_hidden_cadence',
+            obsConnectionState: 'disconnected',
+          },
+        },
       ]
     : variant === 'obs-connected'
-      ? [{ key: 'obs_simulated_2s_cadence', withMockObs: true, pollEverySec: 2 }]
-      : [{ key: 'obs_disconnected_4s_cadence', withMockObs: false, pollEverySec: 4 }];
+      ? [{
+          key: 'obs_simulated_2s_cadence',
+          withMockObs: true,
+          pollEverySec: 2,
+          axes: {
+            windowVisibility: 'N/D_headless_engine_only',
+            missionControlVisibility: 'simulated_2s_visible_cadence',
+            obsConnectionState: 'connected_simulated',
+          },
+        }]
+      : [{
+          key: 'obs_disconnected_4s_cadence',
+          withMockObs: false,
+          pollEverySec: 4,
+          axes: {
+            windowVisibility: 'N/D_headless_engine_only',
+            missionControlVisibility: 'simulated_4s_hidden_cadence',
+            obsConnectionState: 'disconnected',
+          },
+        }];
 
   const variantOutputs = {};
 
@@ -117,14 +119,14 @@ export async function runM1({ warmups = 2, runs = 5, phaseSeconds = 60, variant 
 
     for (let iter = 0; iter < totalIter; iter += 1) {
       const isWarmup = iter < warmups;
-      const dirs = createIsolatedRuntimeDir(`om16a2-m1-${v.key}-`);
+      const dirs = createIsolatedRuntimeDir(`om16a3-m1-${v.key}-`);
       let engine = null;
       let proxy = null;
       let sse = null;
       let mockObs = null;
       let obsWs = null;
       try {
-        engine = await spawnIsolatedEngine({ dataDir: dirs.dataDir, keepDir: true, metricsSampleMs: 1000 });
+        engine = await spawnIsolatedEngine({ dataDir: dirs.dataDir, keepDir: true, metricsSampleMs: 1000, buildRoot });
         const bootMs = engine.bootMs;
         proxy = await createLoopbackProxy(engine.baseUrl);
         const stationSeed = await buildSyntheticStation(seed + iter, { customCount: 5 });
@@ -143,7 +145,7 @@ export async function runM1({ warmups = 2, runs = 5, phaseSeconds = 60, variant 
         }
 
         const hostCollector = createHostTelemetryCollector({ diskTargetDir: dirs.dataDir, minCacheMs: 0 });
-        hostCollector.collectSnapshot(true); // prime CPU delta
+        hostCollector.collectSnapshot(true);
 
         proxy.resetRequests();
         const obsMark = mockObs ? mockObs.getRpcMark() : 0;
@@ -235,6 +237,7 @@ export async function runM1({ warmups = 2, runs = 5, phaseSeconds = 60, variant 
     }
 
     variantOutputs[v.key] = {
+      axes: v.axes,
       runsExecuted: keptRuns.length,
       phaseDurationSec: phaseSeconds,
       pollEverySec: v.pollEverySec,
@@ -254,27 +257,37 @@ export async function runM1({ warmups = 2, runs = 5, phaseSeconds = 60, variant 
     };
   }
 
+  const electronUiM1 = electronResults?.cases?.uiPerfM1 ?? null;
   return {
     id: 'M1',
-    scope: 'Graphics Engine real + hostTelemetry.cjs síncrono + tráfico loopback + Mock OBS WS v5 (sin procesos Chromium/Electron/GPU)',
+    scope: 'Graphics Engine real + hostTelemetry.cjs + loopback + Mock OBS WS v5; ejes de visibilidad de ventana y Mission Control medidos separadamente cuando Electron UI se ejecuta.',
     warmupsDiscarded: warmups,
     phaseDurationSec: phaseSeconds,
+    electronUiCells: electronUiM1 ?? 'N/D (Electron UI no ejecutado en esta corrida)',
     unavailableMetrics: {
-      electronMainCpuAndRss: 'N/D (sin binario Electron 45.8.1)',
-      chromiumRendererCpuAndRss: 'N/D (sin binario Electron 45.8.1)',
-      chromiumGpuUtilityCpuAndRss: 'N/D (sin binario Electron 45.8.1)',
-      trayHiddenWindowMetrics: 'N/D (requiere Electron + bandeja gráfica)',
       realObsStudioTraffic: 'N/D (OBS Studio real excluido del laboratorio)',
+      lenovoThermalOrFanNoise: 'N/D (entorno remoto, nunca atribuible al Lenovo ni a BROADCAST-01)',
+      ...(!electronUiM1 ? {
+        electronMainRendererGpuMetrics: 'N/D (Electron UI no ejecutado)',
+        windowVisibleVsHiddenTray: 'N/D (Electron UI no ejecutado)',
+      } : {}),
     },
     variants: variantOutputs,
   };
 }
 
 /**
- * M2 — Lower Third standard (debounced 350 ms) vs custom gfx-* (un-debounced per event):
- * 40 keystrokes @ 10 Hz, 60 drag steps @ 16 ms, 10 undo/redo cycles, pause, zero SSE/OBS write check.
+ * M2 — Lower Third standard vs custom:
+ * Explicitly distinguishes `lab_simulated_policy` (SharedStation calls with direct fs/fsync instrumentation)
+ * from `real_content_studio_ui` (Electron Content Studio input -> next rAF approximation).
  */
-export async function runM2({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {}) {
+export async function runM2({
+  warmups = 2,
+  runs = 5,
+  seed = DEFAULT_SEED,
+  buildRoot = null,
+  electronResults = null,
+} = {}) {
   const { SharedStation } = await import('../../../src/services/sharedStation.ts');
   const { createHistory, pushHistory, stepHistory } = await import('../../../src/utils/editorHistory.ts');
 
@@ -286,14 +299,14 @@ export async function runM2({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {})
 
     for (let iter = 0; iter < totalIter; iter += 1) {
       const isWarmup = iter < warmups;
-      const dirs = createIsolatedRuntimeDir(`om16a2-m2-${variant}-`);
+      const dirs = createIsolatedRuntimeDir(`om16a3-m2-${variant}-`);
       let engine = null;
       let proxy = null;
       let sse = null;
       let mockObs = null;
       let restoreFetch = null;
       try {
-        engine = await spawnIsolatedEngine({ dataDir: dirs.dataDir, keepDir: true });
+        engine = await spawnIsolatedEngine({ dataDir: dirs.dataDir, keepDir: true, buildRoot });
         proxy = await createLoopbackProxy(engine.baseUrl);
         sse = connectSseWatcher(engine.baseUrl);
         await sse.ready;
@@ -307,6 +320,7 @@ export async function runM2({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {})
         await SharedStation.read();
 
         const revBefore = (await engine.health()).body.publishedRevision ?? 0;
+        const ioBefore = await engine.readDiskIoSnapshot();
         const sseMark = sse.markUpdates();
         const obsMark = mockObs.getRpcMark();
         proxy.resetRequests();
@@ -355,7 +369,6 @@ export async function runM2({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {})
 
         const tScript0 = performance.now();
 
-        // 1. 40 keystrokes @ 10 Hz
         for (let k = 1; k <= 40; k += 1) {
           const target = tScript0 + k * 100;
           const wait = target - performance.now();
@@ -367,7 +380,6 @@ export async function runM2({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {})
           }, 'property:content');
         }
 
-        // 2. 60 drag steps @ 16 ms
         const tDrag0 = performance.now();
         for (let d = 1; d <= 60; d += 1) {
           const target = tDrag0 + d * 16;
@@ -380,7 +392,6 @@ export async function runM2({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {})
           }, 'drag:m2');
         }
 
-        // 3. 10 undo/redo cycles
         for (let u = 0; u < 10; u += 1) {
           const undone = stepHistory(history, -1);
           if (undone.value) {
@@ -404,10 +415,11 @@ export async function runM2({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {})
 
         const reqs = proxy.getRequests().filter((r) => r.route === '/api/station/state' && r.method === 'PATCH');
         const revAfter = (await engine.health()).body.publishedRevision ?? 0;
+        const ioAfter = await engine.readDiskIoSnapshot();
+        const ioDelta = diffDiskIo(ioBefore, ioAfter);
         const sseDuringEdit = sse.updatesSince(sseMark);
         const obsWritesDuringEdit = mockObs.getWriteRpcsSince(obsMark).length;
 
-        // Positive control: intentional publication emits 1 SSE update
         const sseCtrlMark = sse.markUpdates();
         await SharedStation.publishGraphic(variant === 'standard' ? 'lower-third' : customId);
         await sleep(100);
@@ -425,10 +437,15 @@ export async function runM2({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {})
           pooledHistoryPushMs.push(...historyPushTimesMs);
           keptRuns.push({
             run: iter - warmups + 1,
+            policySource: 'lab_simulated_policy',
             totalElapsedMs,
             httpPatchRequests: reqs.length,
             totalRequestBytes: reqs.reduce((a, r) => a + r.reqBytes, 0),
-            diskWritesDelta: revAfter - revBefore,
+            confirmedRevisionsDelta: revAfter - revBefore,
+            instrumentedPhysicalWrites: ioDelta.physicalAtomicWrites,
+            instrumentedFsyncTotalOps: ioDelta.totalFsyncCalls,
+            instrumentedFileFsyncOps: ioDelta.fileFsyncCalls,
+            instrumentedDirFsyncOps: ioDelta.dirFsyncCalls,
             maxClientQueueDepth: maxClientQueue,
             patchRttMs: summarizeSamples(reqs.map((r) => r.rttMs), { unit: 'ms' }),
             editorHistoryPushMs: summarizeSamples(historyPushTimesMs, { unit: 'ms' }),
@@ -450,10 +467,13 @@ export async function runM2({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {})
 
     return {
       variant,
+      policySource: 'lab_simulated_policy',
       runsExecuted: keptRuns.length,
       aggregate: {
         httpPatchRequests: summarizeSamples(keptRuns.map((r) => r.httpPatchRequests), { unit: 'count', decimals: 1 }),
-        diskWritesDelta: summarizeSamples(keptRuns.map((r) => r.diskWritesDelta), { unit: 'count', decimals: 1 }),
+        confirmedRevisionsDelta: summarizeSamples(keptRuns.map((r) => r.confirmedRevisionsDelta), { unit: 'count', decimals: 1 }),
+        instrumentedPhysicalWrites: summarizeSamples(keptRuns.map((r) => r.instrumentedPhysicalWrites), { unit: 'count', decimals: 1 }),
+        instrumentedFsyncTotalOps: summarizeSamples(keptRuns.map((r) => r.instrumentedFsyncTotalOps), { unit: 'count', decimals: 1 }),
         totalRequestBytes: summarizeSamples(keptRuns.map((r) => r.totalRequestBytes), { unit: 'bytes', decimals: 0 }),
         maxClientQueueDepth: summarizeSamples(keptRuns.map((r) => r.maxClientQueueDepth), { unit: 'count', decimals: 1 }),
         totalElapsedMs: summarizeSamples(keptRuns.map((r) => r.totalElapsedMs), { unit: 'ms' }),
@@ -467,14 +487,16 @@ export async function runM2({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {})
     };
   };
 
+  const electronUiM2 = electronResults?.cases?.uiPerfM2 ?? null;
   return {
     id: 'M2',
-    scope: 'SharedStation real + editorHistory real + proxy loopback + Graphics Engine real + SSE real + Mock OBS WS (tiempo hasta pintura rAF requiere Electron UI)',
+    scope: 'Separa explícitamente políticas simuladas en laboratorio (lab_simulated_policy con instrumentación directa fs/fsync) del recorrido real en Content Studio (real_content_studio_ui en Electron).',
     warmupsDiscarded: warmups,
+    realContentStudioUi: electronUiM2 ?? 'N/D (Electron UI no ejecutado)',
     unavailableMetrics: {
-      inputToNextRafMs: 'N/D (sin navegador/Electron; un callback rAF aproximaría siguiente cuadro, no presentación física)',
-      headlineFitCloneDomMs: 'N/D (requiere DOM en Electron UI)',
-      obsRealWrites: 'N/D (OBS Studio real excluido; 0 emisiones SSE y 0 escrituras en OBS simulado verificados con control positivo)',
+      physicalDisplayPresentationMs: 'N/D (requestAnimationFrame aproxima siguiente cuadro de composición, nunca presentación física)',
+      obsRealWrites: 'N/D (OBS Studio real excluido)',
+      ...(!electronUiM2 ? { inputToNextRafMs: 'N/D (Electron UI no ejecutado)' } : {}),
     },
     variants: {
       standardLowerThird: await runVariant('standard'),
@@ -484,10 +506,17 @@ export async function runM2({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {})
 }
 
 /**
- * M3 — 5, 15, and 30 mixed layers across 20 cycles of overlay lifecycle + SSE connect/disconnect
- * + structural parity between editor layer model and overlay slice evaluation.
+ * M3 — 5, 15, and 30 mixed layers across 20 cycles, explicitly separating:
+ * - Memory across 5 process roles (driver, graphicsEngine, electronMain, electronRenderer, electronGpu)
+ * - Parity across 3 levels (structuralDataParity, domRepresentationParity, effectiveVisualParity).
  */
-export async function runM3({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {}) {
+export async function runM3({
+  warmups = 2,
+  runs = 5,
+  seed = DEFAULT_SEED,
+  buildRoot = null,
+  electronResults = null,
+} = {}) {
   const {
     AnimationLifecycleController,
     createOverlaySliceCursor,
@@ -506,10 +535,10 @@ export async function runM3({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {})
 
     for (let iter = 0; iter < totalIter; iter += 1) {
       const isWarmup = iter < warmups;
-      const dirs = createIsolatedRuntimeDir(`om16a2-m3-${layerCount}-`);
+      const dirs = createIsolatedRuntimeDir(`om16a3-m3-${layerCount}-`);
       let engine = null;
       try {
-        engine = await spawnIsolatedEngine({ dataDir: dirs.dataDir, keepDir: true, metricsSampleMs: 200 });
+        engine = await spawnIsolatedEngine({ dataDir: dirs.dataDir, keepDir: true, metricsSampleMs: 200, buildRoot });
         const rng = createSeededRng(seed + 3000 + layerCount * 100 + iter);
         const stationSeed = await buildSyntheticStation(seed + 3000 + iter, { customCount: 1 });
         const layers = buildMixedLayers(rng, layerCount);
@@ -531,7 +560,7 @@ export async function runM3({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {})
         let rssCycle2Mb = null;
         let rssCycle20Mb = null;
         const cycleLatenciesMs = [];
-        let parityFailures = 0;
+        let structuralParityFailures = 0;
 
         for (let cycle = 1; cycle <= 20; cycle += 1) {
           const tC0 = performance.now();
@@ -567,13 +596,13 @@ export async function runM3({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {})
             const overlayComp = stationSeed.components['lower-third'];
             for (const l of layers) {
               if (layerStackZ(editorComp, l.id) !== layerStackZ(overlayComp, l.id)) {
-                parityFailures += 1;
+                structuralParityFailures += 1;
               }
             }
             const pEditor = templateLayerProps(editorComp, 'headline', null);
             const pOverlay = templateLayerProps(overlayComp, 'headline', null);
             if (JSON.stringify(pEditor.style) !== JSON.stringify(pOverlay.style)) {
-              parityFailures += 1;
+              structuralParityFailures += 1;
             }
           }
 
@@ -602,15 +631,33 @@ export async function runM3({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {})
             run: iter - warmups + 1,
             cycles: 20,
             cycleLatencyMs: summarizeSamples(cycleLatenciesMs, { unit: 'ms' }),
-            driverHeapCycle2Mb: heapCycle2Mb,
-            driverHeapCycle20Mb: heapCycle20Mb,
+            memoryByProcess: {
+              driverProcess: {
+                heapCycle2Mb,
+                heapCycle20Mb,
+                heapDeltaMb: Number((heapCycle20Mb - heapCycle2Mb).toFixed(3)),
+                rssCycle2Mb,
+                rssCycle20Mb,
+              },
+              graphicsEngineProcess: {
+                peakRssMb: stopRes.metrics?.memoryPeakRssMb ?? null,
+                peakHeapMb: stopRes.metrics?.memoryPeakHeapMb ?? null,
+                endRssMb: stopRes.metrics?.memoryEndMb?.rssMb ?? null,
+              },
+              electronMainProcess: 'Ver bloque electronUiM3 (separado por proceso)',
+              electronRendererProcess: 'Ver bloque electronUiM3 (separado por proceso)',
+              electronGpuProcess: 'Ver bloque electronUiM3 (separado por proceso)',
+            },
             driverHeapDeltaMb: Number((heapCycle20Mb - heapCycle2Mb).toFixed(3)),
-            driverRssCycle2Mb: rssCycle2Mb,
-            driverRssCycle20Mb: rssCycle20Mb,
             engineEndSseClients: endHealth.sseClients,
             enginePeakRssMb: stopRes.metrics?.memoryPeakRssMb ?? null,
             engineEventLoopP95Ms: stopRes.metrics?.eventLoopDelayMs?.p95 ?? null,
-            structuralParityFailures: parityFailures,
+            parityChecks: {
+              structuralDataParityFailures: structuralParityFailures,
+              domRepresentationParity: 'Ver bloque electronUiM3',
+              effectiveVisualParity: 'N/D (paridad visual en píxeles bajo OBS CEF físico fuera del alcance remoto)',
+            },
+            structuralParityFailures,
           });
         }
       } finally {
@@ -627,21 +674,25 @@ export async function runM3({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {})
         driverHeapDeltaMb: summarizeSamples(keptRuns.map((r) => r.driverHeapDeltaMb), { unit: 'MB' }),
         enginePeakRssMb: summarizeSamples(keptRuns.map((r) => r.enginePeakRssMb), { unit: 'MB' }),
         allZeroResidualSseClients: keptRuns.every((r) => r.engineEndSseClients === 0),
-        totalParityFailures: keptRuns.reduce((a, r) => a + r.structuralParityFailures, 0),
+        totalStructuralParityFailures: keptRuns.reduce((a, r) => a + r.structuralParityFailures, 0),
       },
       runs: keptRuns,
     };
   }
 
+  const electronUiM3 = electronResults?.cases?.uiPerfM3 ?? null;
   return {
     id: 'M3',
-    scope: 'Graphics Engine real + SSE 20 ciclos + AnimationLifecycleController + paridad estructural layerStack/graphicLayers (DOM/React/ResizeObserver/GPU requieren Electron UI)',
+    scope: 'Diferencia memoria del ejecutor, motor gráfico, Electron Main, Renderer y GPU; distingue paridad estructural de datos, representación DOM y paridad visual efectiva.',
     gcAvailable: typeof globalThis.gc === 'function',
     warmupsDiscarded: warmups,
+    electronUiM3: electronUiM3 ?? 'N/D (Electron UI no ejecutado)',
     unavailableMetrics: {
-      chromiumDomHeapRetentionMb: 'N/D (sin binario Electron 45.8.1)',
-      resizeAndMutationObserverCounts: 'N/D (requiere montaje React en Electron UI)',
-      obsCefVisualParity: 'N/D (OBS Studio real excluido)',
+      effectiveVisualPixelParityObsCef: 'N/D (OBS Studio CEF real excluido)',
+      ...(!electronUiM3 ? {
+        electronMainRendererGpuMemory: 'N/D (Electron UI no ejecutado)',
+        domRepresentationParity: 'N/D (Electron UI no ejecutado)',
+      } : {}),
     },
     byLayerCount,
   };
@@ -650,7 +701,7 @@ export async function runM3({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {})
 /**
  * M4 — 100, 1.000, and 2.000 synthetic validated resources.
  */
-export async function runM4({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {}) {
+export async function runM4({ warmups = 2, runs = 5, seed = DEFAULT_SEED, buildRoot = null } = {}) {
   const { exploreAssets, assetPage } = await import('../../../src/utils/libraryExplorer.ts');
   const sizes = [100, 1000, 2000];
   const byCatalogSize = {};
@@ -680,13 +731,13 @@ export async function runM4({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {})
 
     for (let iter = 0; iter < totalIter; iter += 1) {
       const isWarmup = iter < warmups;
-      const dirs = createIsolatedRuntimeDir(`om16a2-m4-${size}-`);
+      const dirs = createIsolatedRuntimeDir(`om16a3-m4-${size}-`);
       let engine = null;
       try {
         const seeded = await seedSyntheticLibraryCatalog(dirs.dataDir, size, seed + iter);
         const stationSeed = await buildSyntheticStation(seed + 4000 + iter, { customCount: 2 });
 
-        engine = await spawnIsolatedEngine({ dataDir: dirs.dataDir, keepDir: true, metricsSampleMs: 200 });
+        engine = await spawnIsolatedEngine({ dataDir: dirs.dataDir, keepDir: true, metricsSampleMs: 200, buildRoot });
         await engine.request('/api/station/state', {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
@@ -713,6 +764,7 @@ export async function runM4({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {})
           searchSamples.push(performance.now() - tQ0);
         }
 
+        const ioBeforeConc = await engine.readDiskIoSnapshot();
         let concurrentErrors = 0;
         const concurrentStateLatencies = [];
         const concurrentHealthLatencies = [];
@@ -772,6 +824,8 @@ export async function runM4({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {})
         }
 
         await Promise.all(batchPromises);
+        const ioAfterConc = await engine.readDiskIoSnapshot();
+        const concDiskIo = diffDiskIo(ioBeforeConc, ioAfterConc);
         const stopRes = await engine.stop();
         engine = null;
 
@@ -791,11 +845,13 @@ export async function runM4({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {})
             warmOpenMs: summarizeSamples(warmOpenSamples, { unit: 'ms' }),
             exploreAssetsSearchMs: summarizeSamples(searchSamples, { unit: 'ms' }),
             concurrent: {
+              composition: '10 PATCH /state + 10 GET /health + 4 GET /library + 2 POST /library (26 solicitudes simultáneas)',
               errors: concurrentErrors,
               statePatchMs: summarizeSamples(concurrentStateLatencies, { unit: 'ms' }),
               healthGetMs: summarizeSamples(concurrentHealthLatencies, { unit: 'ms' }),
               libraryGetMs: summarizeSamples(concurrentLibGetLatencies, { unit: 'ms' }),
               libraryPostSyncWriteMs: summarizeSamples(concurrentLibPostLatencies, { unit: 'ms' }),
+              instrumentedDiskIo: concDiskIo,
             },
             engineEventLoopDelayMs: stopRes.metrics?.eventLoopDelayMs ?? null,
             enginePeakRssMb: stopRes.metrics?.memoryPeakRssMb ?? null,
@@ -811,7 +867,7 @@ export async function runM4({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {})
     byCatalogSize[String(size)] = {
       catalogSize: size,
       runsExecuted: keptRuns.length,
-      coldDefinitionNote: 'Apertura fría = proceso Graphics Engine recién arrancado (caché de libraryStore y mediaStatCache vacías); la caché física del kernel (page cache) no se purga sin privilegios root.',
+      cacheCaveat: 'coldOpenProcessCacheMs usa un proceso Graphics Engine nuevo (caché de proceso fría), sin vaciar la caché física de páginas del SO (drop_caches prohibido sin root).',
       aggregate: {
         coldOpenProcessCacheMs: summarizeSamples(keptRuns.map((r) => r.coldOpenProcessCacheMs), { unit: 'ms' }),
         pooledWarmOpenMs: summarizeSamples(pooledWarmOpens, { unit: 'ms' }),
@@ -831,28 +887,30 @@ export async function runM4({ warmups = 2, runs = 5, seed = DEFAULT_SEED } = {})
 
   return {
     id: 'M4',
-    scope: 'Graphics Engine real + libraryStore.ts + mediaStore.ts + libraryExplorer.ts (100, 1.000 y 2.000 recursos validados; renderizado de miniaturas en DOM/GPU requiere Electron UI)',
+    scope: 'Graphics Engine real + libraryStore.ts + mediaStore.ts + libraryExplorer.ts (100, 1.000 y 2.000 recursos validados; 3 puntos no definen complejidad asintótica)',
     warmupsDiscarded: warmups,
     unavailableMetrics: {
-      rendererThumbnailDecodeAndDomMemoryMb: 'N/D (sin binario Electron 45.8.1)',
-      osColdDiskCachePurge: 'N/D (requiere privilegios root; prohibido alterar el sistema)',
+      osColdDiskPageCache: 'N/D (drop_caches requiere root; solo se aísla caché fría de proceso reiniciando el motor)',
+      thumbnailDomGpuDecodeMs: 'N/D (requiere cuadrícula de miniaturas en DOM/GPU)',
     },
     byCatalogSize,
   };
 }
 
-export async function runPerfBenchmarks(options = {}) {
-  const warmups = options.warmups ?? 2;
-  const runs = options.runs ?? 5;
-  const m1Seconds = options.m1Seconds ?? 60;
-  const m1Variant = options.m1Variant ?? 'both';
-  const seed = options.seed ?? DEFAULT_SEED;
-  const selected = new Set(options.scenarios ?? ['M1', 'M2', 'M3', 'M4']);
-
+export async function runPerfBenchmarks({
+  warmups = 2,
+  runs = 5,
+  m1Seconds = 60,
+  m1Variant = 'both',
+  scenarios = ['M1', 'M2', 'M3', 'M4'],
+  seed = DEFAULT_SEED,
+  buildRoot = null,
+  electronResults = null,
+} = {}) {
   const out = {};
-  if (selected.has('M1')) out.M1 = await runM1({ warmups, runs, phaseSeconds: m1Seconds, variant: m1Variant, seed });
-  if (selected.has('M2')) out.M2 = await runM2({ warmups, runs, seed });
-  if (selected.has('M3')) out.M3 = await runM3({ warmups, runs, seed });
-  if (selected.has('M4')) out.M4 = await runM4({ warmups, runs, seed });
+  if (scenarios.includes('M1')) out.M1 = await runM1({ warmups, runs, phaseSeconds: m1Seconds, variant: m1Variant, seed, buildRoot, electronResults });
+  if (scenarios.includes('M2')) out.M2 = await runM2({ warmups, runs, seed, buildRoot, electronResults });
+  if (scenarios.includes('M3')) out.M3 = await runM3({ warmups, runs, seed, buildRoot, electronResults });
+  if (scenarios.includes('M4')) out.M4 = await runM4({ warmups, runs, seed, buildRoot });
   return out;
 }

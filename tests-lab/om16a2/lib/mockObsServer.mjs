@@ -1,18 +1,20 @@
 /**
- * OBS MASTER V10 — OM-16A.2 Minimal Loopback OBS WebSocket v5 Double.
- * Bound strictly to `127.0.0.1:0` (ephemeral loopback). Records all RPCs
- * (separating read/stats polling from write/mutation commands) with zero
- * outbound network traffic and zero stream/record side effects.
+ * OBS MASTER V10 — OM-16A.3 Minimal Loopback OBS WebSocket v5 Double.
+ * Bound strictly to `127.0.0.1:0` (ephemeral loopback — NEVER default port 4455).
+ * Records all RPCs (separating read/stats polling from write/mutation commands),
+ * connections, and Identify handshakes with zero outbound network traffic and
+ * zero stream/record side effects.
  */
 import crypto from 'node:crypto';
 import http from 'node:http';
 
-const WRITE_RPC_TYPES = new Set([
+export const WRITE_RPC_TYPES = new Set([
   'SetCurrentProgramScene',
   'SetCurrentPreviewScene',
   'TriggerStudioModeTransition',
   'SetCurrentSceneTransition',
   'SetSceneItemEnabled',
+  'SetInputSettings',
   'CreateInput',
   'StartStream',
   'StopStream',
@@ -82,6 +84,60 @@ function decodeWsFrames(buffer) {
   return { messages, remaining: buffer.subarray(offset) };
 }
 
+export async function connectLoopbackObsWs(port, timeoutMs = 5000) {
+  return await new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    let reqCounter = 0;
+    const pending = new Map();
+    const events = [];
+    const timer = setTimeout(() => {
+      try { ws.close(); } catch { /* ignore */ }
+      reject(new Error(`Mock OBS WS handshake timeout on 127.0.0.1:${port}`));
+    }, timeoutMs);
+
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data));
+        if (msg.op === 0) {
+          ws.send(JSON.stringify({ op: 1, d: { rpcVersion: 1 } }));
+        } else if (msg.op === 2) {
+          clearTimeout(timer);
+          resolve({
+            request(requestType, requestData = {}) {
+              const requestId = `om16a3-${++reqCounter}`;
+              return new Promise((resReq, rejReq) => {
+                const t = setTimeout(() => {
+                  pending.delete(requestId);
+                  rejReq(new Error(`OBS WS RPC timeout: ${requestType}`));
+                }, 3000);
+                pending.set(requestId, { resReq, t });
+                ws.send(JSON.stringify({ op: 6, d: { requestType, requestId, requestData } }));
+              });
+            },
+            getEvents: () => [...events],
+            close() {
+              try { ws.close(); } catch { /* ignore */ }
+            },
+          });
+        } else if (msg.op === 5 && msg.d) {
+          events.push(msg.d);
+        } else if (msg.op === 7 && msg.d?.requestId) {
+          const entry = pending.get(msg.d.requestId);
+          if (entry) {
+            clearTimeout(entry.t);
+            pending.delete(msg.d.requestId);
+            entry.resReq(msg.d.responseData);
+          }
+        }
+      } catch { /* ignore */ }
+    };
+    ws.onerror = (err) => {
+      clearTimeout(timer);
+      reject(err instanceof Error ? err : new Error('Mock OBS WS error'));
+    };
+  });
+}
+
 export async function startMockObsServer(enginePort) {
   const origin = `http://127.0.0.1:${enginePort}`;
   const state = {
@@ -110,6 +166,15 @@ export async function startMockObsServer(enginePort) {
 
   const rpcs = [];
   const sockets = new Set();
+  let connectionsAccepted = 0;
+  let identifyHandshakes = 0;
+
+  function broadcastEvent(eventType, eventData) {
+    const frame = encodeWsFrame(JSON.stringify({ op: 5, d: { eventType, eventIntent: 1, eventData } }));
+    for (const s of sockets) {
+      try { s.write(frame); } catch { /* ignore */ }
+    }
+  }
 
   function handleRequest(requestType, requestData = {}) {
     rpcs.push({
@@ -148,6 +213,11 @@ export async function startMockObsServer(enginePort) {
           inputKind: 'browser_source',
           inputSettings: state.inputSettings[requestData.inputName] ?? { url: '' },
         };
+      case 'SetInputSettings': {
+        const prev = state.inputSettings[requestData.inputName] ?? {};
+        state.inputSettings[requestData.inputName] = { ...prev, ...(requestData.inputSettings ?? {}) };
+        return {};
+      }
       case 'GetStats':
         return {
           cpuUsage: 4.2,
@@ -173,7 +243,14 @@ export async function startMockObsServer(enginePort) {
       case 'SetSceneItemEnabled': {
         const list = state.scenes[requestData.sceneName] ?? [];
         const item = list.find((it) => it.sceneItemId === requestData.sceneItemId);
-        if (item) item.sceneItemEnabled = Boolean(requestData.sceneItemEnabled);
+        if (item) {
+          item.sceneItemEnabled = Boolean(requestData.sceneItemEnabled);
+          broadcastEvent('SceneItemEnableStateChanged', {
+            sceneName: requestData.sceneName,
+            sceneItemId: requestData.sceneItemId,
+            sceneItemEnabled: item.sceneItemEnabled,
+          });
+        }
         return {};
       }
       case 'SetCurrentPreviewScene':
@@ -181,6 +258,7 @@ export async function startMockObsServer(enginePort) {
         return {};
       case 'SetCurrentProgramScene':
         state.currentProgramScene = requestData.sceneName;
+        broadcastEvent('CurrentProgramSceneChanged', { sceneName: requestData.sceneName });
         return {};
       case 'SetStudioModeEnabled':
         state.studioMode = Boolean(requestData.studioModeEnabled);
@@ -209,6 +287,7 @@ export async function startMockObsServer(enginePort) {
       `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
     );
     sockets.add(socket);
+    connectionsAccepted += 1;
     socket.write(encodeWsFrame(JSON.stringify({
       op: 0,
       d: { obsWebSocketVersion: '5.5.0', rpcVersion: 1 },
@@ -227,6 +306,7 @@ export async function startMockObsServer(enginePort) {
         try {
           const frame = JSON.parse(msg.data);
           if (frame.op === 1) {
+            identifyHandshakes += 1;
             socket.write(encodeWsFrame(JSON.stringify({ op: 2, d: { negotiatedRpcVersion: 1 } })));
           } else if (frame.op === 6) {
             const { requestType, requestId, requestData } = frame.d;
@@ -255,9 +335,19 @@ export async function startMockObsServer(enginePort) {
 
   return {
     port,
+    getStats: () => ({
+      port,
+      connectionsAccepted,
+      identifyHandshakes,
+      activeSockets: sockets.size,
+      totalRpcs: rpcs.length,
+      writeRpcs: rpcs.filter((c) => c.isWrite).length,
+      readRpcs: rpcs.filter((c) => !c.isWrite).length,
+    }),
     getRpcMark: () => rpcs.length,
     getRpcsSince: (mark) => rpcs.slice(mark),
     getWriteRpcsSince: (mark) => rpcs.slice(mark).filter((c) => c.isWrite),
+    getReadRpcsSince: (mark) => rpcs.slice(mark).filter((c) => !c.isWrite),
     getAllRpcs: () => [...rpcs],
     getState: () => structuredClone(state),
     async close() {

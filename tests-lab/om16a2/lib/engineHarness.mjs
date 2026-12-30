@@ -1,11 +1,12 @@
 /**
- * OBS MASTER V10 — OM-16A.2 Isolated Graphics Engine Supervisor, SSE Observer & Loopback Proxy.
+ * OBS MASTER V10 — OM-16A.3 Isolated Graphics Engine Supervisor, Disk I/O Snapshots,
+ * SSE Observer & Loopback Telemetry/Fault Proxy.
  *
  * Isolation invariants:
  * - Always creates a fresh private temp dir (`mkdtempSync`), dedicated `STDQ_DATA_DIR`,
  *   and ephemeral loopback port (`OBS_MASTER_ENGINE_PORT=0`).
  * - Verifies engine identity (`/api/station/health`: service, protocolVersion, sha256(dataDir)).
- * - Never touches user AppData, production port 3000, or foreign processes.
+ * - Never touches user AppData, production port 3000, default OBS port 4455, or foreign processes.
  * - Cleans up child processes (SIGTERM -> SIGKILL fallback) and temp dirs even on error.
  */
 import assert from 'node:assert/strict';
@@ -14,7 +15,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -26,14 +27,26 @@ export function sha256FilePath(dir) {
   return crypto.createHash('sha256').update(path.resolve(dir), 'utf8').digest('hex');
 }
 
-export function detectEnvironmentCapabilities() {
+function hasCommand(cmd) {
+  try {
+    execFileSync('which', [cmd], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function detectEnvironmentCapabilities({ buildRoot = null } = {}) {
+  const effectiveBuildRoot = buildRoot ? path.resolve(buildRoot) : REPO_ROOT;
   const nvmrcPath = path.join(REPO_ROOT, '.nvmrc');
   const expectedNode = fs.existsSync(nvmrcPath) ? fs.readFileSync(nvmrcPath, 'utf8').trim() : null;
-  const distIndex = path.join(REPO_ROOT, 'dist', 'index.html');
-  const compiledEngine = path.join(REPO_ROOT, 'desktop-app', 'compiled', 'desktop-app', 'graphicsEngine.js');
-  const compiledServer = path.join(REPO_ROOT, 'desktop-app', 'compiled', 'desktop-app', 'server.js');
-  const electronBin = path.join(REPO_ROOT, 'desktop-app', 'node_modules', '.bin', 'electron');
-  const rootNodeModules = path.join(REPO_ROOT, 'node_modules');
+  const distDir = path.join(effectiveBuildRoot, 'dist');
+  const distIndex = path.join(distDir, 'index.html');
+  const compiledEngine = path.join(effectiveBuildRoot, 'desktop-app', 'compiled', 'desktop-app', 'graphicsEngine.js');
+  const compiledServer = path.join(effectiveBuildRoot, 'desktop-app', 'compiled', 'desktop-app', 'server.js');
+  const electronBin = path.join(effectiveBuildRoot, 'desktop-app', 'node_modules', '.bin', 'electron');
+  const rootNodeModules = path.join(effectiveBuildRoot, 'node_modules');
+  const hasXvfbRun = process.platform === 'linux' && hasCommand('xvfb-run');
 
   return {
     nodeVersion: process.versions.node,
@@ -42,9 +55,13 @@ export function detectEnvironmentCapabilities() {
     platform: process.platform,
     arch: process.arch,
     displayEnv: process.env.DISPLAY || null,
+    hasXvfbRun,
+    canLaunchElectronUi: fs.existsSync(electronBin) && fs.existsSync(distIndex) && (Boolean(process.env.DISPLAY) || hasXvfbRun || process.platform !== 'linux'),
     gcAvailable: typeof globalThis.gc === 'function',
+    usingExternalBuildRoot: Boolean(buildRoot && path.resolve(buildRoot) !== REPO_ROOT),
     hasRootNodeModules: fs.existsSync(rootNodeModules),
     hasDistBuild: fs.existsSync(distIndex),
+    distDirPath: fs.existsSync(distIndex) ? distDir : null,
     hasCompiledEngine: fs.existsSync(compiledEngine),
     hasCompiledServer: fs.existsSync(compiledServer),
     hasElectronBinary: fs.existsSync(electronBin),
@@ -54,7 +71,7 @@ export function detectEnvironmentCapabilities() {
   };
 }
 
-export function createIsolatedRuntimeDir(prefix = 'om16a2-') {
+export function createIsolatedRuntimeDir(prefix = 'om16a3-') {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const dataDir = path.join(root, 'data');
   const staticDir = path.join(root, 'static');
@@ -62,42 +79,73 @@ export function createIsolatedRuntimeDir(prefix = 'om16a2-') {
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   fs.mkdirSync(staticDir, { recursive: true, mode: 0o700 });
   fs.mkdirSync(userDataDir, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(path.join(staticDir, 'index.html'), '<!doctype html><title>OM-16A.2 Stub</title>\n');
+  fs.writeFileSync(path.join(staticDir, 'index.html'), '<!doctype html><title>OM-16A.3 Stub</title>\n');
   return {
     root,
     dataDir,
     staticDir,
     userDataDir,
     cleanup() {
-      // Ensure writable mode in case a fault test tightened temp dir permissions
+      // Restore writable permissions on temp dirs if a fault test tightened them
       try { fs.chmodSync(dataDir, 0o700); } catch { /* ignore */ }
+      try { fs.chmodSync(path.join(dataDir, 'media'), 0o700); } catch { /* ignore */ }
+      try { fs.chmodSync(path.join(dataDir, 'assets'), 0o700); } catch { /* ignore */ }
       fs.rmSync(root, { recursive: true, force: true });
     },
   };
 }
 
+export function diffDiskIo(before, after) {
+  if (!before || !after) {
+    return {
+      instrumented: false,
+      physicalAtomicWrites: null,
+      totalFsyncCalls: null,
+      fileFsyncCalls: null,
+      dirFsyncCalls: null,
+      writeSyscalls: null,
+      bytesWritten: null,
+      unlinkCalls: null,
+    };
+  }
+  return {
+    instrumented: Boolean(before.instrumented && after.instrumented),
+    physicalAtomicWrites: (after.totalPhysicalAtomicWrites ?? 0) - (before.totalPhysicalAtomicWrites ?? 0),
+    atomicRenamesSync: (after.atomicRenamesSync ?? 0) - (before.atomicRenamesSync ?? 0),
+    atomicRenamesAsync: (after.atomicRenamesAsync ?? 0) - (before.atomicRenamesAsync ?? 0),
+    totalFsyncCalls: (after.totalFsyncCalls ?? 0) - (before.totalFsyncCalls ?? 0),
+    fileFsyncCalls: (after.totalFileFsyncCalls ?? 0) - (before.totalFileFsyncCalls ?? 0),
+    dirFsyncCalls: (after.totalDirFsyncCalls ?? 0) - (before.totalDirFsyncCalls ?? 0),
+    writeSyscalls: (after.writeSyscallsTotal ?? 0) - (before.writeSyscallsTotal ?? 0),
+    bytesWritten: (after.bytesWrittenTotal ?? 0) - (before.bytesWrittenTotal ?? 0),
+    unlinkCalls: (after.unlinkCallsTotal ?? 0) - (before.unlinkCallsTotal ?? 0),
+  };
+}
+
 /**
  * Spawns the real production Graphics Engine on an ephemeral loopback port (`127.0.0.1:0`).
- * Uses compiled `graphicsEngine.js` when available, otherwise runs `desktop-app/graphicsEngine.ts`
- * directly with `--experimental-strip-types`.
+ * Uses compiled `graphicsEngine.js` when available (respecting `buildRoot`), otherwise runs
+ * `desktop-app/graphicsEngine.ts` directly with `--experimental-strip-types`.
  */
 export async function spawnIsolatedEngine(options = {}) {
-  const caps = detectEnvironmentCapabilities();
+  const caps = detectEnvironmentCapabilities({ buildRoot: options.buildRoot ?? null });
   const ownedDir = !options.dataDir;
   const dirs = ownedDir
-    ? createIsolatedRuntimeDir(options.prefix ?? 'om16a2-eng-')
+    ? createIsolatedRuntimeDir(options.prefix ?? 'om16a3-eng-')
     : {
         root: path.dirname(options.dataDir),
         dataDir: options.dataDir,
-        staticDir: options.staticDir ?? (caps.hasDistBuild ? path.join(REPO_ROOT, 'dist') : createIsolatedRuntimeDir('om16a2-static-').staticDir),
+        staticDir: options.staticDir ?? (caps.distDirPath || createIsolatedRuntimeDir('om16a3-static-').staticDir),
         userDataDir: options.userDataDir ?? path.join(path.dirname(options.dataDir), 'userData'),
         cleanup() {},
       };
 
-  const staticDir = options.staticDir ?? (caps.hasDistBuild ? path.join(REPO_ROOT, 'dist') : dirs.staticDir);
+  const staticDir = options.staticDir ?? (caps.distDirPath || dirs.staticDir);
   const useCompiled = caps.hasCompiledEngine && options.preferSource !== true;
   const entry = useCompiled ? caps.compiledEnginePath : caps.sourceEnginePath;
-  const metricsFile = path.join(dirs.root, `engine-metrics-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.json`);
+  const uid = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const metricsFile = path.join(dirs.root, `engine-metrics-${uid}.json`);
+  const ioMetricsFile = path.join(dirs.root, `engine-io-${uid}.json`);
 
   const nodeArgs = [];
   if (!useCompiled) nodeArgs.push('--experimental-strip-types');
@@ -115,6 +163,7 @@ export async function spawnIsolatedEngine(options = {}) {
     ...(options.collectMetrics !== false
       ? {
           OM16A2_ENGINE_METRICS_FILE: metricsFile,
+          OM16A2_ENGINE_IO_FILE: ioMetricsFile,
           OM16A2_METRICS_SAMPLE_MS: String(options.metricsSampleMs ?? 250),
         }
       : {}),
@@ -123,7 +172,7 @@ export async function spawnIsolatedEngine(options = {}) {
 
   const startHr = process.hrtime.bigint();
   const proc = spawn(process.execPath, nodeArgs, {
-    cwd: REPO_ROOT,
+    cwd: options.buildRoot ? path.resolve(options.buildRoot) : REPO_ROOT,
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -176,7 +225,7 @@ export async function spawnIsolatedEngine(options = {}) {
   let stopped = false;
 
   const stop = async (signal = 'SIGTERM') => {
-    if (stopped) return readMetrics();
+    if (stopped) return { metrics: readMetrics(), stopMs: 0 };
     stopped = true;
     const tStop = process.hrtime.bigint();
     if (proc.exitCode === null && proc.signalCode === null) {
@@ -202,8 +251,51 @@ export async function spawnIsolatedEngine(options = {}) {
   function readMetrics() {
     try {
       if (fs.existsSync(metricsFile)) {
-        const data = JSON.parse(fs.readFileSync(metricsFile, 'utf8'));
-        return data;
+        return JSON.parse(fs.readFileSync(metricsFile, 'utf8'));
+      }
+    } catch { /* ignore */ }
+    return null;
+  }
+
+  /**
+   * Captures an exact mid-run physical disk I/O snapshot from the running child engine via SIGUSR2.
+   */
+  async function readDiskIoSnapshot(timeoutMs = 1500) {
+    if (options.collectMetrics === false) return null;
+    if (proc.exitCode !== null || proc.signalCode !== null) {
+      return readMetrics()?.diskIo ?? null;
+    }
+    const prevCaptured = (() => {
+      try {
+        return fs.existsSync(ioMetricsFile) ? JSON.parse(fs.readFileSync(ioMetricsFile, 'utf8')).capturedAtMs : 0;
+      } catch {
+        return 0;
+      }
+    })();
+    const triggerTs = Date.now();
+    try {
+      proc.kill('SIGUSR2');
+    } catch {
+      return readMetrics()?.diskIo ?? null;
+    }
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        if (fs.existsSync(ioMetricsFile)) {
+          const parsed = JSON.parse(fs.readFileSync(ioMetricsFile, 'utf8'));
+          if (parsed && parsed.capturedAtMs >= triggerTs && parsed.capturedAtMs !== prevCaptured) {
+            return parsed.diskIo;
+          }
+          if (parsed && parsed.capturedAtMs >= triggerTs - 2 && prevCaptured === 0) {
+            return parsed.diskIo;
+          }
+        }
+      } catch { /* wait for atomic completion */ }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    try {
+      if (fs.existsSync(ioMetricsFile)) {
+        return JSON.parse(fs.readFileSync(ioMetricsFile, 'utf8')).diskIo ?? null;
       }
     } catch { /* ignore */ }
     return null;
@@ -224,6 +316,7 @@ export async function spawnIsolatedEngine(options = {}) {
     readStderr: () => stderr,
     readStdout: () => stdout,
     readMetrics,
+    readDiskIoSnapshot,
     async health() {
       const r = await fetch(`${baseUrl}/api/station/health`, { cache: 'no-store', signal: AbortSignal.timeout(3000) });
       return { status: r.status, body: await r.json() };
@@ -356,24 +449,80 @@ export function connectSseWatcher(baseUrl) {
 }
 
 /**
- * Transparent loopback HTTP proxy for traffic accounting and deterministic fault injection
- * (e.g. simulating 409, 503, or connection drop on a specific route without changing production code).
+ * Transparent loopback HTTP proxy for:
+ * - traffic accounting (counts, bytes, RTTs)
+ * - deterministic fault injection (`409`, `503`, connection drop)
+ * - optional `/__om16a3_bootstrap__` endpoint so Electron can seed `localStorage`
+ *   (e.g. `stdq_obs_connection_config`) on the exact app origin BEFORE loading the app bundle.
+ * - streaming SSE pass-through for `/api/station/events` so Electron UI works transparently via proxy.
  */
-export async function createLoopbackProxy(targetBaseUrl) {
+export async function createLoopbackProxy(targetBaseUrl, options = {}) {
   const target = new URL(targetBaseUrl);
   const requests = [];
   let faultInterceptor = null;
+  let bootstrapConfig = options.bootstrapObsConfig ?? null;
+  const onIoSnapshot = options.onIoSnapshot ?? null;
 
   const server = http.createServer((req, res) => {
     const t0 = process.hrtime.bigint();
+    const route = (req.url || '/').split('?')[0];
+
+    if (route === '/__om16a3_io_snapshot__' && req.method === 'GET' && onIoSnapshot) {
+      Promise.resolve(onIoSnapshot()).then((snap) => {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ diskIo: snap ?? null }));
+      }).catch((err) => {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: String(err?.message || err) }));
+      });
+      return;
+    }
+
+    // Pre-load bootstrap endpoint (zero production code loaded yet; sets localStorage on proxy origin)
+    if (route === '/__om16a3_bootstrap__' && req.method === 'GET') {
+      const cfgJson = JSON.stringify(bootstrapConfig ?? { host: '127.0.0.1', port: 0, autoConnect: false, useSsl: false });
+      const html = `<!doctype html><html><head><meta charset="utf-8"><title>OM16A3 Bootstrap</title></head><body><script>
+        try {
+          localStorage.clear();
+          localStorage.setItem('stdq_obs_connection_config', ${JSON.stringify(cfgJson)});
+        } catch (e) {}
+        window.__OM16A3_BOOTSTRAPPED__ = true;
+      </script></body></html>`;
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(html);
+      return;
+    }
+
+    // Stream SSE transparently without buffering
+    if (route === '/api/station/events' && req.method === 'GET') {
+      const proxyHeaders = { ...req.headers, host: `${target.hostname}:${target.port}` };
+      if (proxyHeaders.origin) proxyHeaders.origin = targetBaseUrl;
+      const upstream = http.request(
+        {
+          hostname: target.hostname,
+          port: target.port,
+          path: req.url,
+          method: 'GET',
+          headers: proxyHeaders,
+        },
+        (upRes) => {
+          res.writeHead(upRes.statusCode ?? 200, upRes.headers);
+          upRes.pipe(res);
+        },
+      );
+      upstream.on('error', () => { try { res.end(); } catch { /* ignore */ } });
+      req.on('close', () => { try { upstream.destroy(); } catch { /* ignore */ } });
+      upstream.end();
+      return;
+    }
+
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
-    req.on('end', () => {
+    req.on('end', async () => {
       const reqBody = Buffer.concat(chunks);
-      const route = (req.url || '/').split('?')[0];
 
       if (faultInterceptor) {
-        const decision = faultInterceptor({ method: req.method, route, url: req.url, body: reqBody, headers: req.headers });
+        const decision = await faultInterceptor({ method: req.method, route, url: req.url, body: reqBody, headers: req.headers });
         if (decision) {
           const rttMs = Number(process.hrtime.bigint() - t0) / 1e6;
           if (decision.drop) {
@@ -399,6 +548,12 @@ export async function createLoopbackProxy(targetBaseUrl) {
 
       const proxyHeaders = { ...req.headers, host: `${target.hostname}:${target.port}` };
       if (proxyHeaders.origin) proxyHeaders.origin = targetBaseUrl;
+      if (proxyHeaders.referer) {
+        try {
+          const refUrl = new URL(proxyHeaders.referer);
+          proxyHeaders.referer = `${targetBaseUrl}${refUrl.pathname}${refUrl.search}`;
+        } catch { /* ignore */ }
+      }
       const upstream = http.request(
         {
           hostname: target.hostname,
@@ -443,6 +598,7 @@ export async function createLoopbackProxy(targetBaseUrl) {
   return {
     port,
     baseUrl: proxyBaseUrl,
+    setBootstrapObsConfig(cfg) { bootstrapConfig = cfg; },
     setFaultInterceptor(fn) { faultInterceptor = fn; },
     getRequests() { return [...requests]; },
     resetRequests() { requests.length = 0; },
