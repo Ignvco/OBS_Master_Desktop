@@ -332,6 +332,22 @@ export function canonicalMediaRefKey(url: unknown): string | null {
 }
 
 /**
+ * Resolves the authoritative comparable target identity of a catalog asset entry for delete-time
+ * memory-vs-disk coherence verification (OM-16B.1 Closure):
+ * - Reuses `resolveLocalMediaReference()` for `/api/station/media/...` so query/fragment variants
+ *   map to the same canonical local file while malformed/traversal/non-UUID local paths return `null` (unverifiable).
+ * - Preserves non-local / system URL comparison via `canonicalMediaRefKey()` without expanding physical delete scope.
+ */
+export function resolveComparableAssetTargetKey(url: unknown): string | null {
+  const normalized = asNonEmptyString(url);
+  if (!normalized) return null;
+  if (normalized.startsWith(LOCAL_MEDIA_PREFIX)) {
+    return resolveLocalMediaReference(normalized)?.canonicalUrl ?? null;
+  }
+  return canonicalMediaRefKey(normalized);
+}
+
+/**
  * Extracts exact structured media URL references from an EditorialComponentConfig (or preset composition).
  * Never inspects free-text fields (name, headline, subtitle, title, quote, text, notes, label, tags, etc.).
  */

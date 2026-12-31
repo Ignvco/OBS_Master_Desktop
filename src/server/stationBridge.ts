@@ -26,6 +26,7 @@ import {
   assertAssetDeletable,
   executeSafeMediaDelete,
   recoverPendingMediaDeletes,
+  resolveComparableAssetTargetKey,
   validateAssetSave,
   validateNewlyIntroducedEpisodeSaveRefs,
   validateNewlyIntroducedPresetSaveRefs,
@@ -646,6 +647,21 @@ function prepareAuthoritativeDelete(assetId: string) {
 
   const diskAsset = diskLibrary.assets.find(a => a.id === assetId) ?? null;
   const memoryAsset = memoryLibrary?.assets.find(a => a.id === assetId) ?? null;
+
+  // OM-16B.1 Closure: When both memory and disk contain an entry for the same asset ID,
+  // compare their canonical targets before any destructive effect. Divergent or unverifiable
+  // targets fail closed (409 MEDIA_DELETE_STATE_UNKNOWN) without altering files, disk, or active view.
+  if (diskAsset && memoryAsset) {
+    const diskTargetKey = resolveComparableAssetTargetKey(diskAsset.url);
+    const memoryTargetKey = resolveComparableAssetTargetKey(memoryAsset.url);
+    if (!diskTargetKey || !memoryTargetKey || diskTargetKey !== memoryTargetKey) {
+      throw new PersistenceError(
+        'MEDIA_DELETE_STATE_UNKNOWN',
+        'El destino del recurso en memoria difiere de library.json en disco para el mismo identificador; operación destructiva bloqueada sin alterar datos.',
+        409,
+      );
+    }
+  }
 
   // Protect active & recoverable references across BOTH memory and disk snapshots (memory first so
   // an actively published in-memory asset keeps returning 409 MEDIA_IN_USE_PUBLISHED even if disk rolled back).

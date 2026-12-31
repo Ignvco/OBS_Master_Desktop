@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import {
   chmodSync,
@@ -39,6 +39,7 @@ const {
   extractLocalMediaFilename,
   findAssetReferences,
   recoverPendingMediaDeletes,
+  resolveComparableAssetTargetKey,
   resolveLocalMediaReference,
 } = await import('../server/mediaStore.ts');
 process.chdir(previousCwd);
@@ -1536,18 +1537,19 @@ test('R2.3 HTTP integración: studio-presets.json apartado temporalmente en sesi
   assert.equal((await fetch(`${base}${imgP.asset.url}`)).status, 404);
 });
 
-test('R2.4 unitario: evaluador OM16B1 contrasta evidence.runs frente a attemptStats, rechaza [1,2], [1,1,3], runs ausentes e inválidos con exit 3, y aprueba 3 o 4 intentos coherentes con las 28 aserciones', async () => {
+test('R2.4 unitario: evaluador OM16B1 contrasta evidence.runs frente a attemptStats, rechaza [1,2], [1,1,3], runs ausentes e inválidos con exit 3, y aprueba 3 o 4 intentos coherentes con las 29 aserciones', async () => {
   const statusModel: any = await import('../../tests-lab/om16a2/lib/statusModel.mjs');
   const { OM16B1_PHASE_CONTRACT, buildCaseRecord, makeAssertion, summarizeRunResults, HARNESS_STATUS, PRODUCT_RESULT, EXIT_CODES } = statusModel;
 
-  // Verify all 28 assertions (25 previous + 3 new R2) are present in the independent static contract
+  // Verify all 29 assertions (28 previous + closure A11) are present in the independent static contract
   const h021Req: string[] = OM16B1_PHASE_CONTRACT.requiredCaseAssertions['V-H02.1'];
   const h022Req: string[] = OM16B1_PHASE_CONTRACT.requiredCaseAssertions['V-H02.2'];
   assert.equal(h021Req.length, 18);
-  assert.equal(h022Req.length, 10);
+  assert.equal(h022Req.length, 11);
   assert.equal(h021Req.includes('H02.1-STATION-MEMORY-DISK-DIVERGENCE-SAFE'), true);
   assert.equal(h021Req.includes('H02.1-PRESETS-FILE-DISAPPEARED-FAIL-CLOSED'), true);
   assert.equal(h022Req.includes('H02.2-A10-COMMIT-ON-VALIDATED-DISK-CATALOG'), true);
+  assert.equal(h022Req.includes('H02.2-A11-SAME-ID-URL-DIVERGENCE-FAIL-CLOSED'), true);
 
   const makeValidObs = () => ({
     allControlsPassed: true,
@@ -1613,7 +1615,7 @@ test('R2.4 unitario: evaluador OM16B1 contrasta evidence.runs frente a attemptSt
   const s3 = summarizeRunResults({ allCases: makeCases(3), obsControlsReport: makeValidObs(), strictMode: true });
   assert.equal(s3.phaseVerdicts.OM16B1.approved, true);
   assert.equal(s3.phaseVerdicts.OM16B1.status, 'APPROVED');
-  assert.equal(s3.phaseVerdicts.OM16B1.mandatoryAssertionsPassed, 28);
+  assert.equal(s3.phaseVerdicts.OM16B1.mandatoryAssertionsPassed, 29);
   assert.equal(s3.exitCode, EXIT_CODES.OK);
 
   const s4 = summarizeRunResults({ allCases: makeCases(4), obsControlsReport: makeValidObs(), strictMode: true });
@@ -1625,4 +1627,153 @@ test('R2.4 unitario: evaluador OM16B1 contrasta evidence.runs frente a attemptSt
   const sQuick = summarizeRunResults({ allCases: runs113, obsControlsReport: makeValidObs(), strictMode: false });
   assert.equal(sQuick.exitCode, EXIT_CODES.OK);
   assert.equal(sQuick.phaseVerdicts.OM16B1.approved, false);
+});
+
+// =============================================================================
+// 6. OM-16B.1 CLOSURE REGRESSION TESTS (Same-ID memory A vs disk C URL divergence)
+// =============================================================================
+
+test('Cierre OM-16B.1 unitario: resolveComparableAssetTargetKey normaliza medios locales válidos, marca malformados como no verificables y conserva no locales', () => {
+  const uuidA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const uuidC = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const urlA = `/api/station/media/${uuidA}.png`;
+  const urlC = `/api/station/media/${uuidC}.png`;
+
+  assert.equal(resolveComparableAssetTargetKey(urlA), urlA);
+  assert.equal(resolveComparableAssetTargetKey(`${urlA}?v=2#hero`), urlA);
+  assert.notEqual(resolveComparableAssetTargetKey(urlA), resolveComparableAssetTargetKey(urlC));
+
+  // Malformed local paths MUST return null (unverifiable -> fail closed 409)
+  assert.equal(resolveComparableAssetTargetKey('/api/station/media/../escape.png'), null);
+  assert.equal(resolveComparableAssetTargetKey('/api/station/media/not-a-uuid.png'), null);
+  assert.equal(resolveComparableAssetTargetKey('/api/station/media/%2e%2e/a.png'), null);
+  assert.equal(resolveComparableAssetTargetKey(''), null);
+  assert.equal(resolveComparableAssetTargetKey('   '), null);
+  assert.equal(resolveComparableAssetTargetKey(null), null);
+
+  // Non-local / system assets compare verbatim and never collide with local media
+  assert.equal(resolveComparableAssetTargetKey('/assets/stdq-logo-oficial.png'), '/assets/stdq-logo-oficial.png');
+  assert.equal(resolveComparableAssetTargetKey('https://example.com/banner.png'), 'https://example.com/banner.png');
+  assert.notEqual(resolveComparableAssetTargetKey(urlA), resolveComparableAssetTargetKey('/assets/stdq-logo-oficial.png'));
+});
+
+test('Cierre OM-16B.1 HTTP integración: entrada X apuntando a A en memoria y a C en disco devuelve 409 MEDIA_DELETE_STATE_UNKNOWN en ambas vías sin alterar A, C, vista activa ni disco, y preserva los 4 controles', async () => {
+  const libPath = join(dataDir, 'library.json');
+  const { isLibrary } = await import('../utils/libraryCatalog.ts');
+
+  const verifyRouteDivergence = async (routeKind: 'media-delete' | 'library-asset-delete') => {
+    const imgA = await uploadTestPng(`closure-http-A-${routeKind}`);
+    // Populate warm cache so memory sees entry X -> A
+    assert.equal((await fetch(`${base}/api/station/library`)).status, 200);
+
+    // Create distinct local PNG C with valid UUID path in media/ (keeping A untouched)
+    const cUuid = randomUUID();
+    const cFilename = `${cUuid}.png`;
+    const cUrl = `/api/station/media/${cFilename}`;
+    const cBytes = taggedPng(`closure-http-C-${routeKind}-${cUuid}`);
+    const cHash = sha256(cBytes);
+    assert.notEqual(imgA.hash, cHash);
+    writeFileSync(join(dataDir, 'media', cFilename), cBytes, { mode: 0o600 });
+
+    // Edit ONLY X.url on disk library.json -> C (same X.id, no other entry shares C)
+    const diskLib = JSON.parse(readFileSync(libPath, 'utf8'));
+    diskLib.assets = diskLib.assets.map((entry: MediaAsset) => (entry.id === imgA.asset.id ? { ...entry, url: cUrl } : entry));
+    assert.equal(isLibrary(diskLib), true);
+    const mutatedBytes = Buffer.from(JSON.stringify(diskLib, null, 2), 'utf8');
+    writeFileSync(libPath, mutatedBytes);
+
+    // Pre-delete assertions: GET /library still shows X -> A, GET A 200 + SHA, GET C 200 + SHA
+    const preLib = (await (await fetch(`${base}/api/station/library`)).json()).library as LibraryCatalog;
+    assert.equal(preLib.assets.find(a => a.id === imgA.asset.id)?.url, imgA.asset.url);
+    const preGetA = await fetch(`${base}${imgA.asset.url}`);
+    assert.equal(preGetA.status, 200);
+    assert.equal(sha256(Buffer.from(await preGetA.arrayBuffer())), imgA.hash);
+    const preGetC = await fetch(`${base}${cUrl}`);
+    assert.equal(preGetC.status, 200);
+    assert.equal(sha256(Buffer.from(await preGetC.arrayBuffer())), cHash);
+
+    // Execute delete on the route under test
+    const delRes = routeKind === 'media-delete'
+      ? await fetch(`${base}/api/station/media-delete`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: imgA.asset.id }),
+        })
+      : await fetch(`${base}/api/station/library`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'asset.delete', id: imgA.asset.id }),
+        });
+    assert.equal(delRes.status, 409);
+    assert.equal((await delRes.json()).code, 'MEDIA_DELETE_STATE_UNKNOWN');
+
+    // Immediate post-reject assertions: active view still X -> A, disk bytes untouched, both A & C intact
+    const immLib = (await (await fetch(`${base}/api/station/library`)).json()).library as LibraryCatalog;
+    assert.equal(immLib.assets.find(a => a.id === imgA.asset.id)?.url, imgA.asset.url);
+    assert.equal(Buffer.compare(readFileSync(libPath), mutatedBytes), 0, 'library.json en disco no debe alterarse');
+    const immGetA = await fetch(`${base}${imgA.asset.url}`);
+    assert.equal(immGetA.status, 200);
+    assert.equal(sha256(Buffer.from(await immGetA.arrayBuffer())), imgA.hash);
+    const immGetC = await fetch(`${base}${cUrl}`);
+    assert.equal(immGetC.status, 200);
+    assert.equal(sha256(Buffer.from(await immGetC.arrayBuffer())), cHash);
+
+    // Simulate restart (resetLibraryCache): engine reads unaltered legitimate disk version X -> C, both files intact
+    resetLibraryCache();
+    const restartLib = (await (await fetch(`${base}/api/station/library`)).json()).library as LibraryCatalog;
+    const restartEntry = restartLib.assets.find(a => a.id === imgA.asset.id);
+    assert.equal(restartEntry?.url, cUrl);
+    assert.equal(restartEntry?.isMissing, false);
+    assert.equal((await fetch(`${base}${imgA.asset.url}`)).status, 200);
+    assert.equal((await fetch(`${base}${cUrl}`)).status, 200);
+  };
+
+  await verifyRouteDivergence('media-delete');
+  await verifyRouteDivergence('library-asset-delete');
+
+  // Control 1: Name edited on disk without changing URL -> delete succeeds (200 -> 404)
+  const ctrlRen = await uploadTestPng('closure-ctrl-rename');
+  assert.equal((await fetch(`${base}/api/station/library`)).status, 200);
+  const libRen = JSON.parse(readFileSync(libPath, 'utf8'));
+  libRen.assets = libRen.assets.map((e: MediaAsset) => (e.id === ctrlRen.asset.id ? { ...e, name: 'Solo-cambio-nombre' } : e));
+  writeFileSync(libPath, JSON.stringify(libRen, null, 2), 'utf8');
+  assert.equal((await fetch(`${base}/api/station/media-delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: ctrlRen.asset.id }),
+  })).status, 200);
+  assert.equal((await fetch(`${base}${ctrlRen.asset.url}`)).status, 404);
+
+  // Control 2: Two legitimate IDs sharing same physical file -> deleting X succeeds while physical file stays for Y
+  const ctrlSh = await uploadTestPng('closure-ctrl-shared');
+  assert.equal((await fetch(`${base}/api/station/library`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'asset.save', asset: { ...ctrlSh.asset, id: 'closure-http-shared-Y', name: 'Alias Y' } }),
+  })).status, 200);
+  assert.equal((await fetch(`${base}/api/station/media-delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: ctrlSh.asset.id }),
+  })).status, 200);
+  assert.equal((await fetch(`${base}${ctrlSh.asset.url}`)).status, 200);
+
+  // Control 3: Coherent free resource -> delete succeeds (200 -> 404)
+  const ctrlFree = await uploadTestPng('closure-ctrl-free');
+  assert.equal((await fetch(`${base}/api/station/media-delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: ctrlFree.asset.id }),
+  })).status, 200);
+  assert.equal((await fetch(`${base}${ctrlFree.asset.url}`)).status, 404);
+
+  // Control 4: Cold start without warm cache -> resetLibraryCache() then delete immediately -> 200 -> 404
+  const ctrlCold = await uploadTestPng('closure-ctrl-cold');
+  resetLibraryCache();
+  assert.equal((await fetch(`${base}/api/station/media-delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: ctrlCold.asset.id }),
+  })).status, 200);
+  assert.equal((await fetch(`${base}${ctrlCold.asset.url}`)).status, 404);
 });
