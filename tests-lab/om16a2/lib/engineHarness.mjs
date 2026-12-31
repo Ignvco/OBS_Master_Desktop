@@ -521,28 +521,67 @@ export async function createLoopbackProxy(targetBaseUrl, options = {}) {
     req.on('end', async () => {
       const reqBody = Buffer.concat(chunks);
 
+      if (route === '/__om16a3_fault__' && req.method === 'POST') {
+        try {
+          const cfg = JSON.parse(reqBody.toString('utf8') || '{}');
+          if (!cfg || !cfg.active) {
+            faultInterceptor = null;
+          } else {
+            let remaining = Number.isInteger(cfg.count) ? cfg.count : 1;
+            const targetRoutes = Array.isArray(cfg.routes) ? cfg.routes : (cfg.route ? [cfg.route] : []);
+            const targetMethods = Array.isArray(cfg.methods) ? cfg.methods : (cfg.method ? [cfg.method] : ['PATCH', 'POST']);
+            faultInterceptor = (r) => {
+              if (remaining <= 0) return null;
+              if (targetRoutes.length && !targetRoutes.includes(r.route)) return null;
+              if (targetMethods.length && !targetMethods.includes(r.method)) return null;
+              remaining -= 1;
+              return {
+                status: cfg.status ?? 503,
+                body: cfg.body ?? { code: 'PERMISSION_DENIED', error: 'Fallo simulado de almacenamiento (503)' },
+                drop: Boolean(cfg.drop),
+                dropAfterUpstream: Boolean(cfg.dropAfterUpstream),
+                label: cfg.label ?? 'UI_INJECTED_FAULT',
+              };
+            };
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: true }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: String(err?.message || err) }));
+        }
+        return;
+      }
+
+      let dropAfterUpstream = false;
+      let dropAfterLabel = 'DROP_AFTER_UPSTREAM';
       if (faultInterceptor) {
         const decision = await faultInterceptor({ method: req.method, route, url: req.url, body: reqBody, headers: req.headers });
         if (decision) {
-          const rttMs = Number(process.hrtime.bigint() - t0) / 1e6;
-          if (decision.drop) {
-            requests.push({ method: req.method, route, status: 0, reqBytes: reqBody.length, resBytes: 0, rttMs, fault: 'DROP' });
-            req.socket.destroy();
+          if (decision.dropAfterUpstream) {
+            dropAfterUpstream = true;
+            dropAfterLabel = decision.label ?? 'DROP_AFTER_UPSTREAM';
+          } else {
+            const rttMs = Number(process.hrtime.bigint() - t0) / 1e6;
+            if (decision.drop) {
+              requests.push({ method: req.method, route, status: 0, reqBytes: reqBody.length, resBytes: 0, rttMs, fault: 'DROP' });
+              req.socket.destroy();
+              return;
+            }
+            const payload = JSON.stringify(decision.body ?? { error: 'Simulated fault' });
+            res.writeHead(decision.status ?? 503, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(payload);
+            requests.push({
+              method: req.method,
+              route,
+              status: decision.status ?? 503,
+              reqBytes: reqBody.length,
+              resBytes: Buffer.byteLength(payload),
+              rttMs,
+              fault: decision.label ?? `HTTP_${decision.status ?? 503}`,
+            });
             return;
           }
-          const payload = JSON.stringify(decision.body ?? { error: 'Simulated fault' });
-          res.writeHead(decision.status ?? 503, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(payload);
-          requests.push({
-            method: req.method,
-            route,
-            status: decision.status ?? 503,
-            reqBytes: reqBody.length,
-            resBytes: Buffer.byteLength(payload),
-            rttMs,
-            fault: decision.label ?? `HTTP_${decision.status ?? 503}`,
-          });
-          return;
         }
       }
 
@@ -568,6 +607,20 @@ export async function createLoopbackProxy(targetBaseUrl, options = {}) {
           upRes.on('end', () => {
             const resBody = Buffer.concat(resChunks);
             const rttMs = Number(process.hrtime.bigint() - t0) / 1e6;
+            if (dropAfterUpstream) {
+              requests.push({
+                method: req.method,
+                route,
+                status: 0,
+                upstreamStatus: upRes.statusCode ?? 0,
+                reqBytes: reqBody.length,
+                resBytes: 0,
+                rttMs: Number(rttMs.toFixed(3)),
+                fault: dropAfterLabel,
+              });
+              req.socket.destroy();
+              return;
+            }
             requests.push({
               method: req.method,
               route,

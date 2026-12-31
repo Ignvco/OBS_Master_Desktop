@@ -1018,6 +1018,255 @@ app.whenReady().then(async () => {
       };
     }
 
+    // -----------------------------------------------------------------------
+    // H03.2 — Real Electron UI tag edit in Biblioteca when station=R2 and library=R1
+    // -----------------------------------------------------------------------
+    if (SCENARIOS.includes('H03.2')) {
+      const stBefore = (await directEngineFetch('/api/station/state')).json?.state;
+      const baseEp = stBefore?.episode;
+      if (!baseEp || !Array.isArray(baseEp.rundown) || baseEp.rundown.length < 3) {
+        throw new Error('H03.2 UI requires an active episode with at least 3 rundown blocks');
+      }
+      const r1Ep = JSON.parse(JSON.stringify(baseEp));
+      const r1Order = r1Ep.rundown.map((b) => b.id);
+      // Seed library.json with stale R1
+      const libSeedRes = await directEngineFetch('/api/station/library', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'episode.save', episode: r1Ep }),
+      });
+      if (libSeedRes.status !== 200) throw new Error(`H03.2 UI library seed failed: ${libSeedRes.status}`);
+
+      // Advance station.json to R2 (swap blocks 1 & 2) without updating library.json
+      const r2Rundown = [...r1Ep.rundown];
+      const tmpB = r2Rundown[1];
+      r2Rundown[1] = r2Rundown[2];
+      r2Rundown[2] = tmpB;
+      const r2Ep = { ...r1Ep, rundown: r2Rundown.map((b, idx) => ({ ...b, order: idx + 1 })) };
+      const r2Order = r2Ep.rundown.map((b) => b.id);
+      const stSeedRes = await directEngineFetch('/api/station/state', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ episode: r2Ep }),
+      });
+      if (stSeedRes.status !== 200) throw new Error(`H03.2 UI station R2 seed failed: ${stSeedRes.status}`);
+
+      await reloadAppClean(mainWin);
+      await navigateSpace(mainWin, 'Biblioteca', 'biblioteca');
+      const formReady = await waitForCondition(
+        mainWin,
+        `Array.from(document.querySelectorAll('label')).some(l => /Etiquetas/i.test(l.textContent || '') && l.querySelector('input'))`,
+        10_000,
+      );
+      if (!formReady) throw new Error('H03.2 UI: Biblioteca episode tags input did not render');
+
+      const uiTag = 'UI-Tag-H032';
+      const clickTrace = await mainWin.webContents.executeJavaScript(`
+        (async () => {
+          const reqs = [];
+          const origFetch = window.fetch;
+          window.fetch = async (inp, init) => {
+            const url = typeof inp === 'string' ? inp : (inp && inp.url) || '';
+            const method = String((init && init.method) || 'GET').toUpperCase();
+            const res = await origFetch(inp, init);
+            if (url.includes('/api/station/state') || url.includes('/api/station/library')) {
+              reqs.push({ url, method, status: res.status });
+            }
+            return res;
+          };
+          try {
+            const label = Array.from(document.querySelectorAll('label')).find(l => /Etiquetas\\s*\\(separadas por coma\\)/i.test(l.textContent || ''));
+            const input = label && label.querySelector('input');
+            if (!input) throw new Error('Etiquetas input not found');
+            const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+            const prevVal = input.value || '';
+            const nextVal = prevVal ? (prevVal + ', ${uiTag}') : '${uiTag}';
+            setter.call(input, nextVal);
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            await new Promise(r => setTimeout(r, 80));
+            const saveBtn = Array.from(document.querySelectorAll('button')).find(b => /Guardar cambios/i.test((b.textContent || '').trim()));
+            if (!saveBtn || saveBtn.disabled) throw new Error('Guardar cambios button missing or disabled');
+            saveBtn.click();
+            const deadline = Date.now() + 6000;
+            while (Date.now() < deadline) {
+              await new Promise(r => setTimeout(r, 60));
+              if (!saveBtn.disabled && reqs.length > 0) break;
+            }
+            await new Promise(r => setTimeout(r, 250));
+            const toasts = Array.from(document.querySelectorAll('[role="status"], [role="alert"], .toast, [data-toast]'))
+              .map(el => (el.textContent || '').replace(/\\s+/g, ' ').trim())
+              .filter(Boolean);
+            const bodySnippet = (document.body.textContent || '').replace(/\\s+/g, ' ');
+            const sawSuccess = /Datos del episodio guardados/i.test(bodySnippet);
+            const sawError = /Operación no completada|No se pudo guardar|Conflicto/i.test(bodySnippet);
+            return { reqs, toasts, sawSuccess, sawError, inputValueAfter: input.value };
+          } finally {
+            window.fetch = origFetch;
+          }
+        })()
+      `);
+
+      // Reload app cleanly and verify persisted state in BOTH stores
+      await reloadAppClean(mainWin);
+      const stAfter = (await directEngineFetch('/api/station/state')).json?.state?.episode;
+      const libAfter = (await directEngineFetch('/api/station/library')).json?.library?.episodes?.find((e) => e.id === r2Ep.id);
+      const stOrderAfter = (stAfter?.rundown || []).map((b) => b.id);
+      const libOrderAfter = (libAfter?.rundown || []).map((b) => b.id);
+      const stationPreservedR2 = JSON.stringify(stOrderAfter) === JSON.stringify(r2Order);
+      const libraryPreservedR2 = JSON.stringify(libOrderAfter) === JSON.stringify(r2Order);
+      const tagPersistedBoth = Boolean(stAfter?.tags?.includes(uiTag) && libAfter?.tags?.includes(uiTag));
+      const writeReqs = (clickTrace.reqs || []).filter((r) => r.method === 'PATCH' || r.method === 'POST');
+
+      report.cases.H03_2 = {
+        executed: true,
+        r1Order: r1Order.slice(0, 4),
+        r2Order: r2Order.slice(0, 4),
+        stationOrderAfter: stOrderAfter.slice(0, 4),
+        libraryOrderAfter: libOrderAfter.slice(0, 4),
+        stationPreservedR2,
+        libraryPreservedR2,
+        tagPersistedBoth,
+        writeRequestsOnSingleClick: writeReqs.length,
+        requests: clickTrace.reqs,
+        sawSuccess: clickTrace.sawSuccess,
+        sawError: clickTrace.sawError,
+        toasts: clickTrace.toasts,
+        passed: stationPreservedR2 && libraryPreservedR2 && tagPersistedBoth,
+      };
+    }
+
+    // -----------------------------------------------------------------------
+    // H03.1 — Real Electron UI save failure (503 via proxy) -> visible alert, no false success, draft preserved, retry recovers
+    // -----------------------------------------------------------------------
+    if (SCENARIOS.includes('H03.1')) {
+      await reloadAppClean(mainWin);
+      await navigateSpace(mainWin, 'Biblioteca', 'biblioteca');
+      const formReady = await waitForCondition(
+        mainWin,
+        `Array.from(document.querySelectorAll('label')).some(l => /Etiquetas/i.test(l.textContent || '') && l.querySelector('input'))`,
+        10_000,
+      );
+      if (!formReady) throw new Error('H03.1 UI: Biblioteca episode tags input did not render');
+
+      // Arm proxy 503 on next PATCH /api/station/state write (detects legacy false-success + silent divergence!)
+      await fetch(`${APP_URL}/__om16a3_fault__`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          active: true,
+          count: 1,
+          routes: ['/api/station/state'],
+          methods: ['PATCH'],
+          status: 503,
+          body: { code: 'PERMISSION_DENIED', error: 'Fallo 503 simulado en estación' },
+          label: 'H031_UI_STATION_503',
+        }),
+      });
+
+      const retryTag = 'UI-Retry-H031';
+      const failStep = await mainWin.webContents.executeJavaScript(`
+        (async () => {
+          const reqs = [];
+          const origFetch = window.fetch;
+          window.fetch = async (inp, init) => {
+            const url = typeof inp === 'string' ? inp : (inp && inp.url) || '';
+            const method = String((init && init.method) || 'GET').toUpperCase();
+            const res = await origFetch(inp, init);
+            if (url.includes('/api/station/state') || url.includes('/api/station/library')) {
+              reqs.push({ url, method, status: res.status });
+            }
+            return res;
+          };
+          try {
+            const label = Array.from(document.querySelectorAll('label')).find(l => /Etiquetas\\s*\\(separadas por coma\\)/i.test(l.textContent || ''));
+            const input = label && label.querySelector('input');
+            if (!input) throw new Error('Etiquetas input not found');
+            const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+            const prevVal = input.value || '';
+            const nextVal = prevVal ? (prevVal + ', ${retryTag}') : '${retryTag}';
+            setter.call(input, nextVal);
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            await new Promise(r => setTimeout(r, 80));
+            const saveBtn = Array.from(document.querySelectorAll('button')).find(b => /Guardar cambios/i.test((b.textContent || '').trim()));
+            if (!saveBtn || saveBtn.disabled) throw new Error('Guardar cambios button missing or disabled');
+            saveBtn.click();
+            const deadline = Date.now() + 6000;
+            while (Date.now() < deadline) {
+              await new Promise(r => setTimeout(r, 60));
+              if (!saveBtn.disabled && reqs.length > 0) break;
+            }
+            await new Promise(r => setTimeout(r, 250));
+            const bodyText = (document.body.textContent || '').replace(/\\s+/g, ' ');
+            const alerts = Array.from(document.querySelectorAll('[role="alert"]'))
+              .map(el => (el.textContent || '').replace(/\\s+/g, ' ').trim())
+              .filter(Boolean);
+            const sawError = /Fallo 503|Operación no completada|No se pudo guardar|Error al guardar/i.test(bodyText);
+            const sawFalseSuccess = /Datos del episodio guardados/i.test(bodyText);
+            const draftPreserved = (input.value || '').includes('${retryTag}');
+            return { reqs, alerts, sawError, sawFalseSuccess, draftPreserved, inputValue: input.value };
+          } finally {
+            window.fetch = origFetch;
+          }
+        })()
+      `);
+
+      // Disarm proxy fault and check whether station and library stayed coherent on failure
+      await fetch(`${APP_URL}/__om16a3_fault__`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ active: false }),
+      });
+      const stAfterFail = (await directEngineFetch('/api/station/state')).json?.state?.episode;
+      const libAfterFail = (await directEngineFetch('/api/station/library')).json?.library?.episodes?.find((e) => e.id === stAfterFail?.id);
+      const divergedOnFail = Boolean(stAfterFail?.tags?.includes(retryTag)) !== Boolean(libAfterFail?.tags?.includes(retryTag));
+
+      // Retry save via UI button ("Reintentar" or "Guardar cambios")
+      const retryStep = await mainWin.webContents.executeJavaScript(`
+        (async () => {
+          const reqs = [];
+          const origFetch = window.fetch;
+          window.fetch = async (inp, init) => {
+            const url = typeof inp === 'string' ? inp : (inp && inp.url) || '';
+            const method = String((init && init.method) || 'GET').toUpperCase();
+            const res = await origFetch(inp, init);
+            if (url.includes('/api/station/state') || url.includes('/api/station/library')) {
+              reqs.push({ url, method, status: res.status });
+            }
+            return res;
+          };
+          try {
+            const retryBtn = Array.from(document.querySelectorAll('button')).find(b => /Reintentar/i.test((b.textContent || '').trim()) && !b.disabled)
+              || Array.from(document.querySelectorAll('button')).find(b => /Guardar cambios/i.test((b.textContent || '').trim()) && !b.disabled);
+            if (!retryBtn) return { clicked: false, reqs };
+            retryBtn.click();
+            const deadline = Date.now() + 6000;
+            while (Date.now() < deadline) {
+              await new Promise(r => setTimeout(r, 60));
+              if (!retryBtn.disabled && reqs.length > 0) break;
+            }
+            await new Promise(r => setTimeout(r, 250));
+            return { clicked: true, label: (retryBtn.textContent || '').trim(), reqs };
+          } finally {
+            window.fetch = origFetch;
+          }
+        })()
+      `);
+
+      await reloadAppClean(mainWin);
+      const stAfterRetry = (await directEngineFetch('/api/station/state')).json?.state?.episode;
+      const libAfterRetry = (await directEngineFetch('/api/station/library')).json?.library?.episodes?.find((e) => e.id === stAfterRetry?.id);
+      const recoveredBoth = Boolean(stAfterRetry?.tags?.includes(retryTag) && libAfterRetry?.tags?.includes(retryTag));
+
+      report.cases.H03_1 = {
+        executed: true,
+        failStep,
+        divergedOnFail,
+        retryStep,
+        recoveredBoth,
+        passed: failStep.sawError && !failStep.sawFalseSuccess && failStep.draftPreserved && !divergedOnFail && recoveredBoth,
+      };
+    }
+
     // Collect renderer errors recorded during execution
     const collectedPageErrors = await mainWin.webContents.executeJavaScript(`window.__OM16A3_ERRORS__ || []`);
     pageErrors.push(...collectedPageErrors);
