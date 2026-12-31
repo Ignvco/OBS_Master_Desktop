@@ -1,8 +1,23 @@
 import type { EpisodeData, LibraryCatalog, LibrarySettings, MediaAsset } from '../types';
+import { EpisodeConflictError } from './sharedStation';
 
 async function parseResponse<T>(response: Response): Promise<T> {
   const payload = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(payload.error || `Error ${response.status} del servicio local`);
+  if (!response.ok) {
+    if (response.status === 409 && payload?.code === 'EPISODE_CONFLICT') {
+      throw new EpisodeConflictError(
+        typeof payload.error === 'string' ? payload.error : 'Conflicto de edición en el episodio',
+        {
+          conflictType: typeof payload.conflictType === 'string' ? payload.conflictType : undefined,
+          conflicts: Array.isArray(payload.conflicts) ? payload.conflicts : [],
+          currentEpisode: payload.currentEpisode,
+          currentRevision: typeof payload.currentRevision === 'number' ? payload.currentRevision : undefined,
+          epoch: typeof payload.epoch === 'string' ? payload.epoch : undefined,
+        },
+      );
+    }
+    throw new Error(payload.error || `Error ${response.status} del servicio local`);
+  }
   return payload as T;
 }
 
@@ -17,8 +32,19 @@ export class LibraryService {
     }))).library;
   }
 
-  static saveEpisode(episode: EpisodeData): Promise<LibraryCatalog> {
-    return this.action({ action: 'episode.save', episode });
+  static saveEpisode(
+    episode: EpisodeData,
+    options?: { baseEpisode?: EpisodeData; changedFields?: readonly string[] },
+  ): Promise<LibraryCatalog> {
+    return this.action({
+      action: 'episode.save',
+      episode,
+      ...(options?.baseEpisode ? { baseEpisode: options.baseEpisode } : {}),
+      ...(options?.changedFields ? { changedFields: [...options.changedFields] } : {}),
+    });
+  }
+  static reconcileEpisode(): Promise<LibraryCatalog> {
+    return this.action({ action: 'episode.reconcile' });
   }
   static deleteEpisode(id: string): Promise<LibraryCatalog> {
     return this.action({ action: 'episode.delete', id });

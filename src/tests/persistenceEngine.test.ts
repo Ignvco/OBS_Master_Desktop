@@ -33,6 +33,7 @@ import {
   recoverPendingTransactions,
   restoreBackup,
 } from '../server/recovery.ts';
+import { diffEpisodeFields, mergeEpisodeEdits } from '../utils/libraryCatalog.ts';
 
 const SERVER_MODULE = resolve(import.meta.dirname, '../../desktop-app/compiled/desktop-app/server.js');
 const BRIDGE_MODULE = resolve(import.meta.dirname, '../server/stationBridge.ts');
@@ -1081,4 +1082,368 @@ test('OM-16B.2-R1 R1.1 stationBridge Vite hooks acquire SingleWriterLock before 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// =============================================================================
+// OM-16B.3: Episode & rundown persistence integrity (H03.1 & H03.2)
+// =============================================================================
+
+function makeTestEpisode(id: string, title: string, blocks: string[], tags: string[] = ['base']) {
+  return {
+    id,
+    number: 16,
+    season: 1,
+    title,
+    subtitle: 'Subtítulo de prueba',
+    date: '2026-12-31',
+    description: 'Descripción sintética',
+    hosts: [{ id: 'h-1', name: 'Ignacio', role: 'Conductor' }],
+    tags,
+    rundown: blocks.map((b, i) => ({
+      id: b,
+      order: i + 1,
+      timePlanned: `20:0${i}:00`,
+      title: `Bloque ${b}`,
+      presenter: 'Host',
+      durationSeconds: 300,
+      obsSceneTarget: 'Escena Principal',
+      graphicComponents: [],
+      notes: '',
+      status: 'pending' as const,
+    })),
+    questions: [],
+    phrases: [],
+    scriptures: [],
+    quotes: [],
+    tickerNews: [],
+    assetIds: [],
+  };
+}
+
+test('OM-16B.3: diffEpisodeFields and mergeEpisodeEdits preserve newer rundown on tag edit and detect true field conflict', () => {
+  const r1 = makeTestEpisode('ep-merge-1', 'Episodio Merge', ['b1', 'b2', 'b3'], ['inicial']);
+  const r2 = makeTestEpisode('ep-merge-1', 'Episodio Merge', ['b3', 'b1', 'b2'], ['inicial']);
+  const tagEditFromR1 = { ...structuredClone(r1), tags: ['inicial', 'etiqueta-nueva'] };
+
+  assert.deepEqual(diffEpisodeFields(r1, tagEditFromR1), ['tags']);
+
+  // Disjoint edit: tag changed from R1 while server moved rundown to R2 -> preserves R2 + new tag
+  const merged = mergeEpisodeEdits({ base: r1, current: r2, edited: tagEditFromR1, changedFields: ['tags'] });
+  assert.equal(merged.ok, true);
+  if (merged.ok) {
+    assert.deepEqual(merged.merged.rundown.map(b => b.id), ['b3', 'b1', 'b2']);
+    assert.deepEqual(merged.merged.tags, ['inicial', 'etiqueta-nueva']);
+  }
+
+  // True conflict: both server and client edited `tags` differently from R1
+  const r2WithTag = { ...structuredClone(r2), tags: ['inicial', 'tag-servidor'] };
+  const conflict = mergeEpisodeEdits({ base: r1, current: r2WithTag, edited: tagEditFromR1, changedFields: ['tags'] });
+  assert.equal(conflict.ok, false);
+  if (!conflict.ok) {
+    assert.equal(conflict.code, 'EPISODE_CONFLICT');
+    assert.ok(conflict.conflicts.some(c => c.field === 'tags'));
+  }
+
+  // Cross-ID contamination must be rejected
+  const otherEp = makeTestEpisode('ep-merge-2', 'Otro episodio', ['x1'], ['otro']);
+  const crossId = mergeEpisodeEdits({ base: r1, current: r2, edited: otherEp });
+  assert.equal(crossId.ok, false);
+  if (!crossId.ok) {
+    assert.equal(crossId.code, 'EPISODE_ID_MISMATCH');
+  }
+
+  // Legitimate reorder from matching R2 -> applies R3 cleanly
+  const r3 = makeTestEpisode('ep-merge-1', 'Episodio Merge', ['b2', 'b3', 'b1'], ['inicial']);
+  const reorder = mergeEpisodeEdits({ base: r2, current: r2, edited: r3, changedFields: ['rundown'] });
+  assert.equal(reorder.ok, true);
+  if (reorder.ok) {
+    assert.deepEqual(reorder.merged.rundown.map(b => b.id), ['b2', 'b3', 'b1']);
+  }
+});
+
+test('OM-16B.3: coordinated PATCH /api/station/state syncs library, enforces symmetric validation, and deduplicates clientMutationId', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'stdq-om16b3-coord-'));
+  const staticDir = mkdtempSync(join(tmpdir(), 'stdq-om16b3-static-'));
+  const srv = await startIsolatedServer(dir, staticDir);
+  try {
+    const baseUrl = `http://127.0.0.1:${srv.port}`;
+    const ep1 = makeTestEpisode('ep-coord-1', 'Episodio Coordinado', ['b1', 'b2', 'b3'], ['v1']);
+    const mutationId = `mut-${randomUUID()}`;
+
+    const res1 = await fetch(`${baseUrl}/api/station/state`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ episode: ep1, syncLibrary: true, clientMutationId: mutationId }),
+    });
+    assert.equal(res1.status, 200);
+    const body1 = await res1.json() as any;
+    assert.equal(body1.ok, true);
+    assert.equal(body1.episode.id, 'ep-coord-1');
+    assert.equal(body1.library.episodes.find((e: any) => e.id === 'ep-coord-1')?.title, 'Episodio Coordinado');
+
+    // Read-only mutation lookup confirms committed mutation without writing
+    const lookupRes = await fetch(`${baseUrl}/api/station/state?mutationId=${encodeURIComponent(mutationId)}`);
+    assert.equal(lookupRes.status, 200);
+    const lookupBody = await lookupRes.json() as any;
+    assert.equal(lookupBody.mutationStatus?.committed, true);
+
+    // Replaying exact same clientMutationId is idempotent
+    const replayRes = await fetch(`${baseUrl}/api/station/state`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ episode: ep1, syncLibrary: true, clientMutationId: mutationId }),
+    });
+    assert.equal(replayRes.status, 200);
+    const replayBody = await replayRes.json() as any;
+    assert.equal(replayBody.idempotentReplay, true);
+
+    // Symmetric validation: whitespace title rejected 400 in BOTH endpoints without mutating stores
+    const badEp = { ...ep1, title: '    ' };
+    const badState = await fetch(`${baseUrl}/api/station/state`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ episode: badEp, syncLibrary: true }),
+    });
+    const badLib = await fetch(`${baseUrl}/api/station/library`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'episode.save', episode: badEp }),
+    });
+    assert.equal(badState.status, 400);
+    assert.equal(badLib.status, 400);
+
+    const verifyState = await (await fetch(`${baseUrl}/api/station/state`)).json() as any;
+    const verifyLib = await (await fetch(`${baseUrl}/api/station/library`)).json() as any;
+    assert.equal(verifyState.state.episode.title, 'Episodio Coordinado');
+    assert.equal(verifyLib.library.episodes.find((e: any) => e.id === 'ep-coord-1')?.title, 'Episodio Coordinado');
+  } finally {
+    await srv.stop();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(staticDir, { recursive: true, force: true });
+  }
+});
+
+test('OM-16B.3: partial persistence on library.json (EISDIR) returns 503 PARTIAL_PERSISTENCE, writes journal, and recovers cleanly on restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'stdq-om16b3-partial-'));
+  const staticDir = mkdtempSync(join(tmpdir(), 'stdq-om16b3-static-'));
+  let srv = await startIsolatedServer(dir, staticDir);
+  try {
+    let baseUrl = `http://127.0.0.1:${srv.port}`;
+    const r1 = makeTestEpisode('ep-part-1', 'Episodio Parcial', ['b1', 'b2', 'b3'], ['r1']);
+    const seedRes = await fetch(`${baseUrl}/api/station/state`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ episode: r1, syncLibrary: true }),
+    });
+    assert.equal(seedRes.status, 200);
+
+    // Induce deterministic EISDIR on library.json while station.json remains writable
+    const libPath = join(dir, 'library.json');
+    const savedLibBytes = readFileSync(libPath);
+    rmSync(libPath);
+    mkdirSync(libPath);
+
+    const r2 = makeTestEpisode('ep-part-1', 'Episodio Parcial', ['b3', 'b2', 'b1'], ['r1', 'r2']);
+    const partialRes = await fetch(`${baseUrl}/api/station/state`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ episode: r2, syncLibrary: true, episodeBase: r1, episodeChangedFields: ['rundown', 'tags'] }),
+    });
+    assert.equal(partialRes.status, 503);
+    const partialBody = await partialRes.json() as any;
+    assert.equal(partialBody.code, 'PARTIAL_PERSISTENCE');
+    assert.equal(partialBody.stationSaved, true);
+    assert.equal(partialBody.librarySaved, false);
+    assert.equal(existsSync(join(dir, '.episode-sync-journal.json')), true);
+
+    // Stop server, restore library.json (still at R1), restart -> journal auto-reconciles library.json to R2!
+    await srv.stop();
+    rmSync(libPath, { recursive: true, force: true });
+    writeFileSync(libPath, savedLibBytes);
+
+    srv = await startIsolatedServer(dir, staticDir);
+    baseUrl = `http://127.0.0.1:${srv.port}`;
+    const afterRestartState = await (await fetch(`${baseUrl}/api/station/state`)).json() as any;
+    const afterRestartLib = await (await fetch(`${baseUrl}/api/station/library`)).json() as any;
+    assert.deepEqual(afterRestartState.state.episode.rundown.map((b: any) => b.id), ['b3', 'b2', 'b1']);
+    assert.deepEqual(afterRestartLib.library.episodes.find((e: any) => e.id === 'ep-part-1')?.rundown.map((b: any) => b.id), ['b3', 'b2', 'b1']);
+    assert.equal(afterRestartState.episodeSync?.diverged, false);
+    assert.equal(existsSync(join(dir, '.episode-sync-journal.json')), false);
+
+    // Protection check: stale journal must NEVER overwrite a newer station/library revision on restart
+    await srv.stop();
+    writeFileSync(join(dir, '.episode-sync-journal.json'), JSON.stringify({
+      version: 1,
+      txId: 'stale-journal-test',
+      stage: 'LIBRARY_PENDING',
+      episodeId: 'ep-part-1',
+      targetEpisode: r1,
+      stationRevision: 0,
+      stationEpoch: 'old-epoch',
+      createdAt: new Date(Date.now() - 60_000).toISOString(),
+    }));
+    srv = await startIsolatedServer(dir, staticDir);
+    baseUrl = `http://127.0.0.1:${srv.port}`;
+    const protectedLib = await (await fetch(`${baseUrl}/api/station/library`)).json() as any;
+    assert.deepEqual(protectedLib.library.episodes.find((e: any) => e.id === 'ep-part-1')?.rundown.map((b: any) => b.id), ['b3', 'b2', 'b1']);
+  } finally {
+    await srv.stop();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(staticDir, { recursive: true, force: true });
+  }
+});
+
+test('OM-16B.3: stale R1 tag save never reverts active R2 rundown and inactive edits leave active episode untouched', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'stdq-om16b3-h032-'));
+  const staticDir = mkdtempSync(join(tmpdir(), 'stdq-om16b3-static-'));
+  const srv = await startIsolatedServer(dir, staticDir);
+  try {
+    const baseUrl = `http://127.0.0.1:${srv.port}`;
+    const r1 = makeTestEpisode('ep-h032-active', 'Episodio Activo', ['b1', 'b2', 'b3'], ['base']);
+    const inactive = makeTestEpisode('ep-h032-inactive', 'Episodio Archivado', ['a1', 'a2'], ['archivo']);
+
+    await fetch(`${baseUrl}/api/station/state`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ episode: r1, syncLibrary: true }),
+    });
+    await fetch(`${baseUrl}/api/station/library`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'episode.save', episode: inactive }),
+    });
+
+    // Advance station.json to R2 while leaving library.json at R1 (explicit divergence)
+    const r2 = makeTestEpisode('ep-h032-active', 'Episodio Activo', ['b3', 'b1', 'b2'], ['base']);
+    const advRes = await fetch(`${baseUrl}/api/station/state`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ episode: r2 }),
+    });
+    assert.equal(advRes.status, 200);
+
+    // Client with stale R1 edits ONLY tags and saves via coordinated PATCH -> R2 rundown preserved in BOTH stores!
+    const staleTagEdit = { ...structuredClone(r1), tags: ['base', 'etiqueta-h032'] };
+    const coordRes = await fetch(`${baseUrl}/api/station/state`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        episode: staleTagEdit,
+        syncLibrary: true,
+        episodeBase: r1,
+        episodeChangedFields: ['tags'],
+      }),
+    });
+    assert.equal(coordRes.status, 200);
+    const stAfter = await (await fetch(`${baseUrl}/api/station/state`)).json() as any;
+    const libAfter = await (await fetch(`${baseUrl}/api/station/library`)).json() as any;
+    assert.deepEqual(stAfter.state.episode.rundown.map((b: any) => b.id), ['b3', 'b1', 'b2']);
+    assert.deepEqual(libAfter.library.episodes.find((e: any) => e.id === 'ep-h032-active')?.rundown.map((b: any) => b.id), ['b3', 'b1', 'b2']);
+    assert.ok(stAfter.state.episode.tags.includes('etiqueta-h032'));
+    assert.ok(libAfter.library.episodes.find((e: any) => e.id === 'ep-h032-active')?.tags.includes('etiqueta-h032'));
+
+    // Edit inactive episode -> active episode remains untouched
+    const inactiveUpdated = { ...structuredClone(inactive), tags: ['archivo', 'editado'] };
+    const inactRes = await fetch(`${baseUrl}/api/station/library`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'episode.save', episode: inactiveUpdated, baseEpisode: inactive, changedFields: ['tags'] }),
+    });
+    assert.equal(inactRes.status, 200);
+    const stCheck = await (await fetch(`${baseUrl}/api/station/state`)).json() as any;
+    assert.equal(stCheck.state.episode.id, 'ep-h032-active');
+    assert.deepEqual(stCheck.state.episode.rundown.map((b: any) => b.id), ['b3', 'b1', 'b2']);
+  } finally {
+    await srv.stop();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(staticDir, { recursive: true, force: true });
+  }
+});
+
+test('OM-16B.3: OM16B3_PHASE_CONTRACT independently certifies 9/9 with >=3 attempts and preserves B.1/B.2 contracts', async () => {
+  const statusMod = await import('../../tests-lab/om16a2/lib/statusModel.mjs');
+  const countContract = (c: { requiredCaseAssertions: Record<string, readonly string[]> }) =>
+    Object.values(c.requiredCaseAssertions).reduce((sum, arr) => sum + arr.length, 0);
+  assert.equal(countContract(statusMod.OM16B1_PHASE_CONTRACT), 29);
+  assert.equal(countContract(statusMod.OM16B2_PHASE_CONTRACT), 8);
+  assert.equal(countContract(statusMod.OM16B3_PHASE_CONTRACT), 9);
+
+  const makeFullB3Cases = (attempts = 3, dropId?: string, dupId?: string, forceStatus?: string) => {
+    const cases: any[] = [];
+    for (const [caseId, ids] of Object.entries(statusMod.OM16B3_PHASE_CONTRACT.requiredCaseAssertions) as [string, readonly string[]][]) {
+      const assertions: any[] = [];
+      for (const id of ids) {
+        if (id === dropId) continue;
+        assertions.push({
+          id,
+          status: forceStatus && id === ids[0] ? forceStatus : 'PASS',
+          mandatory: true,
+        });
+        if (id === dupId) {
+          assertions.push({ id, status: 'PASS', mandatory: true });
+        }
+      }
+      cases.push({
+        caseId,
+        harnessStatus: statusMod.HARNESS_STATUS.PASS,
+        productResult: assertions.every(a => a.status === 'PASS')
+          ? statusMod.PRODUCT_RESULT.PROPERTY_VERIFIED
+          : statusMod.PRODUCT_RESULT.INCONCLUSIVE,
+        executionStatus: statusMod.EXECUTION_STATUS.EXECUTED,
+        attemptStats: { requested: attempts, completed: attempts, valid: attempts },
+        evidence: { runs: Array.from({ length: attempts }, (_, i) => ({ attempt: i + 1 })) },
+        assertions,
+      });
+    }
+    return cases;
+  };
+  const okObs = {
+    allControlsPassed: true,
+    controls: statusMod.OM16B3_PHASE_CONTRACT.requiredObsControlIds.map((id: string) => ({ id, passed: true })),
+  };
+
+  // Valid 9/9 with 3 attempts -> APPROVED, exit 0
+  const approved = statusMod.summarizeRunResults({
+    allCases: makeFullB3Cases(3),
+    obsControlsReport: okObs,
+    strictMode: true,
+  });
+  assert.equal(approved.phaseVerdicts.OM16B3.status, 'APPROVED');
+  assert.equal(approved.exitCode, 0);
+
+  // < 3 attempts -> INCOMPLETE_EVIDENCE, exit 3
+  const tooFew = statusMod.summarizeRunResults({
+    allCases: makeFullB3Cases(1),
+    obsControlsReport: okObs,
+    strictMode: true,
+  });
+  assert.equal(tooFew.phaseVerdicts.OM16B3.status, 'INCOMPLETE_EVIDENCE');
+  assert.equal(tooFew.exitCode, 3);
+
+  // Missing 1 assertion -> INCOMPLETE_EVIDENCE, exit 3
+  const missing = statusMod.summarizeRunResults({
+    allCases: makeFullB3Cases(3, 'H03.2-A1-TAG-EDIT-CONSERVES-R2-AND-RELOAD'),
+    obsControlsReport: okObs,
+    strictMode: true,
+  });
+  assert.equal(missing.phaseVerdicts.OM16B3.status, 'INCOMPLETE_EVIDENCE');
+  assert.equal(missing.exitCode, 3);
+
+  // Duplicate assertion -> INCOMPLETE_EVIDENCE, exit 3
+  const dup = statusMod.summarizeRunResults({
+    allCases: makeFullB3Cases(3, undefined, 'H03.1-A1-NORMAL-CONTROL-SYNCED-AND-RELOAD'),
+    obsControlsReport: okObs,
+    strictMode: true,
+  });
+  assert.equal(dup.phaseVerdicts.OM16B3.status, 'INCOMPLETE_EVIDENCE');
+  assert.equal(dup.exitCode, 3);
+
+  // Inconclusive assertion -> INCOMPLETE_EVIDENCE, exit 3
+  const inconc = statusMod.summarizeRunResults({
+    allCases: makeFullB3Cases(3, undefined, undefined, 'INCONCLUSIVE'),
+    obsControlsReport: okObs,
+    strictMode: true,
+  });
+  assert.equal(inconc.phaseVerdicts.OM16B3.status, 'INCOMPLETE_EVIDENCE');
+  assert.equal(inconc.exitCode, 3);
 });

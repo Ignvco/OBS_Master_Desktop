@@ -5,12 +5,22 @@
 import type { Plugin } from 'vite';
 import { isCustomRegistry } from '../utils/componentRegistry.ts';
 import { MAX_LOGO_BYTES, readLogo, storeLogo } from './logoAsset.ts';
-import { existsSync, readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DATA_DIRECTORY } from './runtimePaths.ts';
 import { SingleWriterLock } from './singleWriterLock.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { isEpisode, isLibrary, isMediaAsset, upsertEpisode, STATION_BYTES, RESTORE_BYTES, restoreSizeError } from '../utils/libraryCatalog.ts';
+import {
+  isEpisode,
+  isLibrary,
+  isMediaAsset,
+  mergeEpisodeEdits,
+  upsertEpisode,
+  STATION_BYTES,
+  RESTORE_BYTES,
+  restoreSizeError,
+} from '../utils/libraryCatalog.ts';
 import {
   readLibrary,
   readLibraryFreshFromDisk,
@@ -56,7 +66,7 @@ import {
   manageRevision,
   operationalOnlyPatch,
 } from '../utils/publicationEngine.ts';
-import type { EditorialComponentConfig } from '../types/index.ts';
+import type { EditorialComponentConfig, EpisodeData } from '../types/index.ts';
 import type { PublicationDocument } from '../utils/publicationEngine.ts';
 import {
   PersistenceError,
@@ -64,6 +74,7 @@ import {
   atomicWriteFile,
   atomicWriteFileSync,
   classifyFsError,
+  syncDirectorySync,
 } from './atomicStorage.ts';
 import {
   isValidGraphicRecord,
@@ -367,6 +378,160 @@ export function applyObsVisibilityUpdate(input: {
   return { ok: true, state: getEffectiveObsVisibilityState() };
 }
 
+interface EpisodeSyncJournalRecord {
+  version: 1;
+  txId: string;
+  stage: 'STATION_PENDING' | 'LIBRARY_PENDING';
+  episodeId: string;
+  stationRevision?: number;
+  stationEpoch?: string | null;
+  targetEpisode?: EpisodeData;
+  createdAt: string;
+}
+
+export interface EpisodeSyncStatus {
+  diverged: boolean;
+  pendingEpisodeId?: string;
+  stationRevision?: number;
+  reason?: string;
+  error?: string;
+  recoveredOnStartup?: boolean;
+}
+
+interface CommittedEpisodeMutation {
+  revision: number;
+  epoch: string | null;
+  episode: EpisodeData;
+  librarySynced: boolean;
+}
+
+const EPISODE_SYNC_JOURNAL_FILE = '.episode-sync-journal.json';
+const MAX_COMMITTED_MUTATIONS = 32;
+let episodeSyncState: EpisodeSyncStatus = { diverged: false };
+const committedEpisodeMutations = new Map<string, CommittedEpisodeMutation>();
+
+function recordCommittedEpisodeMutation(id: string | undefined, entry: CommittedEpisodeMutation): void {
+  if (!id) return;
+  committedEpisodeMutations.delete(id);
+  committedEpisodeMutations.set(id, {
+    ...entry,
+    episode: structuredClone(entry.episode),
+  });
+  while (committedEpisodeMutations.size > MAX_COMMITTED_MUTATIONS) {
+    const oldest = committedEpisodeMutations.keys().next().value;
+    if (oldest !== undefined) committedEpisodeMutations.delete(oldest);
+    else break;
+  }
+}
+
+function writeEpisodeSyncJournal(dataDir: string, record: EpisodeSyncJournalRecord): void {
+  atomicWriteFileSync(resolve(dataDir, EPISODE_SYNC_JOURNAL_FILE), JSON.stringify(record), { mode: 0o600, tag: 'tmp' });
+}
+
+function clearEpisodeSyncJournal(dataDir: string): void {
+  const jPath = resolve(dataDir, EPISODE_SYNC_JOURNAL_FILE);
+  if (existsSync(jPath)) {
+    rmSync(jPath, { force: true });
+    syncDirectorySync(dataDir);
+  }
+}
+
+/**
+ * Recovers an interrupted 2-file active-episode save (.episode-sync-journal.json) safely on startup (OM-16B.3 / H03.1):
+ * - If station.json never committed (STATION_PENDING), clears the journal cleanly.
+ * - If station.json committed at the exact journal revision and no newer update occurred,
+ *   completes the catalog mirror in library.json from authoritative station.json and clears the journal.
+ * - If station.json already moved to a NEWER revision or different episode, NEVER overwrites it with
+ *   stale journal data; clears the obsolete journal and flags divergence only if station & library still differ.
+ */
+export function recoverPendingEpisodeSync(dataDir: string = DATA_DIRECTORY): EpisodeSyncStatus {
+  const jPath = resolve(dataDir, EPISODE_SYNC_JOURNAL_FILE);
+  if (!existsSync(jPath)) {
+    episodeSyncState = { diverged: false };
+    return episodeSyncState;
+  }
+  let journal: Partial<EpisodeSyncJournalRecord> | null = null;
+  try {
+    journal = JSON.parse(readFileSync(jPath, 'utf8')) as Partial<EpisodeSyncJournalRecord>;
+  } catch {
+    episodeSyncState = {
+      diverged: true,
+      reason: 'corrupt_episode_sync_journal',
+      error: 'Diario de sincronización de episodio ilegible; revisa y reconcilia manualmente.',
+    };
+    return episodeSyncState;
+  }
+
+  if (!journal || journal.stage === 'STATION_PENDING') {
+    try { clearEpisodeSyncJournal(dataDir); } catch { /* ignore */ }
+    episodeSyncState = { diverged: false };
+    return episodeSyncState;
+  }
+
+  if (journal.stage === 'LIBRARY_PENDING') {
+    let curStation: StationDocument | null = null;
+    try {
+      curStation = load();
+    } catch {
+      episodeSyncState = {
+        diverged: true,
+        pendingEpisodeId: typeof journal.episodeId === 'string' ? journal.episodeId : undefined,
+        stationRevision: typeof journal.stationRevision === 'number' ? journal.stationRevision : undefined,
+        reason: 'station_unreadable_during_recovery',
+      };
+      return episodeSyncState;
+    }
+
+    const curRev = currentRevision(curStation);
+    const curEp = curStation?.episode;
+    const sameEpisode = Boolean(isEpisode(curEp) && curEp.id === journal.episodeId);
+    const exactRevisionMatch = typeof journal.stationRevision === 'number' && curRev === journal.stationRevision;
+
+    if (sameEpisode && exactRevisionMatch && isEpisode(curEp)) {
+      try {
+        mutateLibrary({ action: 'episode.save', episode: curEp });
+        clearEpisodeSyncJournal(dataDir);
+        episodeSyncState = { diverged: false, recoveredOnStartup: true };
+        return episodeSyncState;
+      } catch (err: any) {
+        episodeSyncState = {
+          diverged: true,
+          pendingEpisodeId: curEp.id,
+          stationRevision: curRev,
+          reason: 'library_sync_recovery_failed',
+          error: err instanceof Error ? err.message : String(err),
+        };
+        return episodeSyncState;
+      }
+    }
+
+    // Newer station revision or different episode already exists -> NEVER overwrite newer data with stale journal!
+    try { clearEpisodeSyncJournal(dataDir); } catch { /* ignore */ }
+    if (isEpisode(curEp)) {
+      try {
+        const libEp = readLibrary().episodes.find(e => e.id === curEp.id);
+        const stillDiffers = !libEp || JSON.stringify(libEp) !== JSON.stringify(curEp);
+        episodeSyncState = stillDiffers
+          ? {
+              diverged: true,
+              pendingEpisodeId: curEp.id,
+              stationRevision: curRev,
+              reason: 'newer_station_state_needs_reconcile',
+            }
+          : { diverged: false };
+      } catch {
+        episodeSyncState = { diverged: true, pendingEpisodeId: curEp.id, stationRevision: curRev, reason: 'library_unreadable' };
+      }
+    } else {
+      episodeSyncState = { diverged: false };
+    }
+    return episodeSyncState;
+  }
+
+  episodeSyncState = { diverged: false };
+  return episodeSyncState;
+}
+
 /**
  * Runs startup transaction recovery and orphan cleanup ONLY when invoked by the owning process
  * (after acquiring SingleWriterLock in Graphics Engine / desktop server).
@@ -381,7 +546,8 @@ export function ensureStationReady(): Promise<RecoveryStartupResult> {
         } else {
           recoveryLockState = { blocked: false, action: result.action };
           const mediaRecovery = recoverPendingMediaDeletes(DATA_DIRECTORY);
-          if (result.recovered || mediaRecovery.recoveredCount > 0) {
+          const epSyncRecovery = recoverPendingEpisodeSync(DATA_DIRECTORY);
+          if (result.recovered || mediaRecovery.recoveredCount > 0 || epSyncRecovery.recoveredOnStartup) {
             cached = null;
             resetLibraryCache();
           }
@@ -408,6 +574,8 @@ export function resetStationCache(): void {
   stationPersistedOnDisk = false;
   legacyMigrationPending = false;
   lastPersistenceError = null;
+  episodeSyncState = { diverged: false };
+  committedEpisodeMutations.clear();
   obsVisibilityConfirmedMonoMs = null;
   obsVisibilityRuntime = createInitialObsVisibilityState('cache_reset');
   resetStudioPresetsTracking(DATA_DIRECTORY);
@@ -908,8 +1076,19 @@ function validPatch(payload: unknown): payload is Record<string, unknown> {
     return false;
   }
   const obj = payload as Record<string, unknown>;
-  if (obj.episode && (typeof (obj.episode as any).title !== 'string' || !Array.isArray((obj.episode as any).rundown))) {
-    return false;
+  if (obj.episode) {
+    const ep = obj.episode as Record<string, unknown>;
+    if (
+      typeof ep.title !== 'string'
+      || ep.title.trim().length === 0
+      || ep.title.length > 240
+      || !Array.isArray(ep.rundown)
+    ) {
+      return false;
+    }
+    if ('id' in ep && ep.id !== undefined && !isEpisode(ep)) {
+      return false;
+    }
   }
   if (obj.components && !Object.values(obj.components).every(isValidGraphicRecord)) return false;
   if (obj.customComponents && !isCustomRegistry(obj.customComponents)) return false;
@@ -1302,6 +1481,18 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
               json(res, 200, { library: mutateLibrary(action, ctx.diskLibrary) });
               return;
             }
+            if (action && typeof action === 'object' && action.action === 'episode.reconcile') {
+              const curStation = load();
+              if (!curStation || !isEpisode(curStation.episode)) {
+                json(res, 409, { error: 'No hay episodio activo válido en estación para reconciliar.' });
+                return;
+              }
+              const reconciledLibrary = mutateLibrary({ action: 'episode.save', episode: curStation.episode });
+              try { clearEpisodeSyncJournal(DATA_DIRECTORY); } catch { /* ignore */ }
+              episodeSyncState = { diverged: false };
+              json(res, 200, { ok: true, library: reconciledLibrary, episode: curStation.episode, episodeSync: episodeSyncState });
+              return;
+            }
             if (action && typeof action === 'object' && action.action === 'asset.save' && isMediaAsset(action.asset)) {
               // OM-16B.1-R1 (R1.3): Reject late metadata save re-introducing a deleted/absent local media asset.
               validateAssetSave({
@@ -1310,7 +1501,9 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
                 dataDir: DATA_DIRECTORY,
               });
             } else if (action && typeof action === 'object' && action.action === 'episode.save' && isEpisode(action.episode)) {
-              // OM-16B.1 (H02.2): Reject late episode writes that newly introduce deleted/missing assetIds or media URLs.
+              // OM-16B.1 (H02.2) + OM-16B.3 (H03.2):
+              // 1. Validate newly introduced media refs.
+              // 2. When baseEpisode is provided (or active episode diverged in station.json), preserve newer fields and reject same-field conflicts with 409 EPISODE_CONFLICT.
               const currentLibrary = readLibrary();
               let currentStation: StationDocument | null = null;
               try {
@@ -1318,12 +1511,64 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
               } catch {
                 currentStation = null;
               }
+              const isActiveEpisode = Boolean(isEpisode(currentStation?.episode) && currentStation!.episode.id === action.episode.id);
+              const existingLibEp = currentLibrary.episodes.find(e => e.id === action.episode.id);
+              const authoritativeEp = isActiveEpisode
+                ? (currentStation!.episode as EpisodeData)
+                : existingLibEp;
+              let effectiveEpisode: EpisodeData = action.episode;
+
+              if (action.baseEpisode && isEpisode(action.baseEpisode) && authoritativeEp) {
+                const mergeRes = mergeEpisodeEdits({
+                  base: action.baseEpisode,
+                  current: authoritativeEp,
+                  edited: action.episode,
+                  changedFields: Array.isArray(action.changedFields) ? action.changedFields : undefined,
+                });
+                if ('code' in mergeRes) {
+                  throw new PersistenceError(
+                    'EPISODE_CONFLICT',
+                    mergeRes.code === 'EPISODE_ID_MISMATCH'
+                      ? 'El episodio editado no coincide con el identificador esperado.'
+                      : 'Conflicto de edición: el mismo campo del episodio cambió en otra actualización.',
+                    409,
+                    {
+                      conflictType: mergeRes.code,
+                      conflicts: mergeRes.conflicts,
+                      currentEpisode: authoritativeEp,
+                      currentRevision: currentRevision(currentStation),
+                      epoch: currentEpoch(currentStation),
+                    },
+                  );
+                }
+                effectiveEpisode = mergeRes.merged;
+              } else if (
+                isActiveEpisode
+                && existingLibEp
+                && isEpisode(currentStation?.episode)
+                && JSON.stringify(action.episode.rundown) === JSON.stringify(existingLibEp.rundown)
+                && JSON.stringify(currentStation!.episode.rundown) !== JSON.stringify(existingLibEp.rundown)
+              ) {
+                // Legacy caller without baseEpisode sent stale catalog rundown while station holds newer rundown:
+                // preserve authoritative station rundown & preparation instead of silently reverting them.
+                effectiveEpisode = {
+                  ...action.episode,
+                  rundown: structuredClone(currentStation!.episode.rundown),
+                  preparation: currentStation!.episode.preparation
+                    ? structuredClone(currentStation!.episode.preparation)
+                    : action.episode.preparation,
+                };
+              }
+
               validateNewlyIntroducedEpisodeSaveRefs({
-                episode: action.episode,
+                episode: effectiveEpisode,
                 library: currentLibrary,
                 station: currentStation,
                 dataDir: DATA_DIRECTORY,
               });
+              const updatedLibrary = mutateLibrary({ action: 'episode.save', episode: effectiveEpisode });
+              json(res, 200, { library: updatedLibrary, episode: effectiveEpisode });
+              return;
             }
             json(res, 200, { library: mutateLibrary(action) });
           } catch (err: any) {
@@ -1541,8 +1786,11 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
       const state = load();
       const rev = currentRevision(state);
       const epoch = currentEpoch(state);
+      const parsedUrl = new URL(req.url || '/api/station/state', 'http://127.0.0.1');
+      const queryMutationId = parsedUrl.searchParams.get('mutationId');
+      const mutationEntry = queryMutationId ? committedEpisodeMutations.get(queryMutationId) : undefined;
       const etag = `W/"${epoch ?? 'init'}:${rev}"`;
-      if (typeof req.headers['if-none-match'] === 'string' && req.headers['if-none-match'].trim() === etag) {
+      if (!queryMutationId && typeof req.headers['if-none-match'] === 'string' && req.headers['if-none-match'].trim() === etag) {
         res.writeHead(304, {
           ETag: etag,
           'Cache-Control': 'no-cache',
@@ -1557,7 +1805,19 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
         'X-Content-Type-Options': 'nosniff',
         ETag: etag,
       });
-      res.end(JSON.stringify({ state, revision: rev, epoch }));
+      res.end(JSON.stringify({
+        state,
+        revision: rev,
+        epoch,
+        episodeSync: episodeSyncState,
+        ...(queryMutationId
+          ? {
+              mutationStatus: mutationEntry
+                ? { committed: true, ...mutationEntry }
+                : { committed: false },
+            }
+          : {}),
+      }));
     } catch (err) {
       sendPersistenceError(res, err);
     }
@@ -1582,6 +1842,48 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
         }
         try {
           const { expectedRevision, expectedEpoch } = parseExpectedRevision(req, patch);
+          const syncLibrary = patch?.syncLibrary === true;
+          const episodeBase = patch?.episodeBase;
+          const episodeChangedFields = Array.isArray(patch?.episodeChangedFields)
+            ? (patch.episodeChangedFields as unknown[]).filter((x): x is string => typeof x === 'string')
+            : undefined;
+          const clientMutationId = typeof patch?.clientMutationId === 'string' && patch.clientMutationId.trim().length > 0 && patch.clientMutationId.length <= 128
+            ? patch.clientMutationId.trim()
+            : undefined;
+          if ('syncLibrary' in patch) delete patch.syncLibrary;
+          if ('episodeBase' in patch) delete patch.episodeBase;
+          if ('episodeChangedFields' in patch) delete patch.episodeChangedFields;
+          if ('clientMutationId' in patch) delete patch.clientMutationId;
+
+          if (clientMutationId && committedEpisodeMutations.has(clientMutationId)) {
+            const cachedMut = committedEpisodeMutations.get(clientMutationId)!;
+            if (cachedMut.librarySynced) {
+              json(res, 200, {
+                ok: true,
+                revision: cachedMut.revision,
+                epoch: cachedMut.epoch,
+                episode: cachedMut.episode,
+                library: libraryWithStatus(),
+                librarySynced: true,
+                idempotentReplay: true,
+                episodeSync: episodeSyncState,
+              });
+              return;
+            }
+            throw new PersistenceError(
+              'PARTIAL_PERSISTENCE',
+              'La estación guardó el episodio, pero el catálogo quedó pendiente de sincronizar. Reconcilia el catálogo.',
+              503,
+              {
+                stationSaved: true,
+                librarySaved: false,
+                revision: cachedMut.revision,
+                epoch: cachedMut.epoch,
+                episode: cachedMut.episode,
+              },
+            );
+          }
+
           const restore = patch?.restoreLibrary;
           if (restoring && restore === undefined) {
             json(res, 400, { error: 'Falta el catálogo de restauración.' });
@@ -1600,6 +1902,10 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
               json(res, 400, { error: 'Respaldo de Biblioteca inválido' });
               return;
             }
+          }
+          if (syncLibrary && !isEpisode(patch.episode)) {
+            json(res, 400, { error: 'Episodio inválido para sincronización coordinada.' });
+            return;
           }
           if (!validPatch(patch)) {
             json(res, 400, { error: 'Estado inválido' });
@@ -1646,6 +1952,41 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
             return;
           }
 
+          // OM-16B.3 (H03.2): Field-level 3-way merge against authoritative active episode in station.json.
+          if (episodeBase !== undefined && isEpisode(patch.episode) && isEpisode(previous?.episode)) {
+            if (!isEpisode(episodeBase)) {
+              json(res, 400, { error: 'Base de comparación de episodio inválida.' });
+              return;
+            }
+            const mergeRes = mergeEpisodeEdits({
+              base: episodeBase,
+              current: previous.episode as EpisodeData,
+              edited: patch.episode,
+              changedFields: episodeChangedFields,
+            });
+            if ('code' in mergeRes) {
+              throw new PersistenceError(
+                'EPISODE_CONFLICT',
+                mergeRes.code === 'EPISODE_ID_MISMATCH'
+                  ? 'El episodio activo cambió durante el guardado. Recarga antes de aplicar tus cambios.'
+                  : 'Conflicto de edición: el mismo campo del episodio cambió en otra actualización.',
+                409,
+                {
+                  conflictType: mergeRes.code,
+                  conflicts: mergeRes.conflicts,
+                  currentEpisode: previous.episode,
+                  currentRevision: curRev,
+                  epoch: curEpoch,
+                },
+              );
+            }
+            if (!isEpisode(mergeRes.merged)) {
+              json(res, 400, { error: 'Resultado de episodio inválido.' });
+              return;
+            }
+            patch.episode = mergeRes.merged;
+          }
+
           const cleanPatch = Object.fromEntries(
             Object.entries(patch).filter(([k]) => k !== 'expectedRevision' && k !== 'expectedEpoch'),
           );
@@ -1656,6 +1997,14 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
               getLibrary: () => readLibrary(),
               dataDir: DATA_DIRECTORY,
             });
+            if (syncLibrary && isEpisode(cleanPatch.episode)) {
+              validateNewlyIntroducedEpisodeSaveRefs({
+                episode: cleanPatch.episode,
+                library: readLibrary(),
+                station: previous,
+                dataDir: DATA_DIRECTORY,
+              });
+            }
           }
           let newState: Record<string, unknown> = { ...(previous || {}), ...cleanPatch };
           // B01-GRD-001 (09D.1): A generic data PATCH MUST NEVER auto-confirm OBS visibility.
@@ -1677,6 +2026,93 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
               ...target, episodes: upsertEpisode(target.episodes, patch.episode),
             } });
           }
+
+          if (syncLibrary && isEpisode(cleanPatch.episode)) {
+            const targetEp = cleanPatch.episode;
+            const txId = clientMutationId || `ep-tx-${randomUUID()}`;
+            writeEpisodeSyncJournal(DATA_DIRECTORY, {
+              version: 1,
+              txId,
+              stage: 'STATION_PENDING',
+              episodeId: targetEp.id,
+              stationRevision: curRev,
+              stationEpoch: curEpoch,
+              createdAt: new Date().toISOString(),
+            });
+            let saved: StationDocument;
+            try {
+              saved = await save(newState,
+                Boolean(cleanPatch.components || cleanPatch.customComponents || cleanPatch.countdown),
+                liveStatus);
+            } catch (error) {
+              try { clearEpisodeSyncJournal(DATA_DIRECTORY); } catch { /* ignore */ }
+              throw error;
+            }
+            const savedRev = saved._persistence!.revision;
+            const savedEpoch = saved._persistence!.epoch;
+            const savedEp = saved.episode as EpisodeData;
+
+            writeEpisodeSyncJournal(DATA_DIRECTORY, {
+              version: 1,
+              txId,
+              stage: 'LIBRARY_PENDING',
+              episodeId: savedEp.id,
+              stationRevision: savedRev,
+              stationEpoch: savedEpoch,
+              targetEpisode: savedEp,
+              createdAt: new Date().toISOString(),
+            });
+
+            try {
+              const updatedLibrary = mutateLibrary({ action: 'episode.save', episode: savedEp });
+              try { clearEpisodeSyncJournal(DATA_DIRECTORY); } catch { /* ignore */ }
+              episodeSyncState = { diverged: false };
+              recordCommittedEpisodeMutation(clientMutationId, {
+                revision: savedRev,
+                epoch: savedEpoch,
+                episode: savedEp,
+                librarySynced: true,
+              });
+              json(res, 200, {
+                ok: true,
+                revision: savedRev,
+                epoch: savedEpoch,
+                episode: savedEp,
+                library: updatedLibrary,
+                librarySynced: true,
+                episodeSync: episodeSyncState,
+              });
+              return;
+            } catch (libErr: any) {
+              const errMsg = libErr instanceof Error ? libErr.message : String(libErr);
+              episodeSyncState = {
+                diverged: true,
+                pendingEpisodeId: savedEp.id,
+                stationRevision: savedRev,
+                reason: 'library_write_failed',
+                error: errMsg,
+              };
+              recordCommittedEpisodeMutation(clientMutationId, {
+                revision: savedRev,
+                epoch: savedEpoch,
+                episode: savedEp,
+                librarySynced: false,
+              });
+              throw new PersistenceError(
+                'PARTIAL_PERSISTENCE',
+                `Episodio guardado en estación (rev ${savedRev}), pero falló el catálogo: ${errMsg}. Usa Reconciliar catálogo o reinicia el motor.`,
+                503,
+                {
+                  stationSaved: true,
+                  librarySaved: false,
+                  revision: savedRev,
+                  epoch: savedEpoch,
+                  episode: savedEp,
+                },
+              );
+            }
+          }
+
           let saved: StationDocument;
           try {
             saved = await save(newState,

@@ -1,7 +1,8 @@
 import { EpisodeData, EditorialComponentConfig, ComponentType, CountdownState, BroadcastStateSnapshot, LibraryCatalog, CustomComponentRegistry } from '../types';
 import { INITIAL_EPISODE, INITIAL_COMPONENTS, INITIAL_COUNTDOWN } from '../constants/initialData';
-import { SharedStation } from './sharedStation';
-import {isCustomRegistry} from '../utils/componentRegistry';
+import { SharedStation, type EpisodeSaveOptions, type EpisodeSaveResult } from './sharedStation';
+import { isCustomRegistry } from '../utils/componentRegistry';
+import { isEpisode } from '../utils/libraryCatalog';
 
 const STORAGE_KEYS = {
   EPISODE: 'stdq_obs_master_episode_v3',
@@ -28,13 +29,17 @@ export class StorageService {
     return INITIAL_EPISODE;
   }
 
-  public static saveEpisode(episode: EpisodeData): void {
-    try {
-      localStorage.setItem(STORAGE_KEYS.EPISODE, JSON.stringify(episode));
-      void SharedStation.publish({ episode }).catch(err => console.error('Sincronización episodio:', err));
-    } catch (err) {
-      console.error('Failed to save episode to storage', err);
+  public static async saveEpisode(episode: EpisodeData, options?: EpisodeSaveOptions): Promise<EpisodeSaveResult> {
+    if (!isEpisode(episode)) {
+      throw new Error('Los datos del episodio no son válidos (verifica que el título no esté vacío).');
     }
+    const result = await SharedStation.publishEpisode(episode, options);
+    try {
+      localStorage.setItem(STORAGE_KEYS.EPISODE, JSON.stringify(result.episode));
+    } catch (err) {
+      console.warn('Episodio confirmado en estación, pero sin copia local en navegador', err);
+    }
+    return result;
   }
 
   public static loadComponents(): Record<ComponentType, EditorialComponentConfig> {
@@ -213,7 +218,7 @@ export class StorageService {
     try {
       const parsed = JSON.parse(jsonStr) as BroadcastStateSnapshot;
       if (parsed.episode && parsed.components) {
-        this.saveEpisode(parsed.episode);
+        void this.saveEpisode(parsed.episode).catch(err => console.error('Error al importar episodio:', err));
         this.saveDraftComponents(parsed.components);
         void SharedStation.publish({draftComponents:parsed.components}).catch(err=>console.error('Error al importar borrador:',err));
         if (parsed.countdown) {

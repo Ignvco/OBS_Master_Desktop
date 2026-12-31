@@ -31,6 +31,8 @@ export type PersistenceErrorCode =
   | 'MEDIA_DELETE_STATE_UNKNOWN'
   | 'MEDIA_REFERENCE_NOT_FOUND'
   | 'MEDIA_REFERENCE_STATE_UNKNOWN'
+  | 'EPISODE_CONFLICT'
+  | 'PARTIAL_PERSISTENCE'
   | 'IO_ERROR';
 
 export class PersistenceError extends Error {

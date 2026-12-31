@@ -12,7 +12,13 @@ import {
 } from './types';
 import { StorageService } from './services/storage';
 import type {PublicationHistory} from './utils/publicationEngine';
-import { SharedStation } from './services/sharedStation';
+import {
+  EpisodeConflictError,
+  PartialPersistenceError,
+  SharedStation,
+  type EpisodeSaveOptions,
+  type EpisodeSaveResult,
+} from './services/sharedStation';
 import { LibraryService } from './services/libraryService';
 import { obsService } from './services/obsWebSocket';
 import { Header } from './components/common/Header';
@@ -161,6 +167,18 @@ export default function App() {
   const componentsRef = useRef(components);
   // Preserve order of episode saves when quickly rearranging rundown or editing notes.
   const episodeSaveQueue = useRef<Promise<unknown>>(Promise.resolve());
+  const activeEpisodeRef = useRef<EpisodeData>(episode);
+  activeEpisodeRef.current = episode;
+  const episodeSaveSeq = useRef(0);
+  const [episodeRecoveryBusy, setEpisodeRecoveryBusy] = useState(false);
+  const [episodeSyncAlert, setEpisodeSyncAlert] = useState<{
+    kind: 'error' | 'partial' | 'conflict' | 'diverged';
+    title: string;
+    message: string;
+    pendingEpisode?: EpisodeData;
+    pendingOptions?: EpisodeSaveOptions;
+    serverEpisode?: EpisodeData;
+  } | null>(null);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const flushComponentChanges = async () => {
@@ -309,7 +327,22 @@ export default function App() {
           countdown: StorageService.loadCountdown(),
         });
       } else {
-        if (shared.episode) { setEpisode(shared.episode); localStorage.setItem('stdq_obs_master_episode_v3', JSON.stringify(shared.episode)); }
+        if (shared.episode) {
+          activeEpisodeRef.current = shared.episode;
+          setEpisode(shared.episode);
+          localStorage.setItem('stdq_obs_master_episode_v3', JSON.stringify(shared.episode));
+        }
+        const syncStatus = SharedStation.getEpisodeSyncStatus();
+        if (syncStatus?.diverged) {
+          setEpisodeSyncAlert({
+            kind: 'diverged',
+            title: 'Catálogo de episodios pendiente de sincronización',
+            message: syncStatus.pendingEpisodeId
+              ? 'Existe una sincronización de episodio pendiente con Biblioteca. La estación conserva la versión activa; reconcilia el catálogo para alinearlos.'
+              : 'La copia del episodio activo en Biblioteca difiere de la estación. La estación conserva la escaleta activa; puedes reconciliar el catálogo sin perder cambios.',
+            serverEpisode: shared.episode,
+          });
+        }
         if (shared.components) {
           publishedRef.current = shared.components;
           setPublishedComponents(shared.components);
@@ -902,18 +935,119 @@ export default function App() {
     }).catch(err => showToast('error', 'No se guardó la vinculación OBS', err.message));
   };
 
-  const handleUpdateEpisode = (updatedEpisode: EpisodeData) => {
-    setEpisode(updatedEpisode);
-    StorageService.saveEpisode(updatedEpisode);
-    episodeSaveQueue.current = episodeSaveQueue.current.catch(() => undefined)
-      .then(() => LibraryService.saveEpisode(updatedEpisode))
-      .catch(err => showToast('warning', 'Episodio activo actualizado, pero no archivado', err.message));
+  const handleUpdateEpisode = (updatedEpisode: EpisodeData, options?: EpisodeSaveOptions): Promise<EpisodeSaveResult> => {
+    const seq = ++episodeSaveSeq.current;
+    const run = episodeSaveQueue.current
+      .catch(() => undefined)
+      .then(async (): Promise<EpisodeSaveResult> => {
+        const currentAuthoritative = activeEpisodeRef.current;
+        const effectiveOptions: EpisodeSaveOptions = {
+          ...options,
+          baseEpisode: options?.baseEpisode ?? (currentAuthoritative.id === updatedEpisode.id ? currentAuthoritative : undefined),
+        };
+        const result = await StorageService.saveEpisode(updatedEpisode, effectiveOptions);
+        activeEpisodeRef.current = result.episode;
+        if (seq === episodeSaveSeq.current) {
+          setEpisode(result.episode);
+          setEpisodeSyncAlert(null);
+        }
+        return result;
+      });
+    episodeSaveQueue.current = run.catch(() => undefined);
+    return run.catch((err: unknown) => {
+      if (err instanceof PartialPersistenceError) {
+        if (err.episode && seq === episodeSaveSeq.current) {
+          activeEpisodeRef.current = err.episode;
+          setEpisode(err.episode);
+        }
+        setEpisodeSyncAlert({
+          kind: 'partial',
+          title: 'Guardado parcial de episodio',
+          message: err.message,
+          serverEpisode: err.episode,
+          pendingEpisode: updatedEpisode,
+          pendingOptions: options,
+        });
+      } else if (err instanceof EpisodeConflictError) {
+        setEpisodeSyncAlert({
+          kind: 'conflict',
+          title: 'Conflicto al guardar el episodio',
+          message: err.message,
+          serverEpisode: err.currentEpisode,
+          pendingEpisode: updatedEpisode,
+          pendingOptions: options,
+        });
+      } else {
+        setEpisodeSyncAlert({
+          kind: 'error',
+          title: 'No se pudo guardar el episodio',
+          message: err instanceof Error ? err.message : 'Error de persistencia en la estación.',
+          pendingEpisode: updatedEpisode,
+          pendingOptions: options,
+        });
+      }
+      throw err;
+    });
+  };
+
+  const handleRetryEpisodeSave = async () => {
+    if (!episodeSyncAlert?.pendingEpisode || episodeRecoveryBusy) return;
+    setEpisodeRecoveryBusy(true);
+    try {
+      await handleUpdateEpisode(episodeSyncAlert.pendingEpisode, episodeSyncAlert.pendingOptions);
+      showToast('success', 'Episodio guardado correctamente');
+    } catch (err: any) {
+      showToast('error', 'No se pudo completar el reintento', err?.message || 'Error de persistencia.');
+    } finally {
+      setEpisodeRecoveryBusy(false);
+    }
+  };
+
+  const handleReconcileEpisodeCatalog = async () => {
+    if (episodeRecoveryBusy) return;
+    setEpisodeRecoveryBusy(true);
+    try {
+      await LibraryService.reconcileEpisode();
+      const fresh = await SharedStation.read().catch(() => null);
+      if (fresh?.episode) {
+        activeEpisodeRef.current = fresh.episode;
+        setEpisode(fresh.episode);
+        localStorage.setItem('stdq_obs_master_episode_v3', JSON.stringify(fresh.episode));
+      }
+      setEpisodeSyncAlert(null);
+      showToast('success', 'Catálogo reconciliado con la estación');
+    } catch (err: any) {
+      showToast('error', 'No se pudo reconciliar el catálogo', err?.message || 'Comprueba el servidor local.');
+    } finally {
+      setEpisodeRecoveryBusy(false);
+    }
+  };
+
+  const handleReloadEpisodeFromStation = async () => {
+    if (episodeRecoveryBusy) return;
+    setEpisodeRecoveryBusy(true);
+    try {
+      const fresh = await SharedStation.read();
+      if (fresh?.episode) {
+        activeEpisodeRef.current = fresh.episode;
+        setEpisode(fresh.episode);
+        localStorage.setItem('stdq_obs_master_episode_v3', JSON.stringify(fresh.episode));
+      }
+      setEpisodeSyncAlert(null);
+      showToast('info', 'Episodio recargado desde la estación');
+    } catch (err: any) {
+      showToast('error', 'No se pudo recargar desde la estación', err?.message || 'Comprueba el servidor local.');
+    } finally {
+      setEpisodeRecoveryBusy(false);
+    }
   };
 
   const handleRestoreSnapshot = async (snapshot: BroadcastStateSnapshot) => {
     await episodeSaveQueue.current;
     await StorageService.restoreSnapshot(snapshot);
+    activeEpisodeRef.current = snapshot.episode;
     setEpisode(snapshot.episode);
+    setEpisodeSyncAlert(null);
     if (snapshot.customComponents && isCustomRegistry(snapshot.customComponents)) {
       customRef.current=snapshot.customComponents;
       customRevision.current += 1;
@@ -1177,6 +1311,54 @@ export default function App() {
 
       {/* Main Workspace Frame */}
       <div className="lab-workspace">
+        {episodeSyncAlert && (activeSpace !== 'biblioteca' || episodeSyncAlert.kind === 'diverged') && (
+          <div
+            role="alert"
+            className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-100"
+          >
+            <div className="min-w-0 flex-1">
+              <strong className="font-semibold text-amber-200">{episodeSyncAlert.title}: </strong>
+              <span>{episodeSyncAlert.message}</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {episodeSyncAlert.pendingEpisode && (
+                <button
+                  type="button"
+                  disabled={episodeRecoveryBusy}
+                  onClick={() => void handleRetryEpisodeSave()}
+                  className="rounded-lg border border-amber-400/35 bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30 disabled:opacity-40"
+                >
+                  Reintentar
+                </button>
+              )}
+              {(episodeSyncAlert.kind === 'partial' || episodeSyncAlert.kind === 'diverged') && (
+                <button
+                  type="button"
+                  disabled={episodeRecoveryBusy}
+                  onClick={() => void handleReconcileEpisodeCatalog()}
+                  className="rounded-lg border border-white/15 bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/15 disabled:opacity-40"
+                >
+                  Reconciliar catálogo
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={episodeRecoveryBusy}
+                onClick={() => void handleReloadEpisodeFromStation()}
+                className="rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:bg-white/10 disabled:opacity-40"
+              >
+                Recargar desde estación
+              </button>
+              <button
+                type="button"
+                onClick={() => setEpisodeSyncAlert(null)}
+                className="rounded-lg px-2 py-1 text-[11px] text-slate-300 hover:text-white"
+              >
+                Cerrar
+              </button>
+            </div>
+          </div>
+        )}
         <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs font-mono text-slate-400">Cargando espacio de producción…</div>}>
         {activeSpace === 'inicio' && (
           <MissionControlSpace

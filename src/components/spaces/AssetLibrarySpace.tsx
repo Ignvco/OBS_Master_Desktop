@@ -14,8 +14,24 @@ import type {
 } from '../../types';
 import { INITIAL_COMPONENTS } from '../../constants/initialData';
 import { LibraryService } from '../../services/libraryService';
+import {
+  EpisodeConflictError,
+  PartialPersistenceError,
+  SharedStation,
+  type EpisodeSaveOptions,
+  type EpisodeSaveResult,
+} from '../../services/sharedStation';
 import { StorageService } from '../../services/storage';
-import { emptyLibrary, isEpisode, isLibrary, makeEpisode, nextEpisodeNumber, restoreSizeError } from '../../utils/libraryCatalog';
+import {
+  diffEpisodeFields,
+  emptyLibrary,
+  isEpisode,
+  isLibrary,
+  makeEpisode,
+  nextEpisodeNumber,
+  restoreSizeError,
+  upsertEpisode,
+} from '../../utils/libraryCatalog';
 import {isCustomRegistry} from '../../utils/componentRegistry';
 
 interface Props {
@@ -23,7 +39,7 @@ interface Props {
   components: Record<ComponentType, EditorialComponentConfig>;
   customComponents:CustomComponentRegistry;
   countdown: CountdownState;
-  onUpdateEpisode: (episode: EpisodeData) => void;
+  onUpdateEpisode: (episode: EpisodeData, options?: EpisodeSaveOptions) => Promise<EpisodeSaveResult | void>;
   onUpdateComponent: (component: EditorialComponentConfig) => void;
   onRestoreSnapshot: (snapshot: BroadcastStateSnapshot) => Promise<void>;
   onShowToast: (type: 'success'|'warning'|'error'|'info', title: string, message?: string) => void;
@@ -113,6 +129,14 @@ export const AssetLibrarySpace: React.FC<Props> = ({
 
   const [selectedId, setSelectedId] = useState<string>('');
   const [draft, setDraft] = useState<EpisodeData | null>(null);
+  const draftBaseRef = useRef<EpisodeData | null>(null);
+  const draftDirtyRef = useRef(false);
+  const lastSelectedIdRef = useRef<string>('');
+  const [episodeError, setEpisodeError] = useState<{
+    kind: 'error' | 'partial' | 'conflict';
+    message: string;
+    serverEpisode?: EpisodeData;
+  } | null>(null);
   const [newTitle, setNewTitle] = useState('');
   const [newSubtitle, setNewSubtitle] = useState('');
   const [assetEditor, setAssetEditor] = useState<MediaAsset | null>(null);
@@ -121,6 +145,17 @@ export const AssetLibrarySpace: React.FC<Props> = ({
   const fileRef = useRef<HTMLInputElement>(null);
   const importRef = useRef<HTMLInputElement>(null);
   const isMounted = useRef(true);
+
+  const resetDraftFrom = (source: EpisodeData) => {
+    draftBaseRef.current = structuredClone(source);
+    draftDirtyRef.current = false;
+    setDraft(structuredClone(source));
+  };
+
+  const editDraft = (next: EpisodeData) => {
+    draftDirtyRef.current = true;
+    setDraft(next);
+  };
 
   useEffect(() => {
     isMounted.current = true;
@@ -138,11 +173,23 @@ export const AssetLibrarySpace: React.FC<Props> = ({
     return () => { isMounted.current = false; };
   }, []);
 
+  // Active episode always reads its authoritative state from `episode` (station.json),
+  // never from a potentially stale library.episodes entry; dirty unsaved drafts are preserved.
   useEffect(() => {
-    if (!selectedId || !library.episodes.length) return;
-    const found = library.episodes.find(e => e.id === selectedId);
-    if (found) setDraft(structuredClone(found));
-  }, [selectedId, library.episodes]);
+    if (!selectedId) return;
+    const source = selectedId === episode.id
+      ? episode
+      : library.episodes.find(e => e.id === selectedId);
+    if (!source) return;
+    const selectionChanged = lastSelectedIdRef.current !== selectedId;
+    if (selectionChanged) {
+      lastSelectedIdRef.current = selectedId;
+      setEpisodeError(null);
+      resetDraftFrom(source);
+    } else if (!draftDirtyRef.current) {
+      resetDraftFrom(source);
+    }
+  }, [selectedId, episode, library.episodes]);
 
   async function act<T>(action: () => Promise<T>, success: string, apply?: (result: T) => void): Promise<T | undefined> {
     if (busy) return;
@@ -163,36 +210,168 @@ export const AssetLibrarySpace: React.FC<Props> = ({
   function selectTab(next: typeof tab) { setTab(next); setSearch(''); }
 
   async function createEpisode(clone = false) {
+    if (busy) return;
     const origin = clone ? (draft || episode) : episode;
     const title = clone ? `${origin.title} — copia` : newTitle.trim();
     if (!title) { onShowToast('warning', 'Introduce un título para el episodio'); return; }
     const next = makeEpisode(origin, nextEpisodeNumber(library.episodes, episode.number), title, clone);
     if (!clone) next.subtitle = newSubtitle.trim();
-    const result = await act(() => LibraryService.saveEpisode(next), clone ? 'Episodio duplicado' : 'Episodio creado', setLibrary);
-    if (result) {
-      if (library.settings.backupBeforeSwitch) { try { StorageService.createBackup(episode, components, countdown, library, customComponents); } catch (err: any) { onShowToast('warning', 'No se pudo respaldar el episodio anterior', err.message); } }
-      onUpdateEpisode(next); setSelectedId(next.id); setNewTitle(''); setNewSubtitle('');
+    const syncedLibrary: LibraryCatalog = { ...library, episodes: upsertEpisode(library.episodes, episode) };
+    if (library.settings.backupBeforeSwitch) {
+      try {
+        StorageService.createBackup(episode, components, countdown, syncedLibrary, customComponents);
+      } catch (err: any) {
+        onShowToast('warning', 'No se pudo respaldar el episodio anterior', err.message);
+      }
+    }
+    setBusy(true);
+    setEpisodeError(null);
+    try {
+      const res = await onUpdateEpisode(next);
+      if (!isMounted.current) return;
+      const savedEpisode = res?.episode ?? next;
+      if (res?.library) {
+        setLibrary(res.library);
+      } else {
+        setLibrary(prev => ({ ...prev, episodes: upsertEpisode(prev.episodes, savedEpisode) }));
+      }
+      lastSelectedIdRef.current = savedEpisode.id;
+      setSelectedId(savedEpisode.id);
+      resetDraftFrom(savedEpisode);
+      setNewTitle('');
+      setNewSubtitle('');
       setBackups(StorageService.getBackups());
+      onShowToast('success', clone ? 'Episodio duplicado' : 'Episodio creado');
+    } catch (err: any) {
+      if (!isMounted.current) return;
+      onShowToast('error', 'Operación no completada', err?.message || 'No se pudo crear el episodio.');
+    } finally {
+      if (isMounted.current) setBusy(false);
     }
   }
 
   async function activateEpisode(record: EpisodeData) {
-    if (record.id === episode.id) return;
+    if (busy || record.id === episode.id) return;
+    const syncedLibrary: LibraryCatalog = { ...library, episodes: upsertEpisode(library.episodes, episode) };
     // Current episode is saved by App whenever preparation or its details change.
     if (library.settings.backupBeforeSwitch) {
-      try { StorageService.createBackup(episode, components, countdown, library, customComponents); setBackups(StorageService.getBackups()); }
+      try { StorageService.createBackup(episode, components, countdown, syncedLibrary, customComponents); setBackups(StorageService.getBackups()); }
       catch (err: any) { onShowToast('error', 'No se pudo crear el respaldo de seguridad', err.message); return; }
     }
-    onUpdateEpisode(record); setSelectedId(record.id);
-    onShowToast('success', `Episodio activo: ${record.title}`, 'Su escaleta y textos editoriales están cargados.');
+    setBusy(true);
+    setEpisodeError(null);
+    try {
+      const res = await onUpdateEpisode(record);
+      if (!isMounted.current) return;
+      const activeEp = res?.episode ?? record;
+      if (res?.library) {
+        setLibrary(res.library);
+      } else {
+        setLibrary(prev => ({ ...prev, episodes: upsertEpisode(prev.episodes, activeEp) }));
+      }
+      lastSelectedIdRef.current = activeEp.id;
+      setSelectedId(activeEp.id);
+      resetDraftFrom(activeEp);
+      onShowToast('success', `Episodio activo: ${activeEp.title}`, 'Su escaleta y textos editoriales están cargados.');
+    } catch (err: any) {
+      if (!isMounted.current) return;
+      const message = err?.message || 'No se pudo activar el episodio.';
+      setEpisodeError({ kind: err instanceof PartialPersistenceError ? 'partial' : 'error', message });
+      onShowToast('error', 'No se pudo activar el episodio', message);
+    } finally {
+      if (isMounted.current) setBusy(false);
+    }
   }
 
   async function saveDraft() {
-    if (!draft) return;
+    if (!draft || busy) return;
     if (!draft.title.trim()) { onShowToast('warning', 'El título no puede estar vacío'); return; }
-    const updated = { ...draft, title: draft.title.trim() };
-    const result = await act(() => LibraryService.saveEpisode(updated), 'Datos del episodio guardados', setLibrary);
-    if (result && updated.id === episode.id) onUpdateEpisode(updated);
+    const updated: EpisodeData = { ...draft, title: draft.title.trim() };
+    const base = draftBaseRef.current ?? (updated.id === episode.id ? episode : library.episodes.find(e => e.id === updated.id));
+    const changedFields = base ? diffEpisodeFields(base, updated) : undefined;
+    setBusy(true);
+    setEpisodeError(null);
+    try {
+      if (updated.id === episode.id) {
+        const res = await onUpdateEpisode(updated, { baseEpisode: base, changedFields });
+        if (!isMounted.current) return;
+        const savedEpisode = res?.episode ?? updated;
+        if (res?.library) {
+          setLibrary(res.library);
+        } else {
+          setLibrary(prev => ({ ...prev, episodes: upsertEpisode(prev.episodes, savedEpisode) }));
+        }
+        resetDraftFrom(savedEpisode);
+        onShowToast('success', 'Datos del episodio guardados');
+      } else {
+        const nextLib = await LibraryService.saveEpisode(updated, { baseEpisode: base, changedFields });
+        if (!isMounted.current) return;
+        setLibrary(nextLib);
+        const saved = nextLib.episodes.find(e => e.id === updated.id) ?? updated;
+        resetDraftFrom(saved);
+        onShowToast('success', 'Datos del episodio guardados');
+      }
+    } catch (err: any) {
+      if (!isMounted.current) return;
+      const message = err?.message || 'Comprueba el servidor local.';
+      if (err instanceof PartialPersistenceError) {
+        setEpisodeError({ kind: 'partial', message, serverEpisode: err.episode });
+        onShowToast('error', 'No se pudo guardar completamente', message);
+      } else if (err instanceof EpisodeConflictError) {
+        setEpisodeError({ kind: 'conflict', message, serverEpisode: err.currentEpisode });
+        onShowToast('error', 'Conflicto al guardar el episodio', message);
+      } else {
+        setEpisodeError({ kind: 'error', message });
+        onShowToast('error', 'Operación no completada', message);
+      }
+    } finally {
+      if (isMounted.current) setBusy(false);
+    }
+  }
+
+  async function reconcileCatalogFromStation() {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const nextLib = await LibraryService.reconcileEpisode();
+      if (!isMounted.current) return;
+      setLibrary(nextLib);
+      setEpisodeError(null);
+      if (selectedId === episode.id) {
+        const fresh = await SharedStation.read().catch(() => null);
+        if (fresh?.episode && isMounted.current) resetDraftFrom(fresh.episode);
+      }
+      onShowToast('success', 'Catálogo reconciliado con la estación');
+    } catch (err: any) {
+      if (!isMounted.current) return;
+      onShowToast('error', 'No se pudo reconciliar el catálogo', err?.message || 'Comprueba el servidor local.');
+    } finally {
+      if (isMounted.current) setBusy(false);
+    }
+  }
+
+  async function reloadSelectedEpisode() {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const [freshStation, freshLib] = await Promise.all([
+        SharedStation.read().catch(() => null),
+        LibraryService.read(),
+      ]);
+      if (!isMounted.current) return;
+      setLibrary(freshLib);
+      const latest = selectedId === episode.id
+        ? (freshStation?.episode ?? episode)
+        : (freshLib.episodes.find(e => e.id === selectedId) ?? draft);
+      if (latest) resetDraftFrom(latest);
+      setEpisodeError(null);
+      onShowToast('info', 'Versión actual recargada');
+    } catch (err: any) {
+      if (!isMounted.current) return;
+      onShowToast('error', 'No se pudo recargar el episodio', err?.message || 'Comprueba el servidor local.');
+    } finally {
+      if (isMounted.current) setBusy(false);
+    }
   }
 
   async function removeEpisode(record: EpisodeData) {
@@ -247,8 +426,14 @@ export const AssetLibrarySpace: React.FC<Props> = ({
   async function toggleEpisodeAsset(asset: MediaAsset) {
     const ids = episode.assetIds || [];
     const updated = { ...episode, assetIds: ids.includes(asset.id) ? ids.filter(id => id !== asset.id) : [...ids, asset.id] };
-    const result = await act(() => LibraryService.saveEpisode(updated), 'Asignaciones del capítulo actualizadas', setLibrary);
-    if (result) onUpdateEpisode(updated);
+    await act(
+      () => onUpdateEpisode(updated, { baseEpisode: episode, changedFields: ['assetIds'] }),
+      'Asignaciones del capítulo actualizadas',
+      res => {
+        if (res?.library) setLibrary(res.library);
+        else setLibrary(prev => ({ ...prev, episodes: upsertEpisode(prev.episodes, res?.episode ?? updated) }));
+      },
+    );
   }
 
   function useAsLogo(asset: MediaAsset) {
@@ -259,7 +444,8 @@ export const AssetLibrarySpace: React.FC<Props> = ({
   }
 
   function exportStation() {
-    const snapshot = { version: 3, timestamp: new Date().toISOString(), episode, components, customComponents, countdown, library };
+    const syncedLibrary: LibraryCatalog = { ...library, episodes: upsertEpisode(library.episodes, episode) };
+    const snapshot = { version: 3, timestamp: new Date().toISOString(), episode, components, customComponents, countdown, library: syncedLibrary };
     try { checkBackup(snapshot); }
     catch (err: any) { onShowToast('error', 'No se pudo exportar', err.message); return; }
     downloadJSON(`STDQ_estacion_biblioteca_${snapshot.timestamp.slice(0,10)}.json`, snapshot);
@@ -295,7 +481,8 @@ export const AssetLibrarySpace: React.FC<Props> = ({
     try {
       await act(async () => {
         checkBackup(snapshot);
-        StorageService.createBackup(episode, components, countdown, library, customComponents);
+        const syncedLibrary: LibraryCatalog = { ...library, episodes: upsertEpisode(library.episodes, episode) };
+        StorageService.createBackup(episode, components, countdown, syncedLibrary, customComponents);
         setBackups(StorageService.getBackups());
         await onRestoreSnapshot(snapshot);
         const restored = await LibraryService.read();
@@ -305,17 +492,21 @@ export const AssetLibrarySpace: React.FC<Props> = ({
         return restored;
       }, 'Estación restaurada', restored => {
         setLibrary(restored);
+        lastSelectedIdRef.current = snapshot.episode.id;
         setSelectedId(snapshot.episode.id);
+        resetDraftFrom(snapshot.episode);
       });
     } finally { restoring.current = false; }
   }
 
   function createBackup() {
-    try { StorageService.createBackup(episode, components, countdown, library, customComponents); setBackups(StorageService.getBackups()); onShowToast('success', 'Punto de restauración creado', 'El catálogo y los ajustes quedaron guardados en este navegador.'); }
+    const syncedLibrary: LibraryCatalog = { ...library, episodes: upsertEpisode(library.episodes, episode) };
+    try { StorageService.createBackup(episode, components, countdown, syncedLibrary, customComponents); setBackups(StorageService.getBackups()); onShowToast('success', 'Punto de restauración creado', 'El catálogo y los ajustes quedaron guardados en este navegador.'); }
     catch (err: any) { onShowToast('error', 'No se pudo crear el respaldo', err.message); }
   }
 
-  const filteredEpisodes = library.episodes.filter(e => `${e.title} ${e.subtitle} ${e.number} ${(e.tags || []).join(' ')}`.toLowerCase().includes(search.toLowerCase()));
+  const authoritativeEpisodes = upsertEpisode(library.episodes, episode);
+  const filteredEpisodes = authoritativeEpisodes.filter(e => `${e.title} ${e.subtitle} ${e.number} ${(e.tags || []).join(' ')}`.toLowerCase().includes(search.toLowerCase()));
   const filteredAssets=exploreAssets(library.assets,search,typeFilter,resourceStatus,resourceSort,linkedIds);
   const { page, pages, items } = assetPage(filteredAssets, requestedPage);
   const selectedAsset=items.find(a=>a.id===selectedAssetId)??items[0];
@@ -380,12 +571,36 @@ export const AssetLibrarySpace: React.FC<Props> = ({
             </section>
             {draft && <section className={`${panel} space-y-4 p-5`}>
               <div className="flex flex-wrap items-center justify-between gap-2"><div><h2 className="text-sm font-bold text-white">Detalles del episodio</h2><p className="text-[11px] text-slate-400">#{draft.number} · {draft.id === episode.id ? 'En estación' : 'Archivado'}</p></div><button className={subtleButton} onClick={()=>downloadJSON(`STDQ_episodio_${draft.number}.json`,draft)}><Download size={13}/> Exportar</button></div>
-              <label className="block space-y-1 text-[11px] text-slate-400">Título<input className={field} value={draft.title} onChange={e=>setDraft({...draft,title:e.target.value})}/></label>
-              <label className="block space-y-1 text-[11px] text-slate-400">Subtítulo<input className={field} value={draft.subtitle} onChange={e=>setDraft({...draft,subtitle:e.target.value})}/></label>
-              <div className="grid grid-cols-2 gap-3"><label className="block space-y-1 text-[11px] text-slate-400">Temporada<input className={field} type="number" min="1" value={draft.season} onChange={e=>setDraft({...draft,season:Math.max(1,Number(e.target.value)||1)})}/></label><label className="block space-y-1 text-[11px] text-slate-400">Fecha<input className={field} type="date" value={/^\d{4}-\d{2}-\d{2}$/.test(draft.date)?draft.date:''} onChange={e=>setDraft({...draft,date:e.target.value})}/></label></div>
-              <label className="block space-y-1 text-[11px] text-slate-400">Descripción<textarea className={field} rows={3} value={draft.description} onChange={e=>setDraft({...draft,description:e.target.value})}/></label>
-              <label className="block space-y-1 text-[11px] text-slate-400">Etiquetas (separadas por coma)<input className={field} value={(draft.tags||[]).join(', ')} onChange={e=>setDraft({...draft,tags:e.target.value.split(',').map(t=>t.trim()).filter(Boolean)})}/></label>
-              <div className="space-y-2 border-t border-white/10 pt-3"><div className="flex items-center justify-between"><span className="text-xs font-semibold text-white">Conductores e invitados</span><button className={subtleButton} onClick={()=>setDraft({...draft,hosts:[...draft.hosts,{id:crypto.randomUUID(),name:'',role:'Conductor'}]})}><Plus size={12}/> Agregar</button></div>{draft.hosts.map(host=><div key={host.id} className="grid grid-cols-[1fr_1fr_auto] gap-2"><input className={field} aria-label="Nombre del conductor" placeholder="Nombre" value={host.name} onChange={e=>setDraft({...draft,hosts:draft.hosts.map(h=>h.id===host.id?{...h,name:e.target.value}:h)})}/><input className={field} aria-label="Rol del conductor" placeholder="Rol" value={host.role} onChange={e=>setDraft({...draft,hosts:draft.hosts.map(h=>h.id===host.id?{...h,role:e.target.value}:h)})}/><button aria-label="Eliminar conductor" className="px-2 text-red-400 hover:text-red-300" onClick={()=>setDraft({...draft,hosts:draft.hosts.filter(h=>h.id!==host.id)})}><Trash2 size={15}/></button></div>)}</div>
+              {episodeError && (
+                <div role="alert" className="space-y-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-100">
+                  <div className="flex items-start gap-2">
+                    <CircleAlert size={15} className="mt-0.5 shrink-0 text-amber-300" />
+                    <div className="min-w-0 flex-1">
+                      <p className="font-semibold text-amber-200">
+                        {episodeError.kind === 'partial'
+                          ? 'Guardado parcial: estación confirmada, catálogo pendiente'
+                          : episodeError.kind === 'conflict'
+                            ? 'Conflicto de edición detectado'
+                            : 'No se pudo guardar el episodio'}
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-amber-100/90">{episodeError.message}</p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" className={subtleButton} disabled={busy} onClick={() => void saveDraft()}>Reintentar</button>
+                    {episodeError.kind === 'partial' && (
+                      <button type="button" className={subtleButton} disabled={busy} onClick={() => void reconcileCatalogFromStation()}>Reconciliar catálogo</button>
+                    )}
+                    <button type="button" className={subtleButton} disabled={busy} onClick={() => void reloadSelectedEpisode()}>Recargar versión actual</button>
+                  </div>
+                </div>
+              )}
+              <label className="block space-y-1 text-[11px] text-slate-400">Título<input className={field} value={draft.title} onChange={e=>editDraft({...draft,title:e.target.value})}/></label>
+              <label className="block space-y-1 text-[11px] text-slate-400">Subtítulo<input className={field} value={draft.subtitle} onChange={e=>editDraft({...draft,subtitle:e.target.value})}/></label>
+              <div className="grid grid-cols-2 gap-3"><label className="block space-y-1 text-[11px] text-slate-400">Temporada<input className={field} type="number" min="1" value={draft.season} onChange={e=>editDraft({...draft,season:Math.max(1,Number(e.target.value)||1)})}/></label><label className="block space-y-1 text-[11px] text-slate-400">Fecha<input className={field} type="date" value={/^\d{4}-\d{2}-\d{2}$/.test(draft.date)?draft.date:''} onChange={e=>editDraft({...draft,date:e.target.value})}/></label></div>
+              <label className="block space-y-1 text-[11px] text-slate-400">Descripción<textarea className={field} rows={3} value={draft.description} onChange={e=>editDraft({...draft,description:e.target.value})}/></label>
+              <label className="block space-y-1 text-[11px] text-slate-400">Etiquetas (separadas por coma)<input className={field} value={(draft.tags||[]).join(', ')} onChange={e=>editDraft({...draft,tags:e.target.value.split(',').map(t=>t.trim()).filter(Boolean)})}/></label>
+              <div className="space-y-2 border-t border-white/10 pt-3"><div className="flex items-center justify-between"><span className="text-xs font-semibold text-white">Conductores e invitados</span><button className={subtleButton} onClick={()=>editDraft({...draft,hosts:[...draft.hosts,{id:crypto.randomUUID(),name:'',role:'Conductor'}]})}><Plus size={12}/> Agregar</button></div>{draft.hosts.map(host=><div key={host.id} className="grid grid-cols-[1fr_1fr_auto] gap-2"><input className={field} aria-label="Nombre del conductor" placeholder="Nombre" value={host.name} onChange={e=>editDraft({...draft,hosts:draft.hosts.map(h=>h.id===host.id?{...h,name:e.target.value}:h)})}/><input className={field} aria-label="Rol del conductor" placeholder="Rol" value={host.role} onChange={e=>editDraft({...draft,hosts:draft.hosts.map(h=>h.id===host.id?{...h,role:e.target.value}:h)})}/><button aria-label="Eliminar conductor" className="px-2 text-red-400 hover:text-red-300" onClick={()=>editDraft({...draft,hosts:draft.hosts.filter(h=>h.id!==host.id)})}><Trash2 size={15}/></button></div>)}</div>
               <div className="grid grid-cols-2 gap-2"><button className={primaryButton} disabled={busy || !draft.title.trim()} onClick={()=>void saveDraft()}><Save size={14}/> Guardar cambios</button><button className={subtleButton} disabled={busy || draft.id === episode.id} onClick={()=>void activateEpisode(library.episodes.find(e => e.id === draft.id) || draft)}><Check size={14}/> Activar episodio</button></div>
               <div className="flex flex-wrap justify-between gap-2 border-t border-white/10 pt-3"><button className={textButton} onClick={()=>void createEpisode(true)}><Copy size={14}/> Duplicar episodio seleccionado</button><button disabled={draft.id === episode.id || busy} onClick={()=>void removeEpisode(draft)} className="flex items-center gap-1 text-xs font-semibold text-red-400 disabled:opacity-30"><Trash2 size={13}/> Eliminar</button></div>
               <p className="text-[10px] text-slate-500">La escaleta y contenidos del episodio activo se editan desde Preparación. Cambiar el episodio no cambia automáticamente las escenas de OBS.</p>

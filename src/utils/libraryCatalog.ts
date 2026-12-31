@@ -96,3 +96,114 @@ export function restoreSizeError(station: object, catalog: unknown): string | un
   if (bytes(station) > STATION_BYTES) return 'La estación supera 2 MB. Reduce el episodio o los diseños antes de restaurar.';
   if (catalog && bytes(catalog) > CATALOG_BYTES) return 'El catálogo supera 3 MB. Reduce su contenido antes de restaurar.';
 }
+
+/**
+ * Shared editable field list and 3-way field-level merge for EpisodeData (OM-16B.3 / H03.2).
+ * Ensures editing metadata (e.g. tags) from a stale catalog snapshot preserves newer rundown/operational fields,
+ * detects same-field concurrent conflicts explicitly, and never merges across different episode IDs.
+ */
+export const EPISODE_EDITABLE_FIELDS = [
+  'number',
+  'season',
+  'title',
+  'subtitle',
+  'date',
+  'description',
+  'hosts',
+  'tags',
+  'phrases',
+  'questions',
+  'scriptures',
+  'quotes',
+  'tickerNews',
+  'rundown',
+  'assetIds',
+  'preparation',
+] as const;
+
+export type EpisodeFieldKey = (typeof EPISODE_EDITABLE_FIELDS)[number];
+
+export interface EpisodeFieldConflict {
+  field: EpisodeFieldKey;
+  baseValue: unknown;
+  currentValue: unknown;
+  editedValue: unknown;
+}
+
+export type EpisodeMergeResult =
+  | { ok: true; merged: EpisodeData; appliedFields: EpisodeFieldKey[] }
+  | { ok: false; code: 'EPISODE_ID_MISMATCH' | 'EPISODE_CONFLICT'; conflicts: EpisodeFieldConflict[]; merged: EpisodeData };
+
+function canonicalJsonEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === undefined && b === undefined) return true;
+  if (a === undefined || b === undefined) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+export function diffEpisodeFields(base: EpisodeData, edited: EpisodeData): EpisodeFieldKey[] {
+  const changed: EpisodeFieldKey[] = [];
+  for (const key of EPISODE_EDITABLE_FIELDS) {
+    if (!canonicalJsonEqual(base[key], edited[key])) {
+      changed.push(key);
+    }
+  }
+  return changed;
+}
+
+export function mergeEpisodeEdits(params: {
+  base: EpisodeData;
+  current: EpisodeData;
+  edited: EpisodeData;
+  changedFields?: readonly string[];
+}): EpisodeMergeResult {
+  const { base, current, edited } = params;
+  if (!base?.id || !current?.id || !edited?.id || base.id !== edited.id || current.id !== edited.id) {
+    return {
+      ok: false,
+      code: 'EPISODE_ID_MISMATCH',
+      conflicts: [],
+      merged: structuredClone(current),
+    };
+  }
+
+  const allowed = new Set<string>(EPISODE_EDITABLE_FIELDS);
+  const requested = Array.isArray(params.changedFields)
+    ? params.changedFields.filter((f): f is EpisodeFieldKey => typeof f === 'string' && allowed.has(f))
+    : diffEpisodeFields(base, edited);
+
+  const merged = structuredClone(current);
+  const conflicts: EpisodeFieldConflict[] = [];
+  const appliedFields: EpisodeFieldKey[] = [];
+
+  for (const field of requested) {
+    const baseVal = base[field];
+    const currentVal = current[field];
+    const editedVal = edited[field];
+    if (canonicalJsonEqual(currentVal, editedVal)) {
+      appliedFields.push(field);
+      continue;
+    }
+    if (!canonicalJsonEqual(currentVal, baseVal)) {
+      conflicts.push({
+        field,
+        baseValue: baseVal === undefined ? undefined : structuredClone(baseVal),
+        currentValue: currentVal === undefined ? undefined : structuredClone(currentVal),
+        editedValue: editedVal === undefined ? undefined : structuredClone(editedVal),
+      });
+      continue;
+    }
+    (merged as any)[field] = editedVal === undefined ? undefined : structuredClone(editedVal);
+    appliedFields.push(field);
+  }
+
+  if (conflicts.length > 0) {
+    return {
+      ok: false,
+      code: 'EPISODE_CONFLICT',
+      conflicts,
+      merged: structuredClone(current),
+    };
+  }
+  return { ok: true, merged, appliedFields };
+}

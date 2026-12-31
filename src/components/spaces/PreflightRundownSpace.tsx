@@ -4,6 +4,7 @@ import {
   Layers, Plus, Save, ShieldAlert, Timer, Trash2, X
 } from 'lucide-react';
 import type { ComponentType, EditorialComponentConfig, CustomComponentRegistry, EpisodeData, OBSStatus, RundownBlock } from '../../types';
+import type { EpisodeSaveOptions, EpisodeSaveResult } from '../../services/sharedStation';
 import { formatTime } from '../../utils/animationEngine';
 import {
   getRelevantManualChecks, getStartTime, isTime, MANUAL_CHECKS, markBlockStatus, missingGraphics,
@@ -19,7 +20,7 @@ interface Props {
   customComponents:CustomComponentRegistry;
   obsStatus: OBSStatus;
   productionProfile: ProductionProfile;
-  onUpdateEpisode: (updated: EpisodeData) => void;
+  onUpdateEpisode: (updated: EpisodeData, options?: EpisodeSaveOptions) => Promise<EpisodeSaveResult | void> | void;
   onUpdateComponent: (config: EditorialComponentConfig) => void;
   onSetPreviewScene: (sceneName: string) => Promise<boolean>;
   onSetProgramScene: (sceneName: string) => Promise<boolean>;
@@ -78,21 +79,33 @@ export const PreflightRundownSpace:React.FC<Props> = ({
   const manualRelevant=getRelevantManualChecks(productionProfile, requiresIntro);
   const ready=automaticChecks.every(c=>c.passed)&&manualRelevant.every(c=>Boolean(manualChecks[c.id]));
 
-  const saveBlocks=(blocks:RundownBlock[], time=start)=>onUpdateEpisode(updateRundown(episode,blocks,time));
+  const saveBlocks=async(blocks:RundownBlock[], time=start):Promise<boolean>=>{
+    try {
+      await onUpdateEpisode(updateRundown(episode,blocks,time), { baseEpisode: episode, changedFields: ['rundown', 'preparation'] });
+      return true;
+    } catch (err: any) {
+      setFeedback(`No se pudo guardar la escaleta: ${err?.message || 'error de persistencia'}.`);
+      return false;
+    }
+  };
   const addBlock=()=>{
     const value:RundownBlock={id:newId(),order:ordered.length+1,timePlanned:'00:00:00',title:'Nuevo segmento',presenter:'',durationSeconds:300,obsSceneTarget:'',graphicComponents:[],notes:'',status:'pending'};
     openBlockEditor(value);
   };
-  const saveBlock=(event:React.FormEvent)=>{
+  const saveBlock=async(event:React.FormEvent)=>{
     event.preventDefault(); if(!editing)return;
     const nextTitle=editing.title.trim();
     if(!nextTitle||!Number.isFinite(editing.durationSeconds)||editing.durationSeconds<=0||editing.durationSeconds>14400){setBlockError('Revisa título y duración (1 a 14.400 segundos).');return;}
     if(!editing.obsSceneTarget.trim()){setBlockError('Selecciona la escena de OBS; no se aceptan escenas vacías.');return;}
     const exists=episode.rundown.some(b=>b.id===editing.id);
-    saveBlocks(exists?episode.rundown.map(b=>b.id===editing.id?{...editing,title:nextTitle}:b):[...episode.rundown,{...editing,title:nextTitle}]);
+    const saved = await saveBlocks(exists?episode.rundown.map(b=>b.id===editing.id?{...editing,title:nextTitle}:b):[...episode.rundown,{...editing,title:nextTitle}]);
+    if (!saved) {
+      setBlockError('No se pudo guardar el bloque en la estación. Revisa la alerta superior y reintenta.');
+      return;
+    }
     setEditing(null); setFeedback(`Bloque «${nextTitle}» guardado. Horarios recalculados.`);
   };
-  const changeStatus=(id:string,status:RundownBlock['status'])=>saveBlocks(markBlockStatus(episode.rundown,id,status));
+  const changeStatus=(id:string,status:RundownBlock['status'])=>{ void saveBlocks(markBlockStatus(episode.rundown,id,status)); };
   // A scene reply may arrive after editorial edits or after leaving Preparación.
   const committedEpisode=useRef<EpisodeData|null>(null);
   useLayoutEffect(()=>{
@@ -108,7 +121,12 @@ export const PreflightRundownSpace:React.FC<Props> = ({
       setFeedback('OBS confirmó la escena, pero el bloque cambió. Revisa la escaleta.');
       return false;
     }
-    onUpdateEpisode(updateRundown(current,markBlockStatus(current.rundown,target.id,status)));
+    void Promise.resolve(onUpdateEpisode(
+      updateRundown(current,markBlockStatus(current.rundown,target.id,status)),
+      { baseEpisode: current, changedFields: ['rundown', 'preparation'] },
+    )).catch((err: any) => {
+      setFeedback(`OBS confirmó la escena, pero no se guardó el estado del bloque: ${err?.message || 'error de persistencia'}.`);
+    });
     return true;
   };
   const goPreview=async(block:RundownBlock)=>{
@@ -139,12 +157,24 @@ export const PreflightRundownSpace:React.FC<Props> = ({
   };
   const updateSimple=(key:Section,index:number,value:string)=>setDraft(d=>({...d,[key]:d[key].map((v,i)=>i===index?value:v)}));
   const editArray=(key:Section,action:'add'|'remove',index=0)=>setDraft(d=>({...d,[key]:action==='add'?[...d[key],'']:d[key].filter((_,i)=>i!==index)}));
-  const commitEditorial=()=>{
-    onUpdateEpisode({...episode,questions:draft.questions.filter(x=>x.trim()),phrases:draft.phrases.filter(x=>x.trim()),tickerNews:draft.tickerNews.filter(x=>x.trim()),scriptures:draft.scriptures.filter(x=>x.reference.trim()||x.text.trim()),quotes:draft.quotes.filter(x=>x.quote.trim())});
-    setEditEditorial(false);setFeedback('Guía editorial guardada en el episodio activo y Biblioteca. Las gráficas solo cambian mediante «Enviar a gráfica».');
+  const commitEditorial=async()=>{
+    try {
+      await onUpdateEpisode(
+        {...episode,questions:draft.questions.filter(x=>x.trim()),phrases:draft.phrases.filter(x=>x.trim()),tickerNews:draft.tickerNews.filter(x=>x.trim()),scriptures:draft.scriptures.filter(x=>x.reference.trim()||x.text.trim()),quotes:draft.quotes.filter(x=>x.quote.trim())},
+        { baseEpisode: episode, changedFields: ['questions', 'phrases', 'tickerNews', 'scriptures', 'quotes'] },
+      );
+      setEditEditorial(false);setFeedback('Guía editorial guardada en el episodio activo y Biblioteca. Las gráficas solo cambian mediante «Enviar a gráfica».');
+    } catch (err: any) {
+      setFeedback(`No se pudo guardar la guía editorial: ${err?.message || 'error de persistencia'}.`);
+    }
   };
   const updateManual=(id:typeof MANUAL_CHECKS[number]['id'],checked:boolean)=>{
-    onUpdateEpisode({...episode,preparation:{...episode.preparation,startTime:start,manualChecks:{...manualChecks,[id]:checked}}});
+    void Promise.resolve(onUpdateEpisode(
+      {...episode,preparation:{...episode.preparation,startTime:start,manualChecks:{...manualChecks,[id]:checked}}},
+      { baseEpisode: episode, changedFields: ['preparation'] },
+    )).catch((err: any) => {
+      setFeedback(`No se pudo guardar la verificación manual: ${err?.message || 'error de persistencia'}.`);
+    });
   };
 
   return <div className="om06b-preparacion flex-1 overflow-y-auto w-full text-slate-100">
