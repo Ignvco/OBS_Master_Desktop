@@ -9,8 +9,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DATA_DIRECTORY } from './runtimePaths.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { isEpisode, isLibrary, upsertEpisode, STATION_BYTES, RESTORE_BYTES, restoreSizeError } from '../utils/libraryCatalog.ts';
-import { readLibrary, libraryWithStatus, mutateLibrary, resetLibraryCache } from './libraryStore.ts';
+import { isEpisode, isLibrary, isMediaAsset, upsertEpisode, STATION_BYTES, RESTORE_BYTES, restoreSizeError } from '../utils/libraryCatalog.ts';
+import { readLibrary, readLibraryFreshFromDisk, libraryWithStatus, mutateLibrary, resetLibraryCache } from './libraryStore.ts';
 import {
   deleteMediaFile,
   serveMedia,
@@ -19,6 +19,7 @@ import {
   assertAssetDeletable,
   executeSafeMediaDelete,
   recoverPendingMediaDeletes,
+  validateAssetSave,
   validateNewlyIntroducedEpisodeSaveRefs,
   validateNewlyIntroducedPresetSaveRefs,
   validateNewlyIntroducedStationPatchRefs,
@@ -104,6 +105,7 @@ export function getVisibilityLeaseTtlMs(): number {
 }
 
 let cached: StationDocument | null = null;
+let stationPersistedOnDisk = false;
 let legacyMigrationPending = false;
 let startupRecoveryPromise: Promise<RecoveryStartupResult> | null = null;
 let recoveryLockState: { blocked: boolean; action: string; reason?: string } = {
@@ -389,6 +391,7 @@ export function ensureStationReady(): Promise<RecoveryStartupResult> {
 
 export function resetStationCache(): void {
   cached = null;
+  stationPersistedOnDisk = false;
   legacyMigrationPending = false;
   lastPersistenceError = null;
   obsVisibilityConfirmedMonoMs = null;
@@ -520,9 +523,56 @@ function load(): StationDocument | null {
     legacyMigrationPending = true;
   }
   lastPersistenceError = null;
+  stationPersistedOnDisk = true;
   // Cold load preserves PUBLISHED_CONTENT while marking OBS visibility explicitly UNKNOWN (REV-02-04).
   cached = neutralizeLiveBroadcastFlags(document);
   return cached;
+}
+
+/**
+ * Verifies authoritative `station.json` directly from disk (bypassing warm cache).
+ * Used exclusively inside serialized destructive media deletion checks (OM-16B.1-R1.2) so
+ * truncated, corrupt, or unexpectedly missing persisted station state always fails closed
+ * without modifying disk files or adding disk I/O to normal editor events.
+ */
+function loadStationFreshFromDisk(): StationDocument | null {
+  if (recoveryLockState.blocked) {
+    throw new PersistenceError(
+      'RECOVERY_LOCKED',
+      recoveryLockState.reason || 'Almacenamiento bloqueado por transacción de recuperación incompleta o corrupta.',
+      503,
+      { recoveryStatus: recoveryLockState.action },
+    );
+  }
+  if (!existsSync(FILE)) {
+    if (stationPersistedOnDisk) {
+      throw new PersistenceError(
+        'CORRUPT_DATA',
+        'station.json desapareció inesperadamente del disco. Operación destructiva bloqueada.',
+        500,
+      );
+    }
+    return null;
+  }
+  let rawText: string;
+  try {
+    rawText = readFileSync(FILE, 'utf8');
+  } catch (err: any) {
+    throw classifyFsError(err, 'station.json');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new PersistenceError(
+      'CORRUPT_DATA',
+      'station.json está dañado o truncado. Operación destructiva bloqueada.',
+      500,
+    );
+  }
+  const { document } = validateAndMigrateStation(parsed);
+  stationPersistedOnDisk = true;
+  return document;
 }
 
 async function save(
@@ -547,6 +597,7 @@ async function save(
   // so HTTP reads & SSE remain non-blocking while preserving 100% crash-safe durability.
   await atomicWriteFile(FILE, JSON.stringify(stamped), { mode: 0o600, tag: 'tmp' });
   cached = stamped;
+  stationPersistedOnDisk = true;
   lastPersistenceError = null;
 
   if (notifyBroadcast) {
@@ -574,6 +625,7 @@ async function save(
 
 export function reloadStateAfterRestore() {
   cached = null;
+  stationPersistedOnDisk = false;
   legacyMigrationPending = false;
   lastPersistenceError = null;
   recoveryLockState = { blocked: false, action: 'none' };
@@ -1092,16 +1144,16 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
             return;
           }
           try {
-            // OM-16B.1 (H02.1): Prevent POST /api/station/library { action: 'asset.delete' } from bypassing
-            // server-side reference protection or silently stripping episode links for referenced assets.
+            // OM-16B.1-R1 (H02.1 + R1.2): Prevent POST /api/station/library { action: 'asset.delete' } from bypassing
+            // server-side reference protection or proceeding with stale cache over corrupt/truncated disk files.
             if (action && typeof action === 'object' && action.action === 'asset.delete') {
               if (typeof action.id !== 'string') throw new Error('Identificador inválido.');
-              let currentLibrary: ReturnType<typeof readLibrary>;
+              let currentLibrary: ReturnType<typeof readLibraryFreshFromDisk>;
               let currentStation: StationDocument | null;
               let currentPresets: ReturnType<typeof readStudioPresets>;
               try {
-                currentLibrary = readLibrary();
-                currentStation = load();
+                currentLibrary = readLibraryFreshFromDisk();
+                currentStation = loadStationFreshFromDisk();
                 currentPresets = readStudioPresets();
               } catch {
                 throw new PersistenceError(
@@ -1118,6 +1170,13 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
                   studioPresets: currentPresets,
                 });
               }
+            } else if (action && typeof action === 'object' && action.action === 'asset.save' && isMediaAsset(action.asset)) {
+              // OM-16B.1-R1 (R1.3): Reject late metadata save re-introducing a deleted/absent local media asset.
+              validateAssetSave({
+                asset: action.asset,
+                library: readLibrary(),
+                dataDir: DATA_DIRECTORY,
+              });
             } else if (action && typeof action === 'object' && action.action === 'episode.save' && isEpisode(action.episode)) {
               // OM-16B.1 (H02.2): Reject late episode writes that newly introduce deleted/missing assetIds or media URLs.
               const currentLibrary = readLibrary();
@@ -1202,33 +1261,25 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
           try {
             const { id } = JSON.parse(body);
             if (typeof id !== 'string') throw new Error('Recurso inválido');
-            let currentLibrary: ReturnType<typeof readLibrary>;
+            let currentLibrary: ReturnType<typeof readLibraryFreshFromDisk>;
+            let currentStation: StationDocument | null;
+            let currentPresets: ReturnType<typeof readStudioPresets>;
             try {
-              currentLibrary = readLibrary();
+              // OM-16B.1-R1 (R1.2): Verify ALL persisted sources directly from disk inside the serialized
+              // section BEFORE any destructive action so truncated/unreadable files fail closed (409)
+              // even when in-memory caches are warm.
+              currentLibrary = readLibraryFreshFromDisk();
+              currentStation = loadStationFreshFromDisk();
+              currentPresets = readStudioPresets();
             } catch {
               json(res, 409, {
-                error: 'No se puede verificar si el recurso está en uso porque el catálogo no es legible.',
+                error: 'No se puede verificar si el recurso está en uso porque el estado de la estación, catálogo o estilos no es legible.',
                 code: 'MEDIA_DELETE_STATE_UNKNOWN',
               });
               return;
             }
             const asset = currentLibrary.assets.find(a => a.id === id);
             if (!asset) throw new Error('Recurso no encontrado');
-            // OM-16B.1 (H02.1 + H02.2): Verify ALL active & recoverable references inside the serialized
-            // write queue (fail-closed if station or presets cannot be read) and execute crash-safe
-            // two-phase staged deletion with rollback on catalog persistence failure.
-            let currentStation: StationDocument | null;
-            let currentPresets: ReturnType<typeof readStudioPresets>;
-            try {
-              currentStation = load();
-              currentPresets = readStudioPresets();
-            } catch {
-              json(res, 409, {
-                error: 'No se puede verificar si el recurso está en uso porque el estado publicado o estilos no es legible.',
-                code: 'MEDIA_DELETE_STATE_UNKNOWN',
-              });
-              return;
-            }
             const library = await executeSafeMediaDelete({
               dataDir: DATA_DIRECTORY,
               asset,

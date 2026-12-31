@@ -8,18 +8,13 @@ import type { LibraryCatalog, MediaAsset } from '../types/index.ts';
 const FILE = resolve(DATA_DIRECTORY, 'library.json');
 const OFFICIAL_LOGO = resolve(STATIC_DIRECTORY, 'assets', 'stdq-logo-oficial.png');
 let cached: LibraryCatalog | null = null;
-export function resetLibraryCache() { cached = null; }
+let persistedOnDisk = false;
+export function resetLibraryCache() {
+  cached = null;
+  persistedOnDisk = false;
+}
 
-export function readLibrary(): LibraryCatalog {
-  if (cached) return structuredClone(cached);
-  if (existsSync(FILE)) {
-    let data: unknown;
-    try { data = JSON.parse(readFileSync(FILE, 'utf8')); }
-    catch { throw new Error('library.json está dañado. Respáldalo antes de repararlo; no se sobrescribirá.'); }
-    if (!isLibrary(data)) throw new Error('library.json tiene una estructura inválida. No se sobrescribirá automáticamente.');
-    cached = data;
-    return structuredClone(cached);
-  }
+function buildInitialLibrary(): LibraryCatalog {
   const initial = emptyLibrary();
   if (existsSync(OFFICIAL_LOGO)) {
     const logo: MediaAsset = {
@@ -29,14 +24,56 @@ export function readLibrary(): LibraryCatalog {
     };
     initial.assets.push(logo);
   }
+  return initial;
+}
+
+function parseLibraryFromDiskFile(): LibraryCatalog {
+  let rawText: string;
+  try { rawText = readFileSync(FILE, 'utf8'); }
+  catch { throw new Error('library.json no es legible desde disco. No se sobrescribirá automáticamente.'); }
+  let data: unknown;
+  try { data = JSON.parse(rawText); }
+  catch { throw new Error('library.json está dañado. Respáldalo antes de repararlo; no se sobrescribirá.'); }
+  if (!isLibrary(data)) throw new Error('library.json tiene una estructura inválida. No se sobrescribirá automáticamente.');
+  return data;
+}
+
+export function readLibrary(): LibraryCatalog {
+  if (cached) return structuredClone(cached);
+  if (existsSync(FILE)) {
+    const data = parseLibraryFromDiskFile();
+    cached = data;
+    persistedOnDisk = true;
+    return structuredClone(cached);
+  }
+  const initial = buildInitialLibrary();
   cached = initial;
   return structuredClone(initial);
+}
+
+/**
+ * Verifies authoritative `library.json` directly from disk (bypassing warm cache).
+ * Used exclusively inside serialized destructive deletion paths (OM-16B.1-R1.2) so truncated,
+ * unreadable, or unexpectedly missing persisted files always fail closed without being overwritten.
+ * Distinguishes a legitimate brand-new catalog (never persisted yet) from unexpected disappearance.
+ */
+export function readLibraryFreshFromDisk(): LibraryCatalog {
+  if (existsSync(FILE)) {
+    const data = parseLibraryFromDiskFile();
+    persistedOnDisk = true;
+    return structuredClone(data);
+  }
+  if (persistedOnDisk) {
+    throw new Error('library.json desapareció inesperadamente del disco. Operación destructiva bloqueada.');
+  }
+  return cached ? structuredClone(cached) : buildInitialLibrary();
 }
 
 function persist(library: LibraryCatalog) {
   if (!isLibrary(library)) throw new Error('Catálogo de biblioteca inválido.');
   atomicWriteFileSync(FILE, JSON.stringify(library), { mode: 0o600, tag: 'tmp' });
   cached = structuredClone(library);
+  persistedOnDisk = true;
 }
 
 export type LibraryMutation =

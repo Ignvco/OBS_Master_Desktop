@@ -31,12 +31,14 @@ const { resetLibraryCache } = await import('../server/libraryStore.ts');
 const { PersistenceError } = await import('../server/atomicStorage.ts');
 const {
   assertAssetDeletable,
+  canonicalMediaRefKey,
   countOtherCatalogEntriesWithUrl,
   executeSafeMediaDelete,
   extractGraphicMediaUrls,
   extractLocalMediaFilename,
   findAssetReferences,
   recoverPendingMediaDeletes,
+  resolveLocalMediaReference,
 } = await import('../server/mediaStore.ts');
 process.chdir(previousCwd);
 
@@ -830,4 +832,396 @@ test('HTTP integración H02.2: carrera concurrente PATCH vs media-delete resuelv
   const refWon = patchRes.status === 200 && delRes.status === 409 && hasRef && getRes.status === 200;
   const delWon = delRes.status === 200 && patchRes.status === 409 && !hasRef && getRes.status === 404;
   assert.equal(refWon || delWon, true, `Carrera incoherente: patch=${patchRes.status} del=${delRes.status} hasRef=${hasRef} get=${getRes.status}`);
+});
+
+// =============================================================================
+// 4. OM-16B.1-R1 REGRESSION TESTS (R1.1, R1.2, R1.3, R1.4)
+// =============================================================================
+
+test('R1.1 unitario: resolveLocalMediaReference soporta ?v=2/#frag manteniendo estricto extractLocalMediaFilename y rechazando dominios externos o rutas parecidas', () => {
+  const uuid = '11111111-2222-4333-8444-555555555555';
+  const baseUrl = `/api/station/media/${uuid}.png`;
+
+  // extractLocalMediaFilename MUST stay strict (no query/fragment)
+  assert.equal(extractLocalMediaFilename(baseUrl), `${uuid}.png`);
+  assert.equal(extractLocalMediaFilename(`${baseUrl}?v=2`), null);
+  assert.equal(extractLocalMediaFilename(`${baseUrl}#top`), null);
+
+  // resolveLocalMediaReference resolves same local route with query/fragment
+  assert.deepEqual(resolveLocalMediaReference(baseUrl), { canonicalUrl: baseUrl, filename: `${uuid}.png` });
+  assert.deepEqual(resolveLocalMediaReference(`${baseUrl}?v=2`), { canonicalUrl: baseUrl, filename: `${uuid}.png` });
+  assert.deepEqual(resolveLocalMediaReference(`${baseUrl}#hero`), { canonicalUrl: baseUrl, filename: `${uuid}.png` });
+  assert.deepEqual(resolveLocalMediaReference(`${baseUrl}?v=2&cache=1#frag`), { canonicalUrl: baseUrl, filename: `${uuid}.png` });
+
+  // External domains, similar prefixes, traversal, percent-encoding, and system assets MUST NOT match
+  assert.equal(resolveLocalMediaReference(`https://evil.example${baseUrl}`), null);
+  assert.equal(resolveLocalMediaReference(`http://localhost:3000${baseUrl}`), null);
+  assert.equal(resolveLocalMediaReference(`//evil.example${baseUrl}`), null);
+  assert.equal(resolveLocalMediaReference(`/api/station/media-other/${uuid}.png`), null);
+  assert.equal(resolveLocalMediaReference(`/api/station/media/../${uuid}.png`), null);
+  assert.equal(resolveLocalMediaReference(`/api/station/media/${uuid}.png.bak`), null);
+  assert.equal(resolveLocalMediaReference('/assets/stdq-logo-oficial.png?v=2'), null);
+
+  // canonicalMediaRefKey normalizes local query/fragment variants without touching external domains
+  assert.equal(canonicalMediaRefKey(`${baseUrl}?v=2`), baseUrl);
+  assert.equal(canonicalMediaRefKey(`https://evil.example${baseUrl}`), `https://evil.example${baseUrl}`);
+});
+
+test('R1.1 HTTP integración: medio local publicado con ?v=2 protegido con 409 en ambas rutas y escritura tardía con variante rechazada con 409', async () => {
+  const pubQ1 = await uploadTestPng('r11-http-pub-v2');
+  const pubQ2 = await uploadTestPng('r11-http-lib-v2');
+  const lateQ = await uploadTestPng('r11-http-late-v2');
+
+  const queryUrl1 = `${pubQ1.asset.url}?v=2`;
+  const queryUrl2 = `${pubQ2.asset.url}?v=2#hero`;
+
+  const patchRes = await fetch(`${base}/api/station/state`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      draftComponents: {
+        banner: {
+          ...TEMPLATE,
+          layers: [
+            { id: 'l-q1', kind: 'image', name: 'Q1', x: 0, y: 0, width: 100, height: 100, rotation: 0, opacity: 1, zIndex: 2, assetUrl: queryUrl1 },
+            { id: 'l-q2', kind: 'image', name: 'Q2', x: 10, y: 10, width: 100, height: 100, rotation: 0, opacity: 1, zIndex: 3, assetUrl: queryUrl2 },
+          ],
+        },
+      },
+    }),
+  });
+  assert.equal(patchRes.status, 200);
+
+  const visRes = await fetch(`${base}/api/station/obs-visibility`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      visibilityState: 'OBS_VISIBILITY_CONFIRMED',
+      obsConnected: true,
+      clientSessionId: 'test-session-om16b1-r11',
+      clientSessionStartedAt: Date.now() + 1000,
+      connectionGeneration: 1,
+      sequence: 1,
+      reason: 'test_r11',
+      programScene: 'ESCENA_TEST',
+      verifiedSourceCount: 1,
+      reconciled: true,
+    }),
+  });
+  assert.equal(visRes.status, 200);
+
+  const curSt = (await (await fetch(`${base}/api/station/state`)).json()).state;
+  const confirmCompRes = await fetch(`${base}/api/station/state`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ components: curSt.components }),
+  });
+  assert.equal(confirmCompRes.status, 200);
+
+  const pubRes = await fetch(`${base}/api/station/publications`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'publish', id: 'banner', confirm: 'PUBLICAR' }),
+  });
+  assert.equal(pubRes.status, 200);
+
+  // Confirm GET with query parameter serves 200 + exact SHA-256
+  const getQ1 = await fetch(`${base}${queryUrl1}`);
+  assert.equal(getQ1.status, 200);
+  assert.equal(sha256(Buffer.from(await getQ1.arrayBuffer())), pubQ1.hash);
+
+  // Independent delete checks: media-delete on pubQ1, library asset.delete on pubQ2
+  const delMedia = await fetch(`${base}/api/station/media-delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: pubQ1.asset.id }),
+  });
+  assert.equal(delMedia.status, 409);
+  assert.equal((await delMedia.json()).code, 'MEDIA_IN_USE_PUBLISHED');
+
+  const delLib = await fetch(`${base}/api/station/library`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'asset.delete', id: pubQ2.asset.id }),
+  });
+  assert.equal(delLib.status, 409);
+  assert.equal((await delLib.json()).code, 'MEDIA_IN_USE_PUBLISHED');
+
+  // Late write introducing ?v=9#frag for a deleted local resource MUST return 409
+  const delLate = await fetch(`${base}/api/station/media-delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: lateQ.asset.id }),
+  });
+  assert.equal(delLate.status, 200);
+
+  const latePatch = await fetch(`${base}/api/station/state`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      draftComponents: {
+        quote: {
+          ...TEMPLATE,
+          id: 'quote',
+          type: 'quote',
+          layers: [{ id: 'l-late-q', kind: 'image', name: 'LateQ', x: 0, y: 0, width: 100, height: 100, rotation: 0, opacity: 1, zIndex: 2, assetUrl: `${lateQ.asset.url}?v=9#frag` }],
+        },
+      },
+    }),
+  });
+  assert.equal(latePatch.status, 409);
+  assert.equal((await latePatch.json()).code, 'MEDIA_REFERENCE_NOT_FOUND');
+});
+
+test('R1.2 HTTP integración: con motor vivo y caché poblada, truncar library.json o station.json por separado devuelve 409 MEDIA_DELETE_STATE_UNKNOWN sin sobrescribir ni borrar archivo', async () => {
+  const freeTarget = await uploadTestPng('r12-hot-trunc');
+  const filePath = join(dataDir, 'media', freeTarget.filename);
+  const libPath = join(dataDir, 'library.json');
+  const stationPath = join(dataDir, 'station.json');
+
+  // Ensure both files exist on disk AND both in-memory caches are warm
+  assert.equal((await fetch(`${base}/api/station/state`)).status, 200);
+  assert.equal((await fetch(`${base}/api/station/library`)).status, 200);
+  const libBackup = readFileSync(libPath);
+  const stationBackup = readFileSync(stationPath);
+
+  // 1) Truncate library.json ONLY (without resetting cache!)
+  const truncLib = '{"version":1,"assets":[';
+  writeFileSync(libPath, truncLib, 'utf8');
+  try {
+    const rMedia = await fetch(`${base}/api/station/media-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: freeTarget.asset.id }),
+    });
+    assert.equal(rMedia.status, 409);
+    assert.equal((await rMedia.json()).code, 'MEDIA_DELETE_STATE_UNKNOWN');
+
+    const rLib = await fetch(`${base}/api/station/library`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'asset.delete', id: freeTarget.asset.id }),
+    });
+    assert.equal(rLib.status, 409);
+    assert.equal((await rLib.json()).code, 'MEDIA_DELETE_STATE_UNKNOWN');
+
+    assert.equal(existsSync(filePath), true);
+    assert.equal(sha256(readFileSync(filePath)), freeTarget.hash);
+    assert.equal(readFileSync(libPath, 'utf8'), truncLib, 'library.json truncado no debe sobrescribirse');
+  } finally {
+    writeFileSync(libPath, libBackup);
+  }
+
+  // 2) Truncate station.json ONLY (without resetting cache!)
+  const truncStation = '{"_persistence":';
+  writeFileSync(stationPath, truncStation, 'utf8');
+  try {
+    const rMedia = await fetch(`${base}/api/station/media-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: freeTarget.asset.id }),
+    });
+    assert.equal(rMedia.status, 409);
+    assert.equal((await rMedia.json()).code, 'MEDIA_DELETE_STATE_UNKNOWN');
+
+    const rLib = await fetch(`${base}/api/station/library`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'asset.delete', id: freeTarget.asset.id }),
+    });
+    assert.equal(rLib.status, 409);
+    assert.equal((await rLib.json()).code, 'MEDIA_DELETE_STATE_UNKNOWN');
+
+    assert.equal(existsSync(filePath), true);
+    assert.equal(sha256(readFileSync(filePath)), freeTarget.hash);
+    assert.equal(readFileSync(stationPath, 'utf8'), truncStation, 'station.json truncado no debe alterarse');
+  } finally {
+    writeFileSync(stationPath, stationBackup);
+  }
+
+  // 3) Unexpected disappearance of already-persisted station.json also fails closed (409)
+  rmSync(stationPath, { force: true });
+  try {
+    const rMissing = await fetch(`${base}/api/station/media-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: freeTarget.asset.id }),
+    });
+    assert.equal(rMissing.status, 409);
+    assert.equal((await rMissing.json()).code, 'MEDIA_DELETE_STATE_UNKNOWN');
+    assert.equal(existsSync(filePath), true);
+  } finally {
+    writeFileSync(stationPath, stationBackup);
+  }
+
+  // Once restored, deleting the genuinely free asset succeeds (200)
+  const okDel = await fetch(`${base}/api/station/media-delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: freeTarget.asset.id }),
+  });
+  assert.equal(okDel.status, 200);
+  assert.equal(existsSync(filePath), false);
+});
+
+test('R1.3 HTTP integración: asset.save tardío tras baja devuelve 409 sin fantasma isMissing=true, preservando orden inverso, edición normal y alias existente', async () => {
+  // Order 1: delete FIRST -> late asset.save with renamed metadata copy MUST return 409
+  const victim = await uploadTestPng('r13-http-del-first');
+  const metadataCopy = { ...victim.asset };
+  const delRes = await fetch(`${base}/api/station/media-delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: victim.asset.id }),
+  });
+  assert.equal(delRes.status, 200);
+
+  const lateSave = await fetch(`${base}/api/station/library`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'asset.save', asset: { ...metadataCopy, name: 'Fantasma tardío' } }),
+  });
+  assert.equal(lateSave.status, 409);
+  assert.equal((await lateSave.json()).code, 'MEDIA_REFERENCE_NOT_FOUND');
+
+  const libCheck = (await (await fetch(`${base}/api/station/library`)).json()).library as LibraryCatalog;
+  assert.equal(libCheck.assets.some(a => a.id === victim.asset.id), false);
+
+  // Order 2: rename via asset.save FIRST (200) -> media-delete AFTER (200)
+  const renameFirst = await uploadTestPng('r13-http-rename-first');
+  const saveOk = await fetch(`${base}/api/station/library`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'asset.save', asset: { ...renameFirst.asset, name: 'Renombrado válido' } }),
+  });
+  assert.equal(saveOk.status, 200);
+  const delAfter = await fetch(`${base}/api/station/media-delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: renameFirst.asset.id }),
+  });
+  assert.equal(delAfter.status, 200);
+
+  // Alias of an existing physical file via asset.save MUST still succeed (200)
+  const existing = await uploadTestPng('r13-http-existing-alias');
+  const aliasOk = await fetch(`${base}/api/station/library`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action: 'asset.save',
+      asset: { ...existing.asset, id: 'r13-http-alias-id', name: 'Alias existente' },
+    }),
+  });
+  assert.equal(aliasOk.status, 200);
+});
+
+test('R1.4 unitario: contrato independiente OM16B1 rechaza attempts<3, aserción omitida, duplicada, fallo real, error técnico y 0 aserciones, y aprueba solo el conjunto íntegro', async () => {
+  const statusModel: any = await import('../../tests-lab/om16a2/lib/statusModel.mjs');
+  const { OM16B1_PHASE_CONTRACT, buildCaseRecord, makeAssertion, summarizeRunResults, HARNESS_STATUS, PRODUCT_RESULT, EXIT_CODES } = statusModel;
+
+  const makeValidObs = () => ({
+    allControlsPassed: true,
+    controls: OM16B1_PHASE_CONTRACT.requiredObsControlIds.map((id: string) => ({ id, passed: true })),
+  });
+
+  const makeValidCases = (attempts = 3) => OM16B1_PHASE_CONTRACT.expectedCaseIds.map((caseId: string) => buildCaseRecord({
+    caseId,
+    title: caseId,
+    testLevel: 'integration',
+    scopeBoundary: 'test',
+    precondition: 'pre',
+    stimulus: 'stim',
+    expected: 'exp',
+    observed: 'obs',
+    harnessStatus: HARNESS_STATUS.PASS,
+    productResult: PRODUCT_RESULT.PROPERTY_VERIFIED,
+    productStatusReason: 'ok',
+    reproFrequency: `0/${attempts}`,
+    attemptStats: { requestedAttempts: attempts, validAttempts: attempts, completedRuns: attempts },
+    assertions: OM16B1_PHASE_CONTRACT.requiredCaseAssertions[caseId].map((id: string) => makeAssertion({
+      id,
+      description: id,
+      expected: `${attempts}/${attempts}`,
+      actual: `${attempts}/${attempts}`,
+      status: 'PASS',
+    })),
+    evidence: { runs: Array.from({ length: attempts }, (_, idx) => ({ attempt: idx + 1 })) },
+  }));
+
+  const expectedTotal = OM16B1_PHASE_CONTRACT.requiredCaseAssertions['V-H02.1'].length
+    + OM16B1_PHASE_CONTRACT.requiredCaseAssertions['V-H02.2'].length;
+
+  // 1. Valid complete set (3 attempts, all unique assertions, 5/5 OBS controls) -> APPROVED & exit 0
+  const okSummary = summarizeRunResults({ allCases: makeValidCases(3), obsControlsReport: makeValidObs(), strictMode: true });
+  assert.equal(okSummary.phaseVerdicts.OM16B1.approved, true);
+  assert.equal(okSummary.phaseVerdicts.OM16B1.status, 'APPROVED');
+  assert.equal(okSummary.phaseVerdicts.OM16B1.mandatoryAssertionsPassed, expectedTotal);
+  assert.equal(okSummary.phaseVerdicts.OM16B1.mandatoryAssertionsTotal, expectedTotal);
+  assert.equal(okSummary.exitCode, EXIT_CODES.OK);
+
+  // 2. Removing ONLY H02.1-PROTECT-PUBLISHED from in-memory copy -> INCOMPLETE_EVIDENCE (never 24/24 APPROVED!)
+  const missingPublishedCases = makeValidCases(3);
+  missingPublishedCases[0].assertions = missingPublishedCases[0].assertions.filter((a: any) => a.id !== 'H02.1-PROTECT-PUBLISHED');
+  const missingSummary = summarizeRunResults({ allCases: missingPublishedCases, obsControlsReport: makeValidObs(), strictMode: true });
+  assert.equal(missingSummary.phaseVerdicts.OM16B1.approved, false);
+  assert.equal(missingSummary.phaseVerdicts.OM16B1.status, 'INCOMPLETE_EVIDENCE');
+  assert.equal(missingSummary.phaseVerdicts.OM16B1.mandatoryAssertionsTotal, expectedTotal);
+  assert.equal(missingSummary.phaseVerdicts.OM16B1.mandatoryAssertionsPassed, expectedTotal - 1);
+  assert.deepEqual(missingSummary.phaseVerdicts.OM16B1.missingAssertionIds, ['H02.1-PROTECT-PUBLISHED']);
+  assert.equal(missingSummary.exitCode, EXIT_CODES.STRICT_INCOMPLETE_EVIDENCE);
+
+  // 3. Attempts = 1 in strict mode -> INCOMPLETE_EVIDENCE & exit 3; in quick/diagnostic mode -> exit 0 technically, approved=false
+  const att1Strict = summarizeRunResults({ allCases: makeValidCases(1), obsControlsReport: makeValidObs(), strictMode: true });
+  assert.equal(att1Strict.phaseVerdicts.OM16B1.approved, false);
+  assert.equal(att1Strict.phaseVerdicts.OM16B1.status, 'INCOMPLETE_EVIDENCE');
+  assert.equal(att1Strict.phaseVerdicts.OM16B1.insufficientAttemptsCases.length, 2);
+  assert.equal(att1Strict.exitCode, EXIT_CODES.STRICT_INCOMPLETE_EVIDENCE);
+
+  const att1Quick = summarizeRunResults({ allCases: makeValidCases(1), obsControlsReport: makeValidObs(), strictMode: false });
+  assert.equal(att1Quick.exitCode, EXIT_CODES.OK, 'Modo diagnóstico rápido termina técnicamente en 0');
+  assert.equal(att1Quick.phaseVerdicts.OM16B1.approved, false, 'Pero jamás certifica OM-16B.1 con 1 intento');
+
+  // 4. Incomplete attempt (requested 3, only 2 valid) -> INCOMPLETE_EVIDENCE & exit 3
+  const partialAttemptCases = makeValidCases(3);
+  partialAttemptCases[1].attemptStats = { requestedAttempts: 3, validAttempts: 2, completedRuns: 2 };
+  const partialSummary = summarizeRunResults({ allCases: partialAttemptCases, obsControlsReport: makeValidObs(), strictMode: true });
+  assert.equal(partialSummary.phaseVerdicts.OM16B1.approved, false);
+  assert.equal(partialSummary.phaseVerdicts.OM16B1.status, 'INCOMPLETE_EVIDENCE');
+  assert.equal(partialSummary.exitCode, EXIT_CODES.STRICT_INCOMPLETE_EVIDENCE);
+
+  // 5. Duplicate assertion ID -> INCOMPLETE_EVIDENCE & exit 3
+  const dupCases = makeValidCases(3);
+  dupCases[0].assertions.push({ ...dupCases[0].assertions[0] });
+  const dupSummary = summarizeRunResults({ allCases: dupCases, obsControlsReport: makeValidObs(), strictMode: true });
+  assert.equal(dupSummary.phaseVerdicts.OM16B1.approved, false);
+  assert.equal(dupSummary.phaseVerdicts.OM16B1.status, 'INCOMPLETE_EVIDENCE');
+  assert.equal(dupSummary.phaseVerdicts.OM16B1.duplicateAssertionIds.length, 1);
+  assert.equal(dupSummary.exitCode, EXIT_CODES.STRICT_INCOMPLETE_EVIDENCE);
+
+  // 6. Real product violation (1 FAIL) -> PRODUCT_VIOLATION & exit 1
+  const failCases = makeValidCases(3);
+  failCases[0].assertions[1].status = 'FAIL';
+  const failSummary = summarizeRunResults({ allCases: failCases, obsControlsReport: makeValidObs(), strictMode: true });
+  assert.equal(failSummary.phaseVerdicts.OM16B1.approved, false);
+  assert.equal(failSummary.phaseVerdicts.OM16B1.status, 'PRODUCT_VIOLATION');
+  assert.equal(failSummary.exitCode, EXIT_CODES.STRICT_PRODUCT_VIOLATION);
+
+  // 7. Harness / technical error -> HARNESS_ERROR & exit 2
+  const errCases = makeValidCases(3);
+  errCases[1].harnessStatus = HARNESS_STATUS.FAIL;
+  const errSummary = summarizeRunResults({ allCases: errCases, obsControlsReport: makeValidObs(), strictMode: true });
+  assert.equal(errSummary.phaseVerdicts.OM16B1.approved, false);
+  assert.equal(errSummary.phaseVerdicts.OM16B1.status, 'HARNESS_ERROR');
+  assert.equal(errSummary.exitCode, EXIT_CODES.HARNESS_OR_INFRA_ERROR);
+
+  // 8. Missing OBS control -> INCOMPLETE_EVIDENCE & approved=false
+  const obsMissing = makeValidObs();
+  obsMissing.controls = obsMissing.controls.slice(0, 4);
+  const obsMissingSummary = summarizeRunResults({ allCases: makeValidCases(3), obsControlsReport: obsMissing, strictMode: true });
+  assert.equal(obsMissingSummary.phaseVerdicts.OM16B1.approved, false);
+  assert.equal(obsMissingSummary.phaseVerdicts.OM16B1.status, 'INCOMPLETE_EVIDENCE');
+
+  // 9. Zero mandatory checks in strict mode -> exit 3
+  const emptyStrict = summarizeRunResults({ allCases: [], obsControlsReport: makeValidObs(), strictMode: true });
+  assert.equal(emptyStrict.phaseVerdicts.OM16B1.approved, false);
+  assert.equal(emptyStrict.exitCode, EXIT_CODES.STRICT_INCOMPLETE_EVIDENCE);
 });

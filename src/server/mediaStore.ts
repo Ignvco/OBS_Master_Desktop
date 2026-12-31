@@ -289,8 +289,8 @@ function asNonEmptyString(value: unknown): string | null {
 }
 
 /**
- * Extracts the validated `<uuid>.<ext>` filename from a local `/api/station/media/<uuid>.<ext>` URL.
- * Rejects path traversal, query strings, external URLs, and static system assets like `/assets/stdq-logo-oficial.png`.
+ * Extracts the validated `<uuid>.<ext>` filename from a strict canonical local `/api/station/media/<uuid>.<ext>` URL.
+ * Rejects path traversal, query strings, fragments, external URLs, and static system assets like `/assets/stdq-logo-oficial.png`.
  */
 export function extractLocalMediaFilename(url: unknown): string | null {
   const normalized = asNonEmptyString(url);
@@ -298,6 +298,37 @@ export function extractLocalMediaFilename(url: unknown): string | null {
   const remainder = normalized.slice(LOCAL_MEDIA_PREFIX.length);
   if (!LOCAL_MEDIA_FILENAME_RE.test(remainder)) return null;
   return remainder;
+}
+
+/**
+ * Resolves a structured local media reference (including query parameters like `?v=2` and/or
+ * fragments like `#top`) to its canonical `/api/station/media/<uuid>.<ext>` identity and filename.
+ * Rejects external domains, protocol-relative URLs, path traversal, percent-encoded paths,
+ * similar prefixes (`/api/station/media-other/...`), and non-UUID filenames.
+ */
+export function resolveLocalMediaReference(url: unknown): { canonicalUrl: string; filename: string } | null {
+  const normalized = asNonEmptyString(url);
+  if (!normalized || !normalized.startsWith(LOCAL_MEDIA_PREFIX)) return null;
+  if (normalized.startsWith('//') || normalized.includes('\\')) return null;
+  const pathPart = normalized.split(/[?#]/, 1)[0];
+  if (!pathPart.startsWith(LOCAL_MEDIA_PREFIX) || pathPart.includes('..') || pathPart.includes('%')) return null;
+  const remainder = pathPart.slice(LOCAL_MEDIA_PREFIX.length);
+  if (!LOCAL_MEDIA_FILENAME_RE.test(remainder)) return null;
+  return {
+    canonicalUrl: `${LOCAL_MEDIA_PREFIX}${remainder}`,
+    filename: remainder,
+  };
+}
+
+/**
+ * Returns the canonical comparison key for a structured media URL reference:
+ * - Local media URLs (`/api/station/media/<uuid>.<ext>[?query][#hash]`) normalize to `/api/station/media/<uuid>.<ext>`.
+ * - Non-local / static asset URLs (e.g. `/assets/stdq-logo-oficial.png`) compare verbatim.
+ */
+export function canonicalMediaRefKey(url: unknown): string | null {
+  const localRef = resolveLocalMediaReference(url);
+  if (localRef) return localRef.canonicalUrl;
+  return asNonEmptyString(url);
 }
 
 /**
@@ -343,26 +374,27 @@ export function extractGraphicMediaUrls(config: unknown): Array<{ url: string; f
   return refs;
 }
 
-function collectMapMediaUrls(map: unknown): Set<string> {
+function collectMapLocalMediaCanonicalUrls(map: unknown): Set<string> {
   const urls = new Set<string>();
   if (!map || typeof map !== 'object' || Array.isArray(map)) return urls;
   for (const cfg of Object.values(map as Record<string, unknown>)) {
     for (const ref of extractGraphicMediaUrls(cfg)) {
-      urls.add(ref.url);
+      const resolved = resolveLocalMediaReference(ref.url);
+      if (resolved) urls.add(resolved.canonicalUrl);
     }
   }
   return urls;
 }
 
-function collectEpisodeMediaUrls(episode: unknown): Set<string> {
+function collectEpisodeLocalMediaCanonicalUrls(episode: unknown): Set<string> {
   const urls = new Set<string>();
   if (!episode || typeof episode !== 'object' || Array.isArray(episode)) return urls;
   const hosts = (episode as Record<string, unknown>).hosts;
   if (Array.isArray(hosts)) {
     for (const host of hosts) {
       if (!host || typeof host !== 'object' || Array.isArray(host)) continue;
-      const avatar = asNonEmptyString((host as Record<string, unknown>).avatar);
-      if (avatar) urls.add(avatar);
+      const resolved = resolveLocalMediaReference((host as Record<string, unknown>).avatar);
+      if (resolved) urls.add(resolved.canonicalUrl);
     }
   }
   return urls;
@@ -383,7 +415,8 @@ function collectEpisodeAssetIds(episode: unknown): Set<string> {
 
 /**
  * Finds all real structured references to a given catalog asset across station, library, and studio presets.
- * Uses exact URL equality (for graphic/avatar URL fields) and exact ID equality (for episode assetIds).
+ * Compares canonical local media identity (honoring `?query` and `#fragment` variants on the exact local route
+ * without matching free text, similar routes, or external domains) and exact ID equality for episode assetIds.
  */
 export function findAssetReferences(
   asset: Pick<MediaAsset, 'id' | 'url'>,
@@ -391,7 +424,7 @@ export function findAssetReferences(
 ): MediaReferenceUsage[] {
   const usages: MediaReferenceUsage[] = [];
   const targetId = asNonEmptyString(asset.id);
-  const targetUrl = asNonEmptyString(asset.url);
+  const targetKey = canonicalMediaRefKey(asset.url);
   if (!targetId) return usages;
 
   const { station, library, studioPresets } = context;
@@ -400,10 +433,10 @@ export function findAssetReferences(
     record: unknown,
     category: MediaReferenceCategory,
   ) => {
-    if (!targetUrl || !record || typeof record !== 'object' || Array.isArray(record)) return;
+    if (!targetKey || !record || typeof record !== 'object' || Array.isArray(record)) return;
     for (const [ownerId, cfg] of Object.entries(record as Record<string, unknown>)) {
       for (const ref of extractGraphicMediaUrls(cfg)) {
-        if (ref.url === targetUrl) {
+        if (canonicalMediaRefKey(ref.url) === targetKey) {
           usages.push({ category, ownerId, field: ref.field });
         }
       }
@@ -421,7 +454,7 @@ export function findAssetReferences(
 
     // 4. Publication history (pinned and recent revisions)
     const history = (station as Record<string, unknown>).publicationHistory;
-    if (targetUrl && history && typeof history === 'object' && !Array.isArray(history)) {
+    if (targetKey && history && typeof history === 'object' && !Array.isArray(history)) {
       for (const [slotId, timeline] of Object.entries(history as Record<string, unknown>)) {
         if (!timeline || typeof timeline !== 'object' || Array.isArray(timeline)) continue;
         const revisions = (timeline as Record<string, unknown>).revisions;
@@ -432,7 +465,7 @@ export function findAssetReferences(
           const version = typeof r.version === 'number' ? r.version : 'unknown';
           const category: MediaReferenceCategory = r.pinned === true ? 'pinned_history' : 'publication_history';
           for (const ref of extractGraphicMediaUrls(r.config)) {
-            if (ref.url === targetUrl) {
+            if (canonicalMediaRefKey(ref.url) === targetKey) {
               usages.push({ category, ownerId: `${slotId}@v${version}`, field: ref.field });
             }
           }
@@ -447,9 +480,9 @@ export function findAssetReferences(
       if (Array.isArray(stationEp.assetIds) && stationEp.assetIds.includes(targetId)) {
         usages.push({ category: 'episode_active', ownerId: `station:${epId}`, field: 'episode.assetIds' });
       }
-      if (targetUrl && Array.isArray(stationEp.hosts)) {
+      if (targetKey && Array.isArray(stationEp.hosts)) {
         for (const host of stationEp.hosts) {
-          if (host && asNonEmptyString(host.avatar) === targetUrl) {
+          if (host && canonicalMediaRefKey(host.avatar) === targetKey) {
             usages.push({ category: 'episode_active', ownerId: `station:${epId}`, field: `episode.hosts[${host.id || 'host'}].avatar` });
           }
         }
@@ -458,11 +491,11 @@ export function findAssetReferences(
   }
 
   // 5. Studio presets / reusable compositions
-  if (targetUrl && Array.isArray(studioPresets)) {
+  if (targetKey && Array.isArray(studioPresets)) {
     for (const preset of studioPresets) {
       if (!preset || typeof preset !== 'object') continue;
       for (const ref of extractGraphicMediaUrls(preset.composition)) {
-        if (ref.url === targetUrl) {
+        if (canonicalMediaRefKey(ref.url) === targetKey) {
           usages.push({ category: 'studio_preset', ownerId: preset.id, field: `composition.${ref.field}` });
         }
       }
@@ -481,9 +514,9 @@ export function findAssetReferences(
       if (Array.isArray(ep.assetIds) && ep.assetIds.includes(targetId)) {
         usages.push({ category, ownerId: `library:${ep.id}`, field: 'episode.assetIds' });
       }
-      if (targetUrl && Array.isArray(ep.hosts)) {
+      if (targetKey && Array.isArray(ep.hosts)) {
         for (const host of ep.hosts) {
-          if (host && asNonEmptyString(host.avatar) === targetUrl) {
+          if (host && canonicalMediaRefKey(host.avatar) === targetKey) {
             usages.push({ category, ownerId: `library:${ep.id}`, field: `episode.hosts[${host.id || 'host'}].avatar` });
           }
         }
@@ -495,7 +528,7 @@ export function findAssetReferences(
 }
 
 /**
- * Counts how many OTHER distinct catalog entries share the exact same URL.
+ * Counts how many OTHER distinct catalog entries share the same canonical media URL.
  * When > 0, deleting `assetId` removes only its catalog row and preserves the shared physical file.
  */
 export function countOtherCatalogEntriesWithUrl(
@@ -503,11 +536,11 @@ export function countOtherCatalogEntriesWithUrl(
   assetId: string,
   url: string,
 ): number {
-  const targetUrl = asNonEmptyString(url);
-  if (!targetUrl || !library || !Array.isArray(library.assets)) return 0;
+  const targetKey = canonicalMediaRefKey(url);
+  if (!targetKey || !library || !Array.isArray(library.assets)) return 0;
   let count = 0;
   for (const entry of library.assets) {
-    if (entry.id !== assetId && asNonEmptyString(entry.url) === targetUrl) {
+    if (entry.id !== assetId && canonicalMediaRefKey(entry.url) === targetKey) {
       count += 1;
     }
   }
@@ -544,25 +577,54 @@ export function assertAssetDeletable(
 }
 
 function isLocalMediaUrlAvailable(url: string, library: LibraryCatalog, dataDir: string): boolean {
-  const filename = extractLocalMediaFilename(url);
-  if (!filename) return true;
-  const hasCatalogEntry = library.assets.some(a => asNonEmptyString(a.url) === url);
+  const localRef = resolveLocalMediaReference(url);
+  if (!localRef) return true;
+  const hasCatalogEntry = library.assets.some(a => canonicalMediaRefKey(a.url) === localRef.canonicalUrl);
   if (!hasCatalogEntry) return false;
-  return existsSync(resolve(dataDir, 'media', filename));
+  return existsSync(resolve(dataDir, 'media', localRef.filename));
 }
 
 function isCatalogAssetIdAvailable(assetId: string, library: LibraryCatalog, dataDir: string): boolean {
   const entry = library.assets.find(a => a.id === assetId);
   if (!entry) return false;
-  const filename = extractLocalMediaFilename(entry.url);
-  if (filename && !existsSync(resolve(dataDir, 'media', filename))) return false;
+  const localRef = resolveLocalMediaReference(entry.url);
+  if (localRef && !existsSync(resolve(dataDir, 'media', localRef.filename))) return false;
   return true;
 }
 
 /**
- * Validates ONLY newly introduced local media URLs and episode asset IDs in a station PATCH.
- * Existing historical broken references (including when switching to an already-saved episode)
- * are never rejected so unrelated operator writes are never blocked.
+ * Validates `POST /api/station/library` (`asset.save`) to prevent late metadata re-introduction
+ * of a deleted local media resource (which would otherwise resurrect an `isMissing=true` ghost).
+ * Preserves normal metadata editing, shared physical files, aliases of existing files, and
+ * editing metadata of already-cataloged historically missing entries without changing their URL.
+ */
+export function validateAssetSave(params: {
+  asset: MediaAsset;
+  library: LibraryCatalog;
+  dataDir: string;
+}): void {
+  const { asset, library, dataDir } = params;
+  const localRef = resolveLocalMediaReference(asset.url);
+  if (!localRef) return;
+
+  const physicalExists = existsSync(resolve(dataDir, 'media', localRef.filename));
+  if (physicalExists) return;
+
+  const existing = library.assets.find(a => a.id === asset.id);
+  if (!existing || canonicalMediaRefKey(existing.url) !== localRef.canonicalUrl) {
+    throw new PersistenceError(
+      'MEDIA_REFERENCE_NOT_FOUND',
+      'No se puede guardar un recurso multimedia eliminado o cuyo archivo físico ya no existe.',
+      409,
+      { assetId: asset.id, url: asset.url },
+    );
+  }
+}
+
+/**
+ * Validates ONLY newly introduced local media URLs (including query/fragment variants) and
+ * episode asset IDs in a station PATCH. Existing historical broken references (including when
+ * switching to an already-saved episode) are never rejected so unrelated writes are never blocked.
  */
 export function validateNewlyIntroducedStationPatchRefs(params: {
   previous: StationDocument | null;
@@ -576,10 +638,10 @@ export function validateNewlyIntroducedStationPatchRefs(params: {
 
   const diffGraphicMap = (nextMap: unknown, prevMap: unknown) => {
     if (nextMap === undefined) return;
-    const prevUrls = collectMapMediaUrls(prevMap);
-    for (const url of collectMapMediaUrls(nextMap)) {
-      if (extractLocalMediaFilename(url) && !prevUrls.has(url)) {
-        newlyIntroducedLocalUrls.add(url);
+    const prevUrls = collectMapLocalMediaCanonicalUrls(prevMap);
+    for (const canonicalUrl of collectMapLocalMediaCanonicalUrls(nextMap)) {
+      if (!prevUrls.has(canonicalUrl)) {
+        newlyIntroducedLocalUrls.add(canonicalUrl);
       }
     }
   };
@@ -593,10 +655,10 @@ export function validateNewlyIntroducedStationPatchRefs(params: {
   if (patch.episode !== undefined) {
     patchEpisodeId = asNonEmptyString((patch.episode as Record<string, unknown>)?.id);
     const prevEp = previous?.episode;
-    const prevEpUrls = collectEpisodeMediaUrls(prevEp);
-    for (const url of collectEpisodeMediaUrls(patch.episode)) {
-      if (extractLocalMediaFilename(url) && !prevEpUrls.has(url)) {
-        newlyIntroducedLocalUrls.add(url);
+    const prevEpUrls = collectEpisodeLocalMediaCanonicalUrls(prevEp);
+    for (const canonicalUrl of collectEpisodeLocalMediaCanonicalUrls(patch.episode)) {
+      if (!prevEpUrls.has(canonicalUrl)) {
+        newlyIntroducedLocalUrls.add(canonicalUrl);
       }
     }
     const prevStationEpIds = collectEpisodeAssetIds(prevEp);
@@ -624,7 +686,7 @@ export function validateNewlyIntroducedStationPatchRefs(params: {
     ? library.episodes.find(e => e.id === patchEpisodeId)
     : undefined;
   const savedEpisodeIds = collectEpisodeAssetIds(savedEpisode);
-  const savedEpisodeUrls = collectEpisodeMediaUrls(savedEpisode);
+  const savedEpisodeUrls = collectEpisodeLocalMediaCanonicalUrls(savedEpisode);
 
   const missingRefs: Array<{ kind: 'url' | 'assetId'; value: string }> = [];
   for (const url of newlyIntroducedLocalUrls) {
@@ -671,8 +733,8 @@ export function validateNewlyIntroducedEpisodeSaveRefs(params: {
     ...collectEpisodeAssetIds(existingStationEp),
   ]);
   const existingUrls = new Set<string>([
-    ...collectEpisodeMediaUrls(existingLibEp),
-    ...collectEpisodeMediaUrls(existingStationEp),
+    ...collectEpisodeLocalMediaCanonicalUrls(existingLibEp),
+    ...collectEpisodeLocalMediaCanonicalUrls(existingStationEp),
   ]);
 
   const missingRefs: Array<{ kind: 'url' | 'assetId'; value: string }> = [];
@@ -682,10 +744,10 @@ export function validateNewlyIntroducedEpisodeSaveRefs(params: {
       missingRefs.push({ kind: 'assetId', value: id });
     }
   }
-  for (const url of collectEpisodeMediaUrls(episode)) {
-    if (!extractLocalMediaFilename(url) || existingUrls.has(url)) continue;
-    if (!isLocalMediaUrlAvailable(url, library, dataDir)) {
-      missingRefs.push({ kind: 'url', value: url });
+  for (const canonicalUrl of collectEpisodeLocalMediaCanonicalUrls(episode)) {
+    if (existingUrls.has(canonicalUrl)) continue;
+    if (!isLocalMediaUrlAvailable(canonicalUrl, library, dataDir)) {
+      missingRefs.push({ kind: 'url', value: canonicalUrl });
     }
   }
 
@@ -710,11 +772,16 @@ export function validateNewlyIntroducedPresetSaveRefs(params: {
 }): void {
   const { preset, existingPresets, getLibrary, dataDir } = params;
   const prevPreset = existingPresets.find(p => p.id === preset.id);
-  const prevUrls = new Set(extractGraphicMediaUrls(prevPreset?.composition).map(r => r.url));
+  const prevUrls = new Set<string>();
+  for (const ref of extractGraphicMediaUrls(prevPreset?.composition)) {
+    const resolved = resolveLocalMediaReference(ref.url);
+    if (resolved) prevUrls.add(resolved.canonicalUrl);
+  }
   const newlyIntroducedLocalUrls = new Set<string>();
   for (const ref of extractGraphicMediaUrls(preset.composition)) {
-    if (extractLocalMediaFilename(ref.url) && !prevUrls.has(ref.url)) {
-      newlyIntroducedLocalUrls.add(ref.url);
+    const resolved = resolveLocalMediaReference(ref.url);
+    if (resolved && !prevUrls.has(resolved.canonicalUrl)) {
+      newlyIntroducedLocalUrls.add(resolved.canonicalUrl);
     }
   }
   if (newlyIntroducedLocalUrls.size === 0) return;
