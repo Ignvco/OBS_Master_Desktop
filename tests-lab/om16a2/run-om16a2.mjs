@@ -339,7 +339,11 @@ async function main() {
     }
   }
   const b1 = report.summary.phaseVerdicts.OM16B1;
+  const b2 = report.summary.phaseVerdicts.OM16B2;
   console.log(`Veredicto fase OM-16B.1 (H02.1+H02.2): ${b1.status} (approved=${b1.approved}, assertions=${b1.mandatoryAssertionsPassed}/${b1.mandatoryAssertionsTotal}) — ${b1.reason}`);
+  if (b2) {
+    console.log(`Veredicto fase OM-16B.2 (H02.3):       ${b2.status} (approved=${b2.approved}, assertions=${b2.mandatoryAssertionsPassed}/${b2.mandatoryAssertionsTotal}) — ${b2.reason}`);
+  }
   console.log(`Resumen global: mandatoryAssertions=${report.summary.mandatoryAssertionsPassed}/${report.summary.mandatoryAssertionsEvaluated}, verified=${report.summary.productVerified.length}, reproduced=${report.summary.productReproduced.length}, pending=${report.summary.productPending.length}, inconclusive=${report.summary.productInconclusive.length}, harnessErrors=${report.summary.harnessErrors}`);
   console.log(`Exit code global: ${report.summary.exitCode} — ${report.summary.exitCodeMeaning}`);
 

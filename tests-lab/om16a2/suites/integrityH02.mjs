@@ -13,10 +13,14 @@
  *   and strict serialized race check banning double-reject or dangling refs).
  * - Pre-commit & post-commit interruption recovery verified across TWO consecutive engine restarts.
  */
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
+import { mock } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { createIsolatedRuntimeDir, spawnIsolatedEngine } from '../lib/engineHarness.mjs';
 import { buildSyntheticEpisode, buildSyntheticStation, createSyntheticPngWithTag, SYNTHETIC_PNG_1X1 } from '../lib/syntheticFixtures.mjs';
 import { createSeededRng, DEFAULT_SEED } from '../lib/stats.mjs';
@@ -31,6 +35,21 @@ import {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sha256Buf = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
 
+const createSyntheticJpgWithTag = (tag) => Buffer.concat([
+  Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]),
+  Buffer.from(`OM16B2-JPG:${tag}`, 'utf8'),
+  Buffer.from([0xff, 0xd9]),
+]);
+
+const createSyntheticWebpWithTag = (tag) => {
+  const payload = Buffer.from(`VP8 ${tag}`, 'utf8');
+  const header = Buffer.alloc(12);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(4 + payload.length, 4);
+  header.write('WEBP', 8, 'ascii');
+  return Buffer.concat([header, payload]);
+};
+
 async function fetchMediaRaw(engine, url) {
   const res = await fetch(`${engine.baseUrl}${url}`, {
     headers: { Origin: engine.baseUrl },
@@ -42,7 +61,14 @@ async function fetchMediaRaw(engine, url) {
 }
 
 export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, buildRoot = null, cases = null } = {}) {
-  const { cleanupOrphanTemps } = await import('../../../src/server/atomicStorage.ts');
+  const compiledAtomicPath = buildRoot
+    ? path.join(buildRoot, 'desktop-app', 'compiled', 'src', 'server', 'atomicStorage.js')
+    : null;
+  const atomicModuleUrl = compiledAtomicPath && fs.existsSync(compiledAtomicPath)
+    ? pathToFileURL(compiledAtomicPath).href
+    : new URL('../../../src/server/atomicStorage.ts', import.meta.url).href;
+  const atomicStorage = await import(atomicModuleUrl);
+  const { cleanupOrphanTemps, cleanupOrphanTempsSync, uniqueTempPath } = atomicStorage;
   const { isLibrary } = await import('../../../src/utils/libraryCatalog.ts');
   const results = [];
   const wantCase = (id) => !cases || cases.includes(id.toUpperCase());
@@ -2548,30 +2574,143 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
   }
 
   // =========================================================================
-  // V-H02.3 — Real SIGKILL interrupted upload + synthetic logo-tmp cleanup on restart (Out of B.1 scope; preserved)
+  // V-H02.3 — OM-16B.2 Interrupted temp recovery (real SIGKILL upload + real SIGKILL logo writer
+  //           + PNG/JPG/WebP + 2nd restart idempotency + sync/async parity + symlink/dir/decoy
+  //           boundaries + active upload/lock/recovery-locked/delete-error controls)
   // =========================================================================
   if (wantCase('V-H02.3')) {
+    const spawnSigkillLogoWriter = async (assetsDir, ext, payloadBuf) => {
+      const targetPath = path.join(assetsDir, `${crypto.randomUUID()}.${ext}`);
+      const script = [
+        `import path from 'node:path';`,
+        `const mod = await import(${JSON.stringify(atomicModuleUrl)});`,
+        `const payload = Buffer.from(${JSON.stringify(payloadBuf.toString('base64'))}, 'base64');`,
+        `mod.atomicWriteFileSync(${JSON.stringify(targetPath)}, payload, {`,
+        `  mode: 0o600,`,
+        `  tag: 'logo-tmp',`,
+        `  hooks: {`,
+        `    beforeRename: (_t, temp) => {`,
+        `      process.stdout.write('LOGO_TEMP:' + path.basename(temp) + '\\n');`,
+        `      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000);`,
+        `    },`,
+        `  },`,
+        `});`,
+      ].join('\n');
+
+      const child = spawn(
+        process.execPath,
+        ['--experimental-strip-types', '--input-type=module', '-e', script],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+
+      let tempFilename = null;
+      let stdoutBuf = '';
+      try {
+        tempFilename = await new Promise((resolveTemp, rejectTemp) => {
+          const timer = setTimeout(() => rejectTemp(new Error(`Logo SIGKILL writer (${ext}) timed out waiting for temp`)), 6000);
+          child.stdout.on('data', (chunk) => {
+            stdoutBuf += chunk.toString('utf8');
+            const m = /LOGO_TEMP:([^\r\n]+)/.exec(stdoutBuf);
+            if (m) {
+              clearTimeout(timer);
+              resolveTemp(m[1].trim());
+            }
+          });
+          child.once('error', (err) => { clearTimeout(timer); rejectTemp(err); });
+          child.once('exit', (code, sig) => {
+            if (!tempFilename) {
+              clearTimeout(timer);
+              rejectTemp(new Error(`Logo writer exited early (code=${code}, sig=${sig})`));
+            }
+          });
+        });
+
+        const existedBeforeKill = fs.existsSync(path.join(assetsDir, tempFilename));
+        child.kill('SIGKILL');
+        const exitSignal = await new Promise((resolveExit) => {
+          const timer = setTimeout(() => resolveExit('TIMEOUT'), 4000);
+          child.once('exit', (_code, sig) => {
+            clearTimeout(timer);
+            resolveExit(sig);
+          });
+        });
+        const existsAfterKill = fs.existsSync(path.join(assetsDir, tempFilename));
+        return {
+          ext,
+          kind: 'real-sigkill-child-writer',
+          filename: tempFilename,
+          existedBeforeKill,
+          exitSignal,
+          existsAfterKill,
+        };
+      } catch (err) {
+        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        return {
+          ext,
+          kind: 'real-sigkill-child-writer',
+          filename: tempFilename,
+          existedBeforeKill: false,
+          exitSignal: null,
+          existsAfterKill: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    };
+
     let validAttempts = 0;
+    let realPartialObservedCount = 0;
+    let realPartialExistsAfterKillCount = 0;
     let realSigkillPartialCleaned = 0;
-    let syntheticLogoTmpCleaned = 0;
+    let realLogoWriterObservedCount = 0;
+    let logoTmpAllFormatsCleanedCount = 0;
     let controlTmpCleanedCount = 0;
-    let canonicalIntactCount = 0;
+    let canonicalAndLogosIntactCount = 0;
+    let secondRestartAndParityOkCount = 0;
+    let boundariesSafeOkCount = 0;
+    let activeLockRecoveryAndDeleteErrOkCount = 0;
     const runEvidence = [];
 
     for (let i = 0; i < attempts; i += 1) {
-      const dirs = createIsolatedRuntimeDir('om16b1-h02-3-');
+      const dirs = createIsolatedRuntimeDir('om16b2-h02-3-');
       let engine = null;
+      const extraTempDirs = [];
       try {
         engine = await spawnIsolatedEngine({ dataDir: dirs.dataDir, keepDir: true, buildRoot });
-        const canonicalBytes = createSyntheticPngWithTag(`canonical-${i}`);
+        const mediaDir = path.join(dirs.dataDir, 'media');
+        const assetsDir = path.join(dirs.dataDir, 'assets');
+        const backupsDir = path.join(dirs.dataDir, 'backups');
+        const quarantineDir = path.join(dirs.dataDir, 'quarantine');
+
+        // 1. Seed canonical media + canonical PNG/JPG/WebP logos (record exact SHA-256 & catalog availability)
+        const canonicalBytes = createSyntheticPngWithTag(`h023-canonical-media-${i}`);
         const canonicalSha = sha256Buf(canonicalBytes);
         const validUp = await engine.request('/api/station/media', {
           method: 'POST',
-          headers: { 'Content-Type': 'image/png', 'X-File-Name': 'canonical.png' },
+          headers: { 'Content-Type': 'image/png', 'X-File-Name': `canonical-${i}.png` },
           body: canonicalBytes,
         });
-        const canonicalFile = validUp.json.asset.url.split('/').pop();
+        if (validUp.status !== 201 || !validUp.json?.asset?.id) {
+          throw new Error(`H02.3 canonical media upload failed: ${validUp.status}`);
+        }
+        const canonicalAsset = validUp.json.asset;
+        const canonicalFile = canonicalAsset.url.split('/').pop();
 
+        const uploadLogo = async (mime, bytes, ext) => {
+          const r = await engine.request('/api/station/assets/logo', {
+            method: 'POST',
+            headers: { 'Content-Type': mime },
+            body: bytes,
+          });
+          if (r.status !== 201 || !r.json?.url) {
+            throw new Error(`H02.3 logo upload (${ext}) failed: ${r.status} ${r.text}`);
+          }
+          return { ext, url: r.json.url, filename: r.json.url.split('/').pop(), sha256: sha256Buf(bytes) };
+        };
+        const logoPng = await uploadLogo('image/png', createSyntheticPngWithTag(`h023-logo-png-${i}`), 'png');
+        const logoJpg = await uploadLogo('image/jpeg', createSyntheticJpgWithTag(`h023-logo-jpg-${i}`), 'jpg');
+        const logoWebp = await uploadLogo('image/webp', createSyntheticWebpWithTag(`h023-logo-webp-${i}`), 'webp');
+
+        // 2. REAL SIGKILL during in-progress chunked POST /api/station/media upload
         const u = new URL('/api/station/media', engine.baseUrl);
         const slowReq = http.request({
           hostname: u.hostname,
@@ -2581,16 +2720,15 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
           headers: {
             Origin: engine.baseUrl,
             'Content-Type': 'image/png',
-            'X-File-Name': 'interrupted-upload.png',
+            'X-File-Name': `interrupted-upload-${i}.png`,
             'Transfer-Encoding': 'chunked',
           },
         });
         slowReq.on('error', () => { /* expected ECONNRESET */ });
         slowReq.write(SYNTHETIC_PNG_1X1.subarray(0, 16));
 
-        const mediaDir = path.join(dirs.dataDir, 'media');
         let realPartialFile = null;
-        const deadline = Date.now() + 4000;
+        const deadline = Date.now() + 5000;
         while (Date.now() < deadline) {
           const entries = fs.existsSync(mediaDir) ? fs.readdirSync(mediaDir) : [];
           realPartialFile = entries.find((f) => f.includes('.partial-')) ?? null;
@@ -2598,96 +2736,472 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
           await sleep(25);
         }
 
-        if (realPartialFile) await engine.stop('SIGKILL');
+        const realPartialObservedBeforeKill = Boolean(realPartialFile && fs.existsSync(path.join(mediaDir, realPartialFile)));
+        if (realPartialObservedBeforeKill) await engine.stop('SIGKILL');
         else await engine.stop('SIGTERM');
         try { slowReq.destroy(); } catch { /* ignore */ }
         engine = null;
+        const realPartialExistsAfterKill = Boolean(realPartialFile && fs.existsSync(path.join(mediaDir, realPartialFile)));
 
-        const assetsDir = path.join(dirs.dataDir, 'assets');
+        // 3. REAL SIGKILL on child logo writer (PNG) + producer-derived uniqueTempPath temps (JPG & WebP)
         fs.mkdirSync(assetsDir, { recursive: true });
-        const synthLogoTmp = '.11111111-2222-4333-8444-555555555555.png.logo-tmp-99999-1700000000000-deadbeef';
+        const realLogoPngKill = await spawnSigkillLogoWriter(assetsDir, 'png', createSyntheticPngWithTag(`h023-kill-logo-png-${i}`));
+        const simLogoJpgPath = uniqueTempPath(path.join(assetsDir, `${crypto.randomUUID()}.jpg`), 'logo-tmp');
+        const simLogoWebpPath = uniqueTempPath(path.join(assetsDir, `${crypto.randomUUID()}.webp`), 'logo-tmp');
+        fs.writeFileSync(simLogoJpgPath, createSyntheticJpgWithTag(`h023-sim-logo-jpg-${i}`), { mode: 0o600 });
+        fs.writeFileSync(simLogoWebpPath, createSyntheticWebpWithTag(`h023-sim-logo-webp-${i}`), { mode: 0o600 });
+        const simLogoJpgName = path.basename(simLogoJpgPath);
+        const simLogoWebpName = path.basename(simLogoWebpPath);
+
         const controlTmp = '.control-orphan.tmp';
-        fs.writeFileSync(path.join(assetsDir, synthLogoTmp), Buffer.from('partial-logo'));
         fs.writeFileSync(path.join(mediaDir, controlTmp), Buffer.from('control-tmp'));
 
-        engine = await spawnIsolatedEngine({ dataDir: dirs.dataDir, keepDir: true, buildRoot });
-        await sleep(100);
+        // 4. Boundary fixtures BEFORE Restart #1 (decoys, wrong dirs, matching-name dir, symlinks, external witness, quarantine/backups)
+        const witnessFile = path.join(dirs.root, `external-witness-${i}.txt`);
+        const witnessBytes = Buffer.from(`EXTERNAL-WITNESS-DO-NOT-DELETE-${i}`, 'utf8');
+        const witnessSha = sha256Buf(witnessBytes);
+        fs.writeFileSync(witnessFile, witnessBytes);
 
-        const realPartialStillExists = realPartialFile ? fs.existsSync(path.join(mediaDir, realPartialFile)) : null;
-        const synthLogoTmpStillExists = fs.existsSync(path.join(assetsDir, synthLogoTmp));
-        const controlTmpCleaned = !fs.existsSync(path.join(mediaDir, controlTmp));
-        const canonicalPath = path.join(mediaDir, canonicalFile);
-        const canonicalIntact = fs.existsSync(canonicalPath) && sha256Buf(fs.readFileSync(canonicalPath)) === canonicalSha;
-        const directCleaned = await cleanupOrphanTemps(dirs.dataDir);
+        const externalDir = path.join(dirs.root, `external-dir-${i}`);
+        fs.mkdirSync(externalDir, { recursive: true });
+        const externalDirFile = path.join(externalDir, 'keep-external.txt');
+        fs.writeFileSync(externalDirFile, 'KEEP-EXTERNAL-DIR');
+
+        const symlinkPartialInMedia = path.join(mediaDir, `.aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.partial-12345-1700000000000`);
+        fs.symlinkSync(witnessFile, symlinkPartialInMedia);
+
+        fs.mkdirSync(backupsDir, { recursive: true });
+        const symlinkCreatingInBackups = path.join(backupsDir, '.creating-symlink-witness');
+        fs.symlinkSync(externalDir, symlinkCreatingInBackups);
+
+        const dirWithOrphanName = path.join(mediaDir, `.bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.partial-12345-1700000000000`);
+        fs.mkdirSync(dirWithOrphanName, { recursive: true });
+        const dirWithOrphanNested = path.join(dirWithOrphanName, 'nested-keep.txt');
+        fs.writeFileSync(dirWithOrphanNested, 'DIR-MUST-NOT-BE-REMOVED');
+
+        const decoyFiles = [
+          // Similar names / missing dot / invalid UUID / invalid suffixes
+          path.join(mediaDir, '11111111-2222-4333-8444-555555555555.partial-12345-1700000000000'),
+          path.join(mediaDir, '.not-a-valid-uuid.partial-12345-1700000000000'),
+          path.join(mediaDir, '.11111111-2222-4333-8444-555555555555.partial-0-1700000000000'),
+          path.join(mediaDir, '.11111111-2222-4333-8444-555555555555.partial-12345-abc'),
+          path.join(assetsDir, '.11111111-2222-4333-8444-555555555555.gif.logo-tmp-12345-1700000000000-deadbeef'),
+          path.join(assetsDir, '.11111111-2222-4333-8444-555555555555.png.logo-tmp-12345-1700000000000-deadbee'),
+          // Wrong directories (valid patterns placed in wrong subdir!)
+          path.join(assetsDir, `.${crypto.randomUUID()}.partial-12345-1700000000000`),
+          path.join(dirs.dataDir, `.${crypto.randomUUID()}.partial-12345-1700000000000`),
+          path.join(mediaDir, `.${crypto.randomUUID()}.png.logo-tmp-12345-1700000000000-deadbeef`),
+          path.join(dirs.dataDir, `.${crypto.randomUUID()}.png.logo-tmp-12345-1700000000000-deadbeef`),
+          // Protected non-temp artifacts (backups & quarantine)
+          path.join(quarantineDir, 'evidence-keep.json'),
+          path.join(backupsDir, 'completed-backup-keep', 'manifest.json'),
+        ];
+        fs.mkdirSync(quarantineDir, { recursive: true });
+        fs.mkdirSync(path.join(backupsDir, 'completed-backup-keep'), { recursive: true });
+        for (const df of decoyFiles) {
+          fs.writeFileSync(df, `DECOY-KEEP:${path.basename(df)}`);
+        }
+
+        // 5. AUTOMATIC Restart #1 — measure startup recovery BEFORE ANY manual cleanup!
+        engine = await spawnIsolatedEngine({ dataDir: dirs.dataDir, keepDir: true, buildRoot });
+
+        const realPartialCleanedAuto = Boolean(realPartialFile && !fs.existsSync(path.join(mediaDir, realPartialFile)));
+        const realLogoPngCleanedAuto = Boolean(realLogoPngKill.filename && !fs.existsSync(path.join(assetsDir, realLogoPngKill.filename)));
+        const simLogoJpgCleanedAuto = !fs.existsSync(simLogoJpgPath);
+        const simLogoWebpCleanedAuto = !fs.existsSync(simLogoWebpPath);
+        const controlTmpCleanedAuto = !fs.existsSync(path.join(mediaDir, controlTmp));
+
+        // Verify canonical media + catalog + all 3 canonical logos via HTTP & SHA-256
+        const canGet1 = await fetchMediaRaw(engine, canonicalAsset.url);
+        const libAfter1 = (await engine.request('/api/station/library')).json?.library;
+        const canEntry1 = libAfter1?.assets?.find((a) => a.id === canonicalAsset.id);
+        const lPngGet1 = await fetchMediaRaw(engine, logoPng.url);
+        const lJpgGet1 = await fetchMediaRaw(engine, logoJpg.url);
+        const lWebpGet1 = await fetchMediaRaw(engine, logoWebp.url);
+
+        const canonicalAndLogosIntact1 = Boolean(
+          fs.existsSync(path.join(mediaDir, canonicalFile))
+          && canGet1.status === 200 && canGet1.sha256 === canonicalSha
+          && canEntry1 && canEntry1.isMissing === false
+          && lPngGet1.status === 200 && lPngGet1.sha256 === logoPng.sha256
+          && lJpgGet1.status === 200 && lJpgGet1.sha256 === logoJpg.sha256
+          && lWebpGet1.status === 200 && lWebpGet1.sha256 === logoWebp.sha256,
+        );
+
+        // Verify ALL boundaries preserved after Restart #1
+        const safeLstat = (target) => {
+          try { return fs.lstatSync(target); } catch { return null; }
+        };
+        const allDecoysPreserved = decoyFiles.every((df) => fs.existsSync(df));
+        const symlinkPartialPreserved = Boolean(safeLstat(symlinkPartialInMedia)?.isSymbolicLink());
+        const symlinkBackupPreserved = Boolean(safeLstat(symlinkCreatingInBackups)?.isSymbolicLink());
+        const witnessIntact = fs.existsSync(witnessFile) && sha256Buf(fs.readFileSync(witnessFile)) === witnessSha;
+        const externalDirIntact = fs.existsSync(externalDirFile);
+        const orphanNamedDirIntact = Boolean(safeLstat(dirWithOrphanName)?.isDirectory()) && fs.existsSync(dirWithOrphanNested);
+        const boundariesSafeOk = Boolean(
+          allDecoysPreserved
+          && symlinkPartialPreserved
+          && symlinkBackupPreserved
+          && witnessIntact
+          && externalDirIntact
+          && orphanNamedDirIntact,
+        );
+
+        // 6. Active upload protection WHILE engine is LIVE (second process calling cleanupOrphanTemps / Sync MUST NOT remove active partial!)
+        const activeUploadBytes = createSyntheticPngWithTag(`h023-active-upload-${i}`);
+        const activeUploadSha = sha256Buf(activeUploadBytes);
+        const uActive = new URL('/api/station/media', engine.baseUrl);
+        let activePartialFile = null;
+        let secondProcAsyncRemoved = null;
+        let secondProcSyncRemoved = null;
+        let activePartialSurvivedClean = false;
+
+        const activeUploadPromise = new Promise((resolveUp, rejectUp) => {
+          const req = http.request({
+            hostname: uActive.hostname,
+            port: uActive.port,
+            path: uActive.pathname,
+            method: 'POST',
+            headers: {
+              Origin: engine.baseUrl,
+              'Content-Type': 'image/png',
+              'X-File-Name': `active-live-${i}.png`,
+              'Transfer-Encoding': 'chunked',
+            },
+          }, (res) => {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => {
+              const text = Buffer.concat(chunks).toString('utf8');
+              let json = null;
+              try { json = JSON.parse(text); } catch { /* ignore */ }
+              resolveUp({ status: res.statusCode, json, text });
+            });
+          });
+          req.on('error', rejectUp);
+          req.write(activeUploadBytes.subarray(0, 16));
+
+          (async () => {
+            try {
+              const dl = Date.now() + 4000;
+              while (Date.now() < dl) {
+                const entries = fs.readdirSync(mediaDir);
+                activePartialFile = entries.find((f) => f.includes('.partial-')) ?? null;
+                if (activePartialFile) break;
+                await sleep(20);
+              }
+              if (activePartialFile) {
+                // Simulate second process / auxiliary call while Engine #1 holds SingleWriterLock and streams upload
+                secondProcAsyncRemoved = await cleanupOrphanTemps(dirs.dataDir);
+                secondProcSyncRemoved = cleanupOrphanTempsSync(dirs.dataDir);
+                activePartialSurvivedClean = fs.existsSync(path.join(mediaDir, activePartialFile));
+              }
+              req.end(activeUploadBytes.subarray(16));
+            } catch (err) {
+              req.destroy(err);
+            }
+          })();
+        });
+
+        const activeUploadRes = await activeUploadPromise;
+        const activeUploadGet = activeUploadRes.status === 201 && activeUploadRes.json?.asset?.url
+          ? await fetchMediaRaw(engine, activeUploadRes.json.asset.url)
+          : { status: 0, sha256: null };
+        const activeUploadProtectedOk = Boolean(
+          activePartialFile
+          && Array.isArray(secondProcAsyncRemoved) && secondProcAsyncRemoved.length === 0
+          && Array.isArray(secondProcSyncRemoved) && secondProcSyncRemoved.length === 0
+          && activePartialSurvivedClean
+          && activeUploadRes.status === 201
+          && activeUploadGet.status === 200
+          && activeUploadGet.sha256 === activeUploadSha,
+        );
+
+        // 7. Second Restart (idempotency check)
+        await engine.stop();
+        engine = await spawnIsolatedEngine({ dataDir: dirs.dataDir, keepDir: true, buildRoot });
+        const canGet2 = await fetchMediaRaw(engine, canonicalAsset.url);
+        const activeGet2 = activeUploadRes.json?.asset?.url ? await fetchMediaRaw(engine, activeUploadRes.json.asset.url) : { status: 0, sha256: null };
+        const lPngGet2 = await fetchMediaRaw(engine, logoPng.url);
+        const lJpgGet2 = await fetchMediaRaw(engine, logoJpg.url);
+        const lWebpGet2 = await fetchMediaRaw(engine, logoWebp.url);
+        const secondRestartIdempotentOk = Boolean(
+          canGet2.status === 200 && canGet2.sha256 === canonicalSha
+          && activeGet2.status === 200 && activeGet2.sha256 === activeUploadSha
+          && lPngGet2.status === 200 && lPngGet2.sha256 === logoPng.sha256
+          && lJpgGet2.status === 200 && lJpgGet2.sha256 === logoJpg.sha256
+          && lWebpGet2.status === 200 && lWebpGet2.sha256 === logoWebp.sha256
+          && decoyFiles.every((df) => fs.existsSync(df))
+          && fs.existsSync(witnessFile) && sha256Buf(fs.readFileSync(witnessFile)) === witnessSha,
+        );
+        await engine.stop();
+        engine = null;
+
+        // 8. Direct sync vs async parity + recovery-locked + privilege-independent delete error
+        const setupParityDir = (prefix) => {
+          const pDir = createIsolatedRuntimeDir(prefix);
+          extraTempDirs.push(pDir);
+          const m = path.join(pDir.dataDir, 'media');
+          const a = path.join(pDir.dataDir, 'assets');
+          const b = path.join(pDir.dataDir, 'backups');
+          fs.mkdirSync(m, { recursive: true });
+          fs.mkdirSync(a, { recursive: true });
+          fs.mkdirSync(path.join(b, '.creating-999-abc'), { recursive: true });
+          const u1 = '22222222-3333-4444-8555-666666666666';
+          const u2 = '33333333-4444-4555-8666-777777777777';
+          const u3 = '44444444-5555-4666-8777-888888888888';
+          const u4 = '55555555-6666-4777-8888-999999999999';
+          // Expected removed
+          fs.writeFileSync(path.join(m, `.${u1}.partial-4242-1700000000000`), 'part');
+          fs.writeFileSync(path.join(a, `.${u2}.png.logo-tmp-4242-1700000000000-a1b2c3d4`), 'png');
+          fs.writeFileSync(path.join(a, `.${u3}.jpg.logo-tmp-4242-1700000000000-b2c3d4e5`), 'jpg');
+          fs.writeFileSync(path.join(a, `.${u4}.webp.logo-tmp-4242-1700000000000-c3d4e5f6`), 'webp');
+          fs.writeFileSync(path.join(pDir.dataDir, '.station.json.tmp-4242-1700000000000-12345678'), 'tmp');
+          // Expected preserved (including active media-delete tx & staged!)
+          fs.writeFileSync(path.join(m, `${u1}.png`), 'canonical');
+          fs.writeFileSync(path.join(m, `.media-delete-tx-op123456.json`), '{"version":1}');
+          fs.writeFileSync(path.join(m, `.media-delete-staged-op123456-${u1}.png`), 'staged');
+          fs.writeFileSync(path.join(m, `.${u2}.png.logo-tmp-4242-1700000000000-a1b2c3d4`), 'wrong-dir');
+          fs.writeFileSync(path.join(a, `.${u1}.partial-4242-1700000000000`), 'wrong-dir');
+          return pDir;
+        };
+        const pSync = setupParityDir('om16b2-parity-sync-');
+        const pAsync = setupParityDir('om16b2-parity-async-');
+        const relRemovedSync = cleanupOrphanTempsSync(pSync.dataDir).map((p) => path.relative(pSync.dataDir, p)).sort();
+        const relRemovedAsync = (await cleanupOrphanTemps(pAsync.dataDir)).map((p) => path.relative(pAsync.dataDir, p)).sort();
+        const expectedRelRemoved = [
+          'backups/.creating-999-abc',
+          '.station.json.tmp-4242-1700000000000-12345678',
+          'media/.22222222-3333-4444-8555-666666666666.partial-4242-1700000000000',
+          'assets/.33333333-4444-4555-8666-777777777777.png.logo-tmp-4242-1700000000000-a1b2c3d4',
+          'assets/.44444444-5555-4666-8777-888888888888.jpg.logo-tmp-4242-1700000000000-b2c3d4e5',
+          'assets/.55555555-6666-4777-8888-999999999999.webp.logo-tmp-4242-1700000000000-c3d4e5f6',
+        ].sort();
+        const syncAsyncParityOk = JSON.stringify(relRemovedSync) === JSON.stringify(expectedRelRemoved)
+          && JSON.stringify(relRemovedAsync) === JSON.stringify(expectedRelRemoved)
+          && fs.existsSync(path.join(pSync.dataDir, 'media', '.media-delete-tx-op123456.json'))
+          && fs.existsSync(path.join(pSync.dataDir, 'media', '.media-delete-staged-op123456-22222222-3333-4444-8555-666666666666.png'))
+          && fs.existsSync(path.join(pAsync.dataDir, 'media', '.media-delete-tx-op123456.json'))
+          && fs.existsSync(path.join(pAsync.dataDir, 'media', '.media-delete-staged-op123456-22222222-3333-4444-8555-666666666666.png'));
+
+        // Recovery-locked control (.restore-journal.json present -> cleanup MUST remove 0 files)
+        const pLocked = createIsolatedRuntimeDir('om16b2-rec-locked-');
+        extraTempDirs.push(pLocked);
+        fs.mkdirSync(path.join(pLocked.dataDir, 'media'), { recursive: true });
+        fs.writeFileSync(path.join(pLocked.dataDir, '.restore-journal.json'), '{corrupt-journal');
+        const lockedPartial = path.join(pLocked.dataDir, 'media', `.${crypto.randomUUID()}.partial-4242-1700000000000`);
+        const lockedLegacyTmp = path.join(pLocked.dataDir, 'media', '.locked-legacy.tmp');
+        fs.writeFileSync(lockedPartial, 'locked-temp');
+        fs.writeFileSync(lockedLegacyTmp, 'locked-legacy-tmp');
+        const lockedRemovedSync = cleanupOrphanTempsSync(pLocked.dataDir);
+        const lockedRemovedAsync = await cleanupOrphanTemps(pLocked.dataDir);
+        const recoveryLockedProtectedOk = lockedRemovedSync.length === 0
+          && lockedRemovedAsync.length === 0
+          && fs.existsSync(lockedPartial)
+          && fs.existsSync(lockedLegacyTmp);
+
+        // Privilege-independent delete-error control (inject EACCES on unlinkSync & fsPromises.unlink; must NOT report surviving file as removed!)
+        const pErr = createIsolatedRuntimeDir('om16b2-del-err-');
+        extraTempDirs.push(pErr);
+        fs.mkdirSync(path.join(pErr.dataDir, 'media'), { recursive: true });
+        const errPartial = path.join(pErr.dataDir, 'media', `.${crypto.randomUUID()}.partial-4242-1700000000000`);
+        fs.writeFileSync(errPartial, 'cannot-delete');
+        let syncMockHits = 0;
+        let asyncMockHits = 0;
+        const mSync = mock.method(fs, 'unlinkSync', () => {
+          syncMockHits += 1;
+          throw Object.assign(new Error('Injected EACCES sync'), { code: 'EACCES' });
+        });
+        const mAsync = mock.method(fsPromises, 'unlink', async () => {
+          asyncMockHits += 1;
+          throw Object.assign(new Error('Injected EACCES async'), { code: 'EACCES' });
+        });
+        let errRemovedSync = [];
+        let errRemovedAsync = [];
+        try {
+          errRemovedSync = cleanupOrphanTempsSync(pErr.dataDir);
+          errRemovedAsync = await cleanupOrphanTemps(pErr.dataDir);
+        } finally {
+          mSync.mock.restore();
+          mAsync.mock.restore();
+        }
+        const deleteErrorHonestOk = syncMockHits > 0
+          && asyncMockHits > 0
+          && errRemovedSync.length === 0
+          && errRemovedAsync.length === 0
+          && fs.existsSync(errPartial);
+
+        const allLogoFormatsCleaned = realLogoPngKill.existedBeforeKill
+          && realLogoPngKill.existsAfterKill
+          && realLogoPngCleanedAuto
+          && simLogoJpgCleanedAuto
+          && simLogoWebpCleanedAuto;
+        const secondRestartAndParityOk = secondRestartIdempotentOk && syncAsyncParityOk;
+        const activeLockRecoveryAndDeleteErrOk = activeUploadProtectedOk && recoveryLockedProtectedOk && deleteErrorHonestOk;
 
         validAttempts += 1;
-        if (realPartialFile && realPartialStillExists === false) realSigkillPartialCleaned += 1;
-        if (!synthLogoTmpStillExists) syntheticLogoTmpCleaned += 1;
-        if (controlTmpCleaned) controlTmpCleanedCount += 1;
-        if (canonicalIntact) canonicalIntactCount += 1;
+        if (realPartialObservedBeforeKill) realPartialObservedCount += 1;
+        if (realPartialExistsAfterKill) realPartialExistsAfterKillCount += 1;
+        if (realPartialObservedBeforeKill && realPartialExistsAfterKill && realPartialCleanedAuto) realSigkillPartialCleaned += 1;
+        if (realLogoPngKill.existedBeforeKill && realLogoPngKill.existsAfterKill) realLogoWriterObservedCount += 1;
+        if (allLogoFormatsCleaned) logoTmpAllFormatsCleanedCount += 1;
+        if (controlTmpCleanedAuto) controlTmpCleanedCount += 1;
+        if (canonicalAndLogosIntact1) canonicalAndLogosIntactCount += 1;
+        if (secondRestartAndParityOk) secondRestartAndParityOkCount += 1;
+        if (boundariesSafeOk) boundariesSafeOkCount += 1;
+        if (activeLockRecoveryAndDeleteErrOk) activeLockRecoveryAndDeleteErrOkCount += 1;
 
         runEvidence.push({
           attempt: i + 1,
-          realSigkillPartialFilename: realPartialFile,
-          realPartialStillExistsAfterRestart: realPartialStillExists,
-          syntheticLogoTmpFilename: synthLogoTmp,
-          syntheticLogoTmpStillExistsAfterRestart: synthLogoTmpStillExists,
-          controlTmpCleanedByRestart: controlTmpCleaned,
-          canonicalIntactSha256: canonicalIntact,
-          secondPassDirectCleanedCount: directCleaned.length,
+          realUploadSigkill: {
+            kind: 'real-sigkill-graphics-engine-upload',
+            filename: realPartialFile,
+            observedBeforeKill: realPartialObservedBeforeKill,
+            existsAfterKill: realPartialExistsAfterKill,
+            cleanedAutomaticallyOnRestart1: realPartialCleanedAuto,
+          },
+          logoTemps: {
+            realSigkillPngWriter: {
+              ...realLogoPngKill,
+              cleanedAutomaticallyOnRestart1: realLogoPngCleanedAuto,
+            },
+            simulatedViaUniqueTempPathJpg: {
+              kind: 'simulated-via-uniqueTempPath',
+              filename: simLogoJpgName,
+              cleanedAutomaticallyOnRestart1: simLogoJpgCleanedAuto,
+            },
+            simulatedViaUniqueTempPathWebp: {
+              kind: 'simulated-via-uniqueTempPath',
+              filename: simLogoWebpName,
+              cleanedAutomaticallyOnRestart1: simLogoWebpCleanedAuto,
+            },
+            allCleanedAutomaticallyOnRestart1: allLogoFormatsCleaned,
+          },
+          controlTmpCleanedByRestart1: controlTmpCleanedAuto,
+          canonicalMediaAndLogosIntact: canonicalAndLogosIntact1,
+          secondRestartIdempotentOk,
+          syncAsyncParity: {
+            ok: syncAsyncParityOk,
+            syncRemovedCount: relRemovedSync.length,
+            asyncRemovedCount: relRemovedAsync.length,
+          },
+          boundaries: {
+            allDecoysPreserved,
+            symlinkPartialPreserved,
+            symlinkBackupPreserved,
+            witnessIntact,
+            externalDirIntact,
+            orphanNamedDirIntact,
+            ok: boundariesSafeOk,
+          },
+          activeUploadLockAndControls: {
+            activePartialObserved: Boolean(activePartialFile),
+            secondProcAsyncRemovedCount: secondProcAsyncRemoved?.length ?? null,
+            secondProcSyncRemovedCount: secondProcSyncRemoved?.length ?? null,
+            activePartialSurvivedClean,
+            activeUploadCompletedStatus: activeUploadRes.status,
+            activeUploadShaMatches: activeUploadGet.sha256 === activeUploadSha,
+            activeUploadProtectedOk,
+            recoveryLockedProtectedOk,
+            deleteErrorHonestOk,
+            deleteErrorMockHits: { sync: syncMockHits, async: asyncMockHits },
+            ok: activeLockRecoveryAndDeleteErrOk,
+          },
         });
       } finally {
         if (engine) await engine.stop();
+        for (const extra of extraTempDirs) extra.cleanup();
         dirs.cleanup();
       }
     }
 
+    const sufficientAttempts = validAttempts === attempts && validAttempts >= 1;
+    const partialObservationComplete = sufficientAttempts && realPartialObservedCount === attempts && realPartialExistsAfterKillCount === attempts;
+    const logoWriterObservationComplete = sufficientAttempts && realLogoWriterObservedCount === attempts;
+
     const assertions = [
       makeAssertion({
         id: 'H02.3-A1-CANONICAL-AND-CONTROL-TMP',
-        description: 'Control positivo/negativo: .tmp de control limpiado al reiniciar y archivo canónico preservado con SHA-256 intacto',
-        expected: `${validAttempts}/${validAttempts}`,
-        actual: `controlTmpCleaned=${controlTmpCleanedCount}/${validAttempts}, canonicalIntact=${canonicalIntactCount}/${validAttempts}`,
-        status: (controlTmpCleanedCount === validAttempts && canonicalIntactCount === validAttempts) ? 'PASS' : 'FAIL',
+        description: 'Control positivo/negativo: .tmp de control limpiado automáticamente al reiniciar y medios + logos canónicos (PNG/JPG/WebP) preservados con SHA-256 y catálogo íntegros',
+        expected: `${attempts}/${attempts}`,
+        actual: `controlTmpCleaned=${controlTmpCleanedCount}/${validAttempts}, canonicalAndLogosIntact=${canonicalAndLogosIntactCount}/${validAttempts}`,
+        status: (sufficientAttempts && controlTmpCleanedCount === attempts && canonicalAndLogosIntactCount === attempts) ? 'PASS' : 'FAIL',
         level: 'process-restart',
       }),
       makeAssertion({
         id: 'H02.3-A2-SIGKILL-PARTIAL-CLEANED',
-        description: 'Temporal real de uploadMedia tras SIGKILL (.<uuid>.partial-*) debe limpiarse al reiniciar',
-        expected: `${validAttempts}/${validAttempts} limpiados`,
-        actual: `${realSigkillPartialCleaned}/${validAttempts} limpiados`,
-        status: realSigkillPartialCleaned === validAttempts ? 'PASS' : 'FAIL',
+        description: 'Temporal real de uploadMedia observado antes y después de SIGKILL (media/.<uuid>.partial-<pid>-<ms>) limpiado automáticamente al reiniciar',
+        expected: `${attempts}/${attempts} observados y limpiados`,
+        actual: `observed=${realPartialObservedCount}/${validAttempts}, afterKill=${realPartialExistsAfterKillCount}/${validAttempts}, cleaned=${realSigkillPartialCleaned}/${validAttempts}`,
+        status: !partialObservationComplete
+          ? 'INCONCLUSIVE'
+          : (realSigkillPartialCleaned === attempts ? 'PASS' : 'FAIL'),
         level: 'process-sigkill-restart',
       }),
       makeAssertion({
         id: 'H02.3-A3-LOGO-TMP-CLEANED',
-        description: 'Temporal de logoAsset (.logo-tmp-*) debe limpiarse al reiniciar',
-        expected: `${validAttempts}/${validAttempts} limpiados`,
-        actual: `${syntheticLogoTmpCleaned}/${validAttempts} limpiados`,
-        status: syntheticLogoTmpCleaned === validAttempts ? 'PASS' : 'FAIL',
-        level: 'process-restart',
+        description: 'Temporales de logoAsset (PNG por SIGKILL real de escritor hijo + JPG/WebP derivados de uniqueTempPath en assets/) limpiados automáticamente al reiniciar',
+        expected: `${attempts}/${attempts} (PNG/JPG/WebP)`,
+        actual: `realPngWriterObserved=${realLogoWriterObservedCount}/${validAttempts}, allFormatsCleaned=${logoTmpAllFormatsCleanedCount}/${validAttempts}`,
+        status: !logoWriterObservationComplete
+          ? 'INCONCLUSIVE'
+          : (logoTmpAllFormatsCleanedCount === attempts ? 'PASS' : 'FAIL'),
+        level: 'process-sigkill-restart',
+      }),
+      makeAssertion({
+        id: 'H02.3-A4-SECOND-RESTART-IDEMPOTENT-AND-PARITY',
+        description: 'Segundo reinicio idempotente conservando medios, logos y catálogo + paridad exacta entre cleanupOrphanTempsSync y cleanupOrphanTemps (preservando .media-delete-tx/staged)',
+        expected: `${attempts}/${attempts}`,
+        actual: `${secondRestartAndParityOkCount}/${validAttempts}`,
+        status: (sufficientAttempts && secondRestartAndParityOkCount === attempts) ? 'PASS' : 'FAIL',
+        level: 'integration-idempotency-parity',
+      }),
+      makeAssertion({
+        id: 'H02.3-A5-STRICT-NAME-DIR-SYMLINK-BOUNDARIES',
+        description: 'Preserva nombres parecidos, UUID/sufijos inválidos, ubicación incorrecta, directorios con nombre coincidente, symlinks de archivo/directorio, testigo externo, respaldos y cuarentena',
+        expected: `${attempts}/${attempts}`,
+        actual: `${boundariesSafeOkCount}/${validAttempts}`,
+        status: (sufficientAttempts && boundariesSafeOkCount === attempts) ? 'PASS' : 'FAIL',
+        level: 'integration-security-boundary',
+      }),
+      makeAssertion({
+        id: 'H02.3-A6-ACTIVE-UPLOAD-LOCK-AND-RECOVERY-PROTECTED',
+        description: 'Un segundo proceso/llamada auxiliar no retira una carga activa bajo .writer.lock, respeta recuperación bloqueada (.restore-journal.json) y no declara eliminado un archivo ante fallo de borrado',
+        expected: `${attempts}/${attempts}`,
+        actual: `${activeLockRecoveryAndDeleteErrOkCount}/${validAttempts}`,
+        status: (sufficientAttempts && activeLockRecoveryAndDeleteErrOkCount === attempts) ? 'PASS' : 'FAIL',
+        level: 'integration-concurrency-fault',
       }),
     ];
 
-    const allCleaned = assertions.every((a) => a.status === 'PASS');
+    const hasInconclusive = assertions.some((a) => a.status === 'INCONCLUSIVE');
+    const failedIds = assertions.filter((a) => a.status === 'FAIL').map((a) => a.id);
+    const allPassed = assertions.every((a) => a.status === 'PASS');
 
     results.push(buildCaseRecord({
       caseId: 'V-H02.3',
-      title: 'Limpieza de temporales interrumpidos de uploadMedia (SIGKILL real) y storeLogo (sintético) al reiniciar',
-      testLevel: 'proceso hijo real con SIGKILL + reinicio de Graphics Engine + atomicStorage.ts',
-      scopeBoundary: 'Combina interrupción real por SIGKILL durante POST /api/station/media y temporal sintético de logoAsset (corresponde a OM-16B.2).',
-      precondition: 'Archivo canónico válido, subida chunked en vuelo, temporal sintético de logo y temporal .tmp de control.',
-      stimulus: 'SIGKILL al proceso motor durante la carga, reinicio del motor e inspección de media/ y assets/.',
-      expected: 'Los temporales interrumpidos (.partial-* y .logo-tmp-*) deben limpiarse al reiniciar manteniendo intacto el archivo canónico.',
-      observed: `En ${validAttempts}/${attempts} intentos: control .tmp limpiado=${controlTmpCleanedCount}/${validAttempts}, canónico SHA-256 intacto=${canonicalIntactCount}/${validAttempts}; .partial-* tras SIGKILL limpiado=${realSigkillPartialCleaned}/${validAttempts}; .logo-tmp-* limpiado=${syntheticLogoTmpCleaned}/${validAttempts}.`,
-      harnessStatus: HARNESS_STATUS.PASS,
+      title: 'Limpieza segura en arranque de temporales interrumpidos (.partial-* por SIGKILL real y .logo-tmp-* PNG/JPG/WebP), límites y protección de carga activa',
+      testLevel: 'proceso hijo real con SIGKILL + doble reinicio Graphics Engine + paridad sync/async + límites de filesystem',
+      scopeBoundary: 'Distingue interrupción real por SIGKILL en POST /api/station/media y escritor hijo PNG de temporales JPG/WebP derivados de uniqueTempPath; mide limpieza automática en arranque antes de cualquier llamada manual.',
+      precondition: 'Medios y logos canónicos (PNG/JPG/WebP), subida chunked en vuelo, escritor hijo logo-tmp, señuelos, symlinks, testigo externo y controles de concurrencia/bloqueo.',
+      stimulus: 'SIGKILL al motor en carga activa y a escritor hijo logo-tmp, Reinicio #1 automático, carga activa concurrente con llamada de segundo proceso, Reinicio #2 idempotente, paridad sync/async, recuperación bloqueada y fallo de borrado.',
+      expected: 'Limpieza automática de .partial-* (media/) y .logo-tmp-* PNG/JPG/WebP (assets/) en Reinicio #1 conservando canónicos, señuelos, symlinks, testigo externo, carga activa y recuperación bloqueada.',
+      observed: allPassed
+        ? `Propiedad verificada en ${validAttempts}/${attempts} intentos: .partial-* tras SIGKILL real (${realSigkillPartialCleaned}/${validAttempts}) y .logo-tmp-* PNG/JPG/WebP (${logoTmpAllFormatsCleanedCount}/${validAttempts}) limpiados automáticamente, 2.º reinicio idempotente y paridad sync/async OK, límites/symlinks/testigo preservados y carga activa/bloqueo/error de borrado protegidos.`
+        : `En ${validAttempts}/${attempts} intentos: fallaron [${failedIds.join(', ') || 'ninguno'}]${hasInconclusive ? ' (con observaciones inconclusas)' : ''}.`,
+      harnessStatus: sufficientAttempts ? HARNESS_STATUS.PASS : HARNESS_STATUS.FAIL,
       executionStatus: EXECUTION_STATUS.EXECUTED,
-      productResult: allCleaned ? PRODUCT_RESULT.PROPERTY_VERIFIED : PRODUCT_RESULT.DEFECT_REPRODUCED,
-      productStatusReason: allCleaned
-        ? 'Temporales interrumpidos limpiados al reiniciar conservando archivos canónicos.'
-        : 'Fuera de alcance B.1 (corresponde a B.2): ORPHAN_FILE_PATTERN deja .partial-* y .logo-tmp-*.',
-      reproFrequency: `${validAttempts - realSigkillPartialCleaned}/${validAttempts} (SIGKILL real) y ${validAttempts - syntheticLogoTmpCleaned}/${validAttempts} (logo-tmp sintético)`,
+      productResult: allPassed
+        ? PRODUCT_RESULT.PROPERTY_VERIFIED
+        : hasInconclusive && failedIds.length === 0
+          ? PRODUCT_RESULT.INCONCLUSIVE
+          : PRODUCT_RESULT.DEFECT_REPRODUCED,
+      productStatusReason: allPassed
+        ? 'Recuperación segura de temporales interrumpidos (OM-16B.2 / H02.3) verificada en los 6 contratos obligatorios.'
+        : `Violaciones detectadas en H02.3: ${failedIds.join(', ') || 'observación inconclusa'}.`,
+      reproFrequency: allPassed ? `0/${validAttempts} defectos` : `${validAttempts}/${validAttempts} intentos con violaciones`,
       assertions,
+      attemptStats: { requestedAttempts: attempts, validAttempts, completedRuns: runEvidence.length },
       evidence: { runs: runEvidence },
     }));
   }

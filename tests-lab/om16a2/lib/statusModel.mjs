@@ -114,6 +114,29 @@ export const OM16B1_PHASE_CONTRACT = Object.freeze({
   }),
 });
 
+/**
+ * Independent certification contract for OM-16B.2 (H02.3 — Interrupted temp recovery).
+ * Strictly separated from OM16B1_PHASE_CONTRACT (29 assertions preserved untouched).
+ * Requires 3 valid attempts with real observed SIGKILL partials, 5/5 OBS/SSE controls,
+ * and all 6 mandatory H02.3 assertions (3 original + 3 hardened safety/boundary/concurrency assertions).
+ */
+export const OM16B2_PHASE_CONTRACT = Object.freeze({
+  phaseName: 'OM-16B.2 (H02.3)',
+  minAttemptsPerCase: 3,
+  expectedCaseIds: Object.freeze(['V-H02.3']),
+  requiredObsControlIds: OM16B1_PHASE_CONTRACT.requiredObsControlIds,
+  requiredCaseAssertions: Object.freeze({
+    'V-H02.3': Object.freeze([
+      'H02.3-A1-CANONICAL-AND-CONTROL-TMP',
+      'H02.3-A2-SIGKILL-PARTIAL-CLEANED',
+      'H02.3-A3-LOGO-TMP-CLEANED',
+      'H02.3-A4-SECOND-RESTART-IDEMPOTENT-AND-PARITY',
+      'H02.3-A5-STRICT-NAME-DIR-SYMLINK-BOUNDARIES',
+      'H02.3-A6-ACTIVE-UPLOAD-LOCK-AND-RECOVERY-PROTECTED',
+    ]),
+  }),
+});
+
 export function productResultToSpanishLabel(productResult) {
   switch (productResult) {
     case PRODUCT_RESULT.PROPERTY_VERIFIED:
@@ -586,6 +609,11 @@ export function summarizeRunResults({ allCases, obsControlsReport, strictMode })
     allCases,
     obsControlsReport,
   });
+  const om16b2Verdict = evaluatePhaseVerdict({
+    contract: OM16B2_PHASE_CONTRACT,
+    allCases,
+    obsControlsReport,
+  });
 
   const summary = {
     strictMode: Boolean(strictMode),
@@ -609,6 +637,7 @@ export function summarizeRunResults({ allCases, obsControlsReport, strictMode })
     },
     phaseVerdicts: {
       OM16B1: om16b1Verdict,
+      OM16B2: om16b2Verdict,
     },
     exitCode: EXIT_CODES.OK,
     exitCodeMeaning: 'OK',
@@ -659,20 +688,35 @@ export function summarizeRunResults({ allCases, obsControlsReport, strictMode })
     summary.strictIncomplete.push('NO_MANDATORY_CHECKS_EVALUATED');
   }
 
-  // If a strict run specifically targets OM-16B.1 cases (all evaluated cases are within OM-16B.1),
-  // incomplete phase evidence (e.g. --attempts=1 or missing/duplicate contract assertions) MUST
-  // prevent exitCode 0 and return STRICT_INCOMPLETE_EVIDENCE (3).
-  const isTargetedOm16b1Run = allCases.length > 0
-    && allCases.every((c) => OM16B1_PHASE_CONTRACT.expectedCaseIds.includes(c.caseId));
-  if (strictMode && isTargetedOm16b1Run && !om16b1Verdict.approved) {
-    if (om16b1Verdict.status === 'INCOMPLETE_EVIDENCE') {
-      summary.strictIncomplete.push('OM16B1_PHASE_CONTRACT_INCOMPLETE');
-    } else if (om16b1Verdict.status === 'PRODUCT_VIOLATION' && summary.strictViolations.length === 0) {
-      summary.strictViolations.push('OM16B1_PHASE_PRODUCT_VIOLATION');
-    } else if ((om16b1Verdict.status === 'HARNESS_ERROR' || om16b1Verdict.status === 'INFRA_ERROR') && summary.harnessErrors === 0) {
+  // Enforce independent phase contract completeness when a strict run targets OM-16B.1, OM-16B.2,
+  // or the combined H02.1+H02.2+H02.3 directed block.
+  const applyPhaseVerdictToStrict = (tag, verdict) => {
+    if (verdict.approved) return;
+    if (verdict.status === 'INCOMPLETE_EVIDENCE') {
+      summary.strictIncomplete.push(`${tag}_PHASE_CONTRACT_INCOMPLETE`);
+    } else if (verdict.status === 'PRODUCT_VIOLATION' && summary.strictViolations.length === 0) {
+      summary.strictViolations.push(`${tag}_PHASE_PRODUCT_VIOLATION`);
+    } else if ((verdict.status === 'HARNESS_ERROR' || verdict.status === 'INFRA_ERROR') && summary.harnessErrors === 0) {
       summary.harnessErrors += 1;
-      summary.infraErrors.push('OM16B1_PHASE_INFRA_ERROR');
+      summary.infraErrors.push(`${tag}_PHASE_INFRA_ERROR`);
     }
+  };
+
+  const b1Ids = OM16B1_PHASE_CONTRACT.expectedCaseIds;
+  const b2Ids = OM16B2_PHASE_CONTRACT.expectedCaseIds;
+  const b1AndB2Ids = [...b1Ids, ...b2Ids];
+  const isTargetedOm16b1Run = allCases.length > 0 && allCases.every((c) => b1Ids.includes(c.caseId));
+  const isTargetedOm16b2Run = allCases.length > 0 && allCases.every((c) => b2Ids.includes(c.caseId));
+  const isTargetedH02B1B2Block = allCases.length > 0
+    && allCases.every((c) => b1AndB2Ids.includes(c.caseId))
+    && allCases.some((c) => b1Ids.includes(c.caseId))
+    && allCases.some((c) => b2Ids.includes(c.caseId));
+
+  if (strictMode && (isTargetedOm16b1Run || isTargetedH02B1B2Block)) {
+    applyPhaseVerdictToStrict('OM16B1', om16b1Verdict);
+  }
+  if (strictMode && (isTargetedOm16b2Run || isTargetedH02B1B2Block)) {
+    applyPhaseVerdictToStrict('OM16B2', om16b2Verdict);
   }
 
   if (summary.harnessErrors > 0) {
