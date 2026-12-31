@@ -1,17 +1,22 @@
 /**
- * OBS MASTER V10 — OM-16B.1 Unified Status Model, Strict Property Assertions & Exit Codes.
+ * OBS MASTER V10 — OM-16B.1-R1 Unified Status Model, Independent Phase Contract & Exit Codes.
  *
  * Explicitly separates:
  * 1. Technical runner/harness outcome (`harnessStatus`)
  * 2. Product functional evaluation (`productResult`)
  * 3. Execution readiness classification (`executionStatus`)
  * 4. Individual strict property assertions (`assertions`)
- * 5. Phase-specific verdicts (e.g. `OM16B1` for V-H02.1 + V-H02.2) separate from global verdict.
+ * 5. Independent phase certification verdicts (e.g. `OM16B1` for V-H02.1 + V-H02.2),
+ *    validated against a fixed static contract (required cases, required unique assertion IDs,
+ *    minimum 3 valid attempts per scenario, and all 5 unique OBS/SSE controls).
  *
  * Invariants:
  * - An INCONCLUSIVE, PENDING, or INFRA_BLOCKED test can NEVER pass strict regression mode.
  * - Zero mandatory checks evaluated in strict mode ALWAYS returns STRICT_INCOMPLETE_EVIDENCE (3),
  *   NEVER 0 ("OK").
+ * - Removing or duplicating a required assertion, or running fewer than 3 valid attempts,
+ *   ALWAYS prevents OM-16B.1 phase approval (`approved=false`, `status='INCOMPLETE_EVIDENCE'`),
+ *   even when diagnostic/quick runs finish technically cleanly.
  */
 
 export const HARNESS_STATUS = Object.freeze({
@@ -37,13 +42,15 @@ export const EXECUTION_STATUS = Object.freeze({
 
 /**
  * Documented differentiated exit codes:
- * - 0: Clean execution. In strict mode, AT LEAST ONE mandatory assertion was evaluated AND ALL
- *      mandatory product properties were verified (0 violations, 0 inconclusive/pending/blocked).
- *      In non-strict mode (characterization or ordinary perf), harness ran cleanly without errors.
+ * - 0: Clean execution. In strict mode, AT LEAST ONE mandatory assertion was evaluated, ALL
+ *      mandatory product properties were verified (0 violations, 0 inconclusive/pending/blocked),
+ *      and if certifying OM-16B.1 directly, the full OM-16B.1 phase contract was satisfied.
+ *      In non-strict mode (characterization, quick diagnostic, or ordinary perf), harness ran
+ *      cleanly without errors (separate from OM-16B.1 certification status).
  * - 1: Strict mode product violation — at least one mandatory expected property failed (DEFECT_REPRODUCED).
  * - 2: Harness or infrastructure fatal error (e.g. simulator control failed, uncaught lab exception, driver crash).
- * - 3: Strict mode incomplete evidence — zero mandatory checks executed, OR missing mandatory evidence
- *      (INCONCLUSIVE / PENDING / INFRA_BLOCKED).
+ * - 3: Strict mode incomplete evidence — zero mandatory checks executed, missing/duplicate required
+ *      assertions, fewer than 3 valid attempts when certifying OM-16B.1, or PENDING/INCONCLUSIVE/INFRA_BLOCKED.
  *
  * Precedence when exiting: 2 (harness/infra error) > 1 (confirmed product violation in strict mode) > 3 (incomplete evidence in strict mode) > 0.
  */
@@ -52,6 +59,55 @@ export const EXIT_CODES = Object.freeze({
   STRICT_PRODUCT_VIOLATION: 1,
   HARNESS_OR_INFRA_ERROR: 2,
   STRICT_INCOMPLETE_EVIDENCE: 3,
+});
+
+/**
+ * Independent certification contract for OM-16B.1 (H02.1 + H02.2 + R1.1–R1.4).
+ * Defined independently of runtime outputs so omitted/duplicated assertions,
+ * missing OBS controls, or < 3 attempts can NEVER yield a false APPROVED verdict.
+ */
+export const OM16B1_PHASE_CONTRACT = Object.freeze({
+  phaseName: 'OM-16B.1 (H02.1 + H02.2)',
+  minAttemptsPerCase: 3,
+  expectedCaseIds: Object.freeze(['V-H02.1', 'V-H02.2']),
+  requiredObsControlIds: Object.freeze([
+    'OBS-CTRL-1-WS-HANDSHAKE-AND-READS',
+    'OBS-CTRL-2-WRITE-ORDERS-POSITIVE',
+    'OBS-CTRL-3-DRAFT-EDIT-NEGATIVE',
+    'OBS-CTRL-4-INTENTIONAL-PUBLISH-POSITIVE',
+    'OBS-CTRL-5-VISIBILITY-CHANGE-POSITIVE',
+  ]),
+  requiredCaseAssertions: Object.freeze({
+    'V-H02.1': Object.freeze([
+      'H02.1-PRECONDITION-REFS-VERIFIED',
+      'H02.1-PROTECT-PUBLISHED',
+      'H02.1-PROTECT-PUBLISHED-QUERY-VARIANT',
+      'H02.1-PROTECT-DRAFT_STANDARD',
+      'H02.1-PROTECT-DRAFT_CUSTOM',
+      'H02.1-PROTECT-PINNED_HISTORY',
+      'H02.1-PROTECT-STUDIO_PRESET',
+      'H02.1-PROTECT-EPISODE_ACTIVE',
+      'H02.1-PROTECT-EPISODE_ARCHIVED',
+      'H02.1-LIBRARY-ASSET-DELETE-NO-BYPASS',
+      'H02.1-EPISODE-LINKS-PRESERVED',
+      'H02.1-PINNED-HISTORY-RECOVERY',
+      'H02.1-LEGITIMATE-FREE-DELETE',
+      'H02.1-PROTECTED-TO-FREE-TRANSITION',
+      'H02.1-SHARED-PHYSICAL-FILE-PROTECTED',
+      'H02.1-FAIL-CLOSED-HOT-CACHE-TRUNCATED',
+    ]),
+    'V-H02.2': Object.freeze([
+      'H02.2-A1-CATALOG-FAIL-ROLLBACK-AND-RECOVER',
+      'H02.2-A2-PHYSICAL-FAIL-AND-SINGLE-RETRY',
+      'H02.2-A3-CONCURRENT-REF-FIRST',
+      'H02.2-A4-CONCURRENT-DELETE-FIRST-LATE-WRITE-REJECTED',
+      'H02.2-A5-NON-INTERFERENCE-UNRELATED-WRITE',
+      'H02.2-A6-TRUE-RACE-SERIALIZED-COHERENT',
+      'H02.2-A7-INTERRUPTION-PRE-COMMIT-RECOVERY',
+      'H02.2-A8-INTERRUPTION-POST-COMMIT-RECOVERY',
+      'H02.2-A9-LATE-ASSET-SAVE-AFTER-DELETE-REJECTED',
+    ]),
+  }),
 });
 
 export function productResultToSpanishLabel(productResult) {
@@ -99,7 +155,7 @@ export function makeAssertion({
 
 /**
  * Derives strict regression verdict from a list of structured assertions + harness status.
- * Never allows INCONCLUSIVE, PENDING, INFRA_BLOCKED, or 0 mandatory assertions to pass strict mode.
+ * Never allows INCONCLUSIVE, PENDING, INFRA_BLOCKED, duplicate assertion IDs, or 0 mandatory assertions to pass strict mode.
  */
 export function evaluateStrictVerdict(assertions, harnessStatus = HARNESS_STATUS.PASS) {
   if (harnessStatus !== HARNESS_STATUS.PASS) {
@@ -109,10 +165,18 @@ export function evaluateStrictVerdict(assertions, harnessStatus = HARNESS_STATUS
       mandatoryTotal: 0,
       failedMandatoryIds: [],
       incompleteMandatoryIds: [],
+      duplicateMandatoryIds: [],
       passedMandatoryIds: [],
     };
   }
   const mandatory = assertions.filter((a) => a.mandatory !== false);
+  const seenIds = new Set();
+  const duplicateIds = [];
+  for (const a of mandatory) {
+    if (seenIds.has(a.id)) duplicateIds.push(a.id);
+    seenIds.add(a.id);
+  }
+
   const failed = mandatory.filter((a) => a.status === 'FAIL');
   const incomplete = mandatory.filter((a) => ['PENDING', 'INCONCLUSIVE', 'INFRA_BLOCKED'].includes(a.status));
   const passed = mandatory.filter((a) => a.status === 'PASS');
@@ -124,6 +188,18 @@ export function evaluateStrictVerdict(assertions, harnessStatus = HARNESS_STATUS
       mandatoryTotal: mandatory.length,
       failedMandatoryIds: failed.map((a) => a.id),
       incompleteMandatoryIds: incomplete.map((a) => a.id),
+      duplicateMandatoryIds: Array.from(new Set(duplicateIds)),
+      passedMandatoryIds: passed.map((a) => a.id),
+    };
+  }
+  if (duplicateIds.length > 0) {
+    return {
+      strictPassed: false,
+      strictVerdict: PRODUCT_RESULT.INCONCLUSIVE,
+      mandatoryTotal: mandatory.length,
+      failedMandatoryIds: [],
+      incompleteMandatoryIds: Array.from(new Set(duplicateIds)).map((id) => `DUPLICATE:${id}`),
+      duplicateMandatoryIds: Array.from(new Set(duplicateIds)),
       passedMandatoryIds: passed.map((a) => a.id),
     };
   }
@@ -140,6 +216,7 @@ export function evaluateStrictVerdict(assertions, harnessStatus = HARNESS_STATUS
       mandatoryTotal: mandatory.length,
       failedMandatoryIds: [],
       incompleteMandatoryIds: incomplete.map((a) => a.id),
+      duplicateMandatoryIds: [],
       passedMandatoryIds: passed.map((a) => a.id),
     };
   }
@@ -150,6 +227,7 @@ export function evaluateStrictVerdict(assertions, harnessStatus = HARNESS_STATUS
       mandatoryTotal: 0,
       failedMandatoryIds: [],
       incompleteMandatoryIds: ['NO_MANDATORY_ASSERTIONS'],
+      duplicateMandatoryIds: [],
       passedMandatoryIds: [],
     };
   }
@@ -159,89 +237,256 @@ export function evaluateStrictVerdict(assertions, harnessStatus = HARNESS_STATUS
     mandatoryTotal: mandatory.length,
     failedMandatoryIds: [],
     incompleteMandatoryIds: [],
+    duplicateMandatoryIds: [],
     passedMandatoryIds: passed.map((a) => a.id),
   };
 }
 
+function validateObsControlsAgainstContract(obsControlsReport, requiredObsControlIds) {
+  const controls = Array.isArray(obsControlsReport?.controls) ? obsControlsReport.controls : [];
+  const seen = new Set();
+  const duplicateControlIds = [];
+  const byId = new Map();
+  for (const ctrl of controls) {
+    if (!ctrl || typeof ctrl.id !== 'string') continue;
+    if (seen.has(ctrl.id)) duplicateControlIds.push(ctrl.id);
+    seen.add(ctrl.id);
+    byId.set(ctrl.id, ctrl);
+  }
+  const missingControlIds = requiredObsControlIds.filter((id) => !byId.has(id));
+  const failedControlIds = requiredObsControlIds.filter((id) => byId.has(id) && byId.get(id).passed !== true);
+  const passedCount = requiredObsControlIds.filter((id) => byId.get(id)?.passed === true).length;
+  const valid = Boolean(
+    obsControlsReport?.allControlsPassed === true
+    && missingControlIds.length === 0
+    && failedControlIds.length === 0
+    && duplicateControlIds.length === 0
+    && passedCount === requiredObsControlIds.length,
+  );
+  return {
+    valid,
+    passedCount,
+    expectedCount: requiredObsControlIds.length,
+    missingControlIds,
+    failedControlIds,
+    duplicateControlIds: Array.from(new Set(duplicateControlIds)),
+  };
+}
+
+function resolveCaseAttemptCounts(caseRecord) {
+  const stats = caseRecord?.attemptStats;
+  const runsCount = Array.isArray(caseRecord?.evidence?.runs) ? caseRecord.evidence.runs.length : 0;
+  if (stats && typeof stats === 'object') {
+    const requested = Number.isInteger(stats.requestedAttempts) ? stats.requestedAttempts : runsCount;
+    const valid = Number.isInteger(stats.validAttempts) ? stats.validAttempts : runsCount;
+    const completed = Number.isInteger(stats.completedRuns) ? stats.completedRuns : runsCount;
+    return { requestedAttempts: requested, validAttempts: valid, completedRuns: completed };
+  }
+  return { requestedAttempts: runsCount, validAttempts: runsCount, completedRuns: runsCount };
+}
+
 /**
- * Evaluates a targeted phase verdict (e.g. OM-16B.1 = ['V-H02.1', 'V-H02.2']) from expected case IDs
- * and their mandatory assertions. Any missing case, pending/inconclusive/blocked assertion, harness error,
- * or failed OBS control prevents approval.
+ * Evaluates a targeted phase certification verdict (OM-16B.1 = V-H02.1 + V-H02.2) against an
+ * independent static contract:
+ * - All required case IDs present without duplicates
+ * - All 5 unique OBS/SSE controls present and passed
+ * - Minimum 3 completed valid attempts per required scenario
+ * - All required unique assertion IDs present (no missing, no duplicate, no failed/incomplete)
  */
-export function evaluatePhaseVerdict({ phaseName, expectedCaseIds, allCases, obsControlsReport }) {
-  const byId = new Map(allCases.map((c) => [c.caseId, c]));
+export function evaluatePhaseVerdict({
+  contract = OM16B1_PHASE_CONTRACT,
+  phaseName = contract.phaseName,
+  expectedCaseIds = contract.expectedCaseIds,
+  requiredCaseAssertions = contract.requiredCaseAssertions,
+  requiredObsControlIds = contract.requiredObsControlIds,
+  minAttemptsPerCase = contract.minAttemptsPerCase,
+  allCases = [],
+  obsControlsReport = null,
+}) {
+  const seenCases = new Set();
+  const duplicateCases = [];
+  const byId = new Map();
+  for (const c of allCases) {
+    if (!c || typeof c.caseId !== 'string') continue;
+    if (seenCases.has(c.caseId)) duplicateCases.push(c.caseId);
+    seenCases.add(c.caseId);
+    if (!byId.has(c.caseId)) byId.set(c.caseId, c);
+  }
+
   const missingCases = expectedCaseIds.filter((id) => !byId.has(id));
   const presentCases = expectedCaseIds.map((id) => byId.get(id)).filter(Boolean);
   const failedCases = [];
   const incompleteCases = [];
   const harnessFailedCases = [];
-  let mandatoryAssertionsTotal = 0;
+  const insufficientAttemptsCases = [];
+  const missingAssertionIds = [];
+  const duplicateAssertionIds = [];
+  const failedAssertionIds = [];
+  const incompleteAssertionIds = [];
+
+  // Independent expected assertion denominator from static contract (never derived from received count!)
+  const expectedMandatoryAssertionsTotal = expectedCaseIds.reduce(
+    (sum, cid) => sum + ((requiredCaseAssertions?.[cid] ?? []).length),
+    0,
+  );
   let mandatoryAssertionsPassed = 0;
 
   for (const c of presentCases) {
-    const mandatory = (c.assertions ?? []).filter((a) => a.mandatory !== false);
-    mandatoryAssertionsTotal += mandatory.length;
-    mandatoryAssertionsPassed += mandatory.filter((a) => a.status === 'PASS').length;
+    const requiredIds = requiredCaseAssertions?.[c.caseId] ?? [];
+    const assertions = Array.isArray(c.assertions) ? c.assertions : [];
+    const mandatoryAssertions = assertions.filter((a) => a && a.mandatory !== false);
+
+    // Check duplicate assertion IDs within this case
+    const seenAssertionIds = new Set();
+    const byAssertionId = new Map();
+    let caseHasDuplicates = false;
+    for (const a of mandatoryAssertions) {
+      if (seenAssertionIds.has(a.id)) {
+        duplicateAssertionIds.push(`${c.caseId}:${a.id}`);
+        caseHasDuplicates = true;
+      }
+      seenAssertionIds.add(a.id);
+      if (!byAssertionId.has(a.id)) byAssertionId.set(a.id, a);
+    }
+
+    // Re-evaluate against static required assertion IDs independently of cached `c.strictRegression`
+    let caseHasFailed = false;
+    let caseHasIncomplete = false;
+
+    for (const reqId of requiredIds) {
+      const found = byAssertionId.get(reqId);
+      if (!found) {
+        missingAssertionIds.push(reqId);
+        caseHasIncomplete = true;
+      } else if (found.status === 'FAIL') {
+        failedAssertionIds.push(reqId);
+        caseHasFailed = true;
+      } else if (found.status !== 'PASS') {
+        incompleteAssertionIds.push(reqId);
+        caseHasIncomplete = true;
+      } else {
+        mandatoryAssertionsPassed += 1;
+      }
+    }
+
+    // Also honor any unexpected FAIL/incomplete on extra mandatory assertions emitted by the case
+    for (const a of mandatoryAssertions) {
+      if (requiredIds.includes(a.id)) continue;
+      if (a.status === 'FAIL') {
+        failedAssertionIds.push(a.id);
+        caseHasFailed = true;
+      } else if (a.status !== 'PASS') {
+        incompleteAssertionIds.push(a.id);
+        caseHasIncomplete = true;
+      }
+    }
+
+    // Verify minimum completed valid attempts per scenario
+    const counts = resolveCaseAttemptCounts(c);
+    const attemptsSufficient = Boolean(
+      counts.requestedAttempts >= minAttemptsPerCase
+      && counts.validAttempts >= minAttemptsPerCase
+      && counts.completedRuns >= minAttemptsPerCase
+      && counts.validAttempts === counts.requestedAttempts,
+    );
+    if (!attemptsSufficient) {
+      insufficientAttemptsCases.push(
+        `${c.caseId} (valid=${counts.validAttempts}, completed=${counts.completedRuns}, min=${minAttemptsPerCase})`,
+      );
+      caseHasIncomplete = true;
+    }
+
     if (c.harnessStatus !== HARNESS_STATUS.PASS) {
       harnessFailedCases.push(c.caseId);
-    } else if (!c.strictRegression?.strictPassed) {
-      if (c.strictRegression?.strictVerdict === PRODUCT_RESULT.DEFECT_REPRODUCED) {
-        failedCases.push(c.caseId);
-      } else {
-        incompleteCases.push(c.caseId);
-      }
+    } else if (caseHasFailed) {
+      failedCases.push(c.caseId);
+    } else if (caseHasIncomplete || caseHasDuplicates) {
+      incompleteCases.push(c.caseId);
     }
   }
 
-  const obsOk = Boolean(obsControlsReport?.allControlsPassed);
+  const obsCheck = validateObsControlsAgainstContract(obsControlsReport, requiredObsControlIds);
+  const duplicateRequiredCases = duplicateCases.filter((id) => expectedCaseIds.includes(id));
+
   const approved = Boolean(
-    obsOk
+    obsCheck.valid
     && missingCases.length === 0
+    && duplicateRequiredCases.length === 0
     && harnessFailedCases.length === 0
     && failedCases.length === 0
+    && failedAssertionIds.length === 0
     && incompleteCases.length === 0
-    && mandatoryAssertionsTotal > 0
-    && mandatoryAssertionsPassed === mandatoryAssertionsTotal,
+    && missingAssertionIds.length === 0
+    && duplicateAssertionIds.length === 0
+    && insufficientAttemptsCases.length === 0
+    && incompleteAssertionIds.length === 0
+    && expectedMandatoryAssertionsTotal > 0
+    && mandatoryAssertionsPassed === expectedMandatoryAssertionsTotal,
   );
 
   let status = 'APPROVED';
-  let reason = `Todas las aserciones obligatorias de ${phaseName} (${mandatoryAssertionsPassed}/${mandatoryAssertionsTotal}) y los controles OBS/SSE fueron verificados.`;
-  if (!obsOk) {
-    status = 'INFRA_ERROR';
-    reason = 'Fallaron los controles obligatorios del simulador OBS/SSE.';
+  let reason = `Todas las aserciones obligatorias de ${phaseName} (${mandatoryAssertionsPassed}/${expectedMandatoryAssertionsTotal}), mínimo ${minAttemptsPerCase} intentos completos por caso y los ${obsCheck.expectedCount}/${obsCheck.expectedCount} controles OBS/SSE fueron verificados.`;
+  if (!obsCheck.valid) {
+    if (obsCheck.failedControlIds.length > 0) {
+      status = 'INFRA_ERROR';
+      reason = `Fallaron controles obligatorios OBS/SSE: ${obsCheck.failedControlIds.join(', ')}.`;
+    } else if (obsCheck.missingControlIds.length > 0 || obsCheck.duplicateControlIds.length > 0) {
+      status = 'INCOMPLETE_EVIDENCE';
+      reason = `Controles OBS/SSE incompletos o duplicados (faltan: ${obsCheck.missingControlIds.join(', ') || 'ninguno'}; duplicados: ${obsCheck.duplicateControlIds.join(', ') || 'ninguno'}).`;
+    } else {
+      status = 'INFRA_ERROR';
+      reason = 'Los controles obligatorios del simulador OBS/SSE no quedaron validados.';
+    }
   } else if (harnessFailedCases.length > 0) {
     status = 'HARNESS_ERROR';
     reason = `Error técnico en casos requeridos: ${harnessFailedCases.join(', ')}.`;
+  } else if (failedCases.length > 0 || failedAssertionIds.length > 0) {
+    status = 'PRODUCT_VIOLATION';
+    reason = `Propiedades obligatorias violadas en: ${failedCases.join(', ')} (${failedAssertionIds.join(', ')}).`;
   } else if (missingCases.length > 0) {
     status = 'INCOMPLETE_EVIDENCE';
     reason = `Faltan casos obligatorios de ${phaseName}: ${missingCases.join(', ')}.`;
-  } else if (failedCases.length > 0) {
-    status = 'PRODUCT_VIOLATION';
-    reason = `Propiedades obligatorias violadas en: ${failedCases.join(', ')}.`;
-  } else if (incompleteCases.length > 0 || mandatoryAssertionsTotal === 0) {
+  } else if (duplicateRequiredCases.length > 0 || duplicateAssertionIds.length > 0) {
+    status = 'INCOMPLETE_EVIDENCE';
+    reason = `Identificadores duplicados invalidan la certificación: ${[...duplicateRequiredCases, ...duplicateAssertionIds].join(', ')}.`;
+  } else if (missingAssertionIds.length > 0) {
+    status = 'INCOMPLETE_EVIDENCE';
+    reason = `Faltan aserciones obligatorias del contrato (${mandatoryAssertionsPassed}/${expectedMandatoryAssertionsTotal}): ${missingAssertionIds.join(', ')}.`;
+  } else if (insufficientAttemptsCases.length > 0) {
+    status = 'INCOMPLETE_EVIDENCE';
+    reason = `Intentos insuficientes o incompletos (mínimo ${minAttemptsPerCase} por escenario): ${insufficientAttemptsCases.join('; ')}.`;
+  } else if (incompleteCases.length > 0 || incompleteAssertionIds.length > 0 || expectedMandatoryAssertionsTotal === 0) {
     status = 'INCOMPLETE_EVIDENCE';
     reason = `Evidencia incompleta/pendiente/inconclusa en: ${incompleteCases.join(', ') || 'sin aserciones obligatorias'}.`;
   }
 
   return {
     phaseName,
-    expectedCaseIds,
+    expectedCaseIds: [...expectedCaseIds],
+    minAttemptsPerCase,
     approved,
     status,
     reason,
-    obsChannelValidated: obsOk,
-    mandatoryAssertionsTotal,
+    obsChannelValidated: obsCheck.valid,
+    obsControls: obsCheck,
+    mandatoryAssertionsTotal: expectedMandatoryAssertionsTotal,
     mandatoryAssertionsPassed,
     missingCases,
+    duplicateCases: duplicateRequiredCases,
     failedCases,
     incompleteCases,
     harnessFailedCases,
+    insufficientAttemptsCases,
+    missingAssertionIds,
+    duplicateAssertionIds: Array.from(new Set(duplicateAssertionIds)),
+    failedAssertionIds: Array.from(new Set(failedAssertionIds)),
+    incompleteAssertionIds: Array.from(new Set(incompleteAssertionIds)),
   };
 }
 
 /**
  * Builds a complete standardized test case record compatible with both OM-16A.2 characterization
- * and OM-16A.3 / OM-16B.1 strict regression evaluation.
+ * and OM-16A.3 / OM-16B.1-R1 strict regression evaluation.
  */
 export function buildCaseRecord({
   caseId,
@@ -260,6 +505,7 @@ export function buildCaseRecord({
   assertions = [],
   evidence = {},
   uiCoverage = null,
+  attemptStats = null,
 }) {
   const strict = evaluateStrictVerdict(assertions, harnessStatus);
   return {
@@ -279,18 +525,25 @@ export function buildCaseRecord({
     reproFrequency,
     strictRegression: strict,
     assertions,
+    ...(attemptStats ? { attemptStats } : {}),
     ...(uiCoverage ? { uiCoverage } : {}),
     evidence,
   };
 }
 
 /**
- * Computes final summary counts, phase verdicts, and exit code for a full run.
+ * Computes final summary counts, independent phase verdicts, and exit code for a full run.
  */
 export function summarizeRunResults({ allCases, obsControlsReport, strictMode }) {
+  const om16b1Verdict = evaluatePhaseVerdict({
+    contract: OM16B1_PHASE_CONTRACT,
+    allCases,
+    obsControlsReport,
+  });
+
   const summary = {
     strictMode: Boolean(strictMode),
-    obsChannelValidated: Boolean(obsControlsReport?.allControlsPassed),
+    obsChannelValidated: Boolean(om16b1Verdict.obsChannelValidated),
     mandatoryAssertionsEvaluated: 0,
     mandatoryAssertionsPassed: 0,
     harnessErrors: 0,
@@ -309,23 +562,24 @@ export function summarizeRunResults({ allCases, obsControlsReport, strictMode })
       blockedByInfrastructure: [],
     },
     phaseVerdicts: {
-      OM16B1: evaluatePhaseVerdict({
-        phaseName: 'OM-16B.1 (H02.1 + H02.2)',
-        expectedCaseIds: ['V-H02.1', 'V-H02.2'],
-        allCases,
-        obsControlsReport,
-      }),
+      OM16B1: om16b1Verdict,
     },
     exitCode: EXIT_CODES.OK,
     exitCodeMeaning: 'OK',
   };
 
-  if (obsControlsReport && !obsControlsReport.allControlsPassed) {
-    summary.harnessErrors += 1;
-    summary.infraErrors.push('OBS_SIMULATOR_CONTROLS_FAILED');
+  if (obsControlsReport && !om16b1Verdict.obsChannelValidated) {
+    if (om16b1Verdict.obsControls.failedControlIds.length > 0 || !obsControlsReport.allControlsPassed) {
+      summary.harnessErrors += 1;
+      summary.infraErrors.push('OBS_SIMULATOR_CONTROLS_FAILED');
+    } else if (strictMode) {
+      summary.strictIncomplete.push('OBS_SIMULATOR_CONTROLS_INCOMPLETE');
+    }
   }
 
   for (const c of allCases) {
+    // Recompute strict verdict from assertions so tampering with in-memory copies is always caught
+    const recomputedStrict = evaluateStrictVerdict(Array.isArray(c.assertions) ? c.assertions : [], c.harnessStatus);
     const mandatory = (c.assertions ?? []).filter((a) => a.mandatory !== false);
     summary.mandatoryAssertionsEvaluated += mandatory.length;
     summary.mandatoryAssertionsPassed += mandatory.filter((a) => a.status === 'PASS').length;
@@ -345,8 +599,8 @@ export function summarizeRunResults({ allCases, obsControlsReport, strictMode })
     else if (c.executionStatus === EXECUTION_STATUS.NOT_IMPLEMENTED) summary.executionBreakdown.notImplemented.push(c.caseId);
     else summary.executionBreakdown.blockedByInfrastructure.push(c.caseId);
 
-    if (c.strictRegression && !c.strictRegression.strictPassed) {
-      if (c.strictRegression.strictVerdict === PRODUCT_RESULT.DEFECT_REPRODUCED) {
+    if (!recomputedStrict.strictPassed) {
+      if (recomputedStrict.strictVerdict === PRODUCT_RESULT.DEFECT_REPRODUCED) {
         summary.strictViolations.push(c.caseId);
       } else {
         summary.strictIncomplete.push(c.caseId);
@@ -359,6 +613,22 @@ export function summarizeRunResults({ allCases, obsControlsReport, strictMode })
     summary.strictIncomplete.push('NO_MANDATORY_CHECKS_EVALUATED');
   }
 
+  // If a strict run specifically targets OM-16B.1 cases (all evaluated cases are within OM-16B.1),
+  // incomplete phase evidence (e.g. --attempts=1 or missing/duplicate contract assertions) MUST
+  // prevent exitCode 0 and return STRICT_INCOMPLETE_EVIDENCE (3).
+  const isTargetedOm16b1Run = allCases.length > 0
+    && allCases.every((c) => OM16B1_PHASE_CONTRACT.expectedCaseIds.includes(c.caseId));
+  if (strictMode && isTargetedOm16b1Run && !om16b1Verdict.approved) {
+    if (om16b1Verdict.status === 'INCOMPLETE_EVIDENCE') {
+      summary.strictIncomplete.push('OM16B1_PHASE_CONTRACT_INCOMPLETE');
+    } else if (om16b1Verdict.status === 'PRODUCT_VIOLATION' && summary.strictViolations.length === 0) {
+      summary.strictViolations.push('OM16B1_PHASE_PRODUCT_VIOLATION');
+    } else if ((om16b1Verdict.status === 'HARNESS_ERROR' || om16b1Verdict.status === 'INFRA_ERROR') && summary.harnessErrors === 0) {
+      summary.harnessErrors += 1;
+      summary.infraErrors.push('OM16B1_PHASE_INFRA_ERROR');
+    }
+  }
+
   if (summary.harnessErrors > 0) {
     summary.exitCode = EXIT_CODES.HARNESS_OR_INFRA_ERROR;
     summary.exitCodeMeaning = 'HARNESS_OR_INFRA_ERROR (error técnico del laboratorio o fallo de control del simulador)';
@@ -369,12 +639,12 @@ export function summarizeRunResults({ allCases, obsControlsReport, strictMode })
     summary.exitCode = EXIT_CODES.STRICT_INCOMPLETE_EVIDENCE;
     summary.exitCodeMeaning = summary.mandatoryAssertionsEvaluated === 0
       ? 'STRICT_INCOMPLETE_EVIDENCE (modo estricto sin comprobaciones obligatorias evaluadas; nunca equivale a integridad verificada)'
-      : 'STRICT_INCOMPLETE_EVIDENCE (faltan evidencias obligatorias o existen casos inconclusos/pendientes)';
+      : 'STRICT_INCOMPLETE_EVIDENCE (faltan evidencias obligatorias, intentos completos mínimos o aserciones únicas del contrato)';
   } else {
     summary.exitCode = EXIT_CODES.OK;
     summary.exitCodeMeaning = strictMode
       ? `OK (todas las propiedades obligatorias verificadas en modo estricto: ${summary.mandatoryAssertionsPassed}/${summary.mandatoryAssertionsEvaluated})`
-      : 'OK (ejecución completada sin errores técnicos del laboratorio)';
+      : 'OK (ejecución técnica completada sin errores del laboratorio; ver veredicto de fase por separado)';
   }
 
   return summary;

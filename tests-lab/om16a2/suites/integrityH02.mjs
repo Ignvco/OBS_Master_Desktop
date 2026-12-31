@@ -67,6 +67,8 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
     let protectedToFreeTransitionCount = 0;
     let sharedFileProtectedCount = 0;
     let preSeedVerifiedCount = 0;
+    let publishedQueryVariantOkCount = 0;
+    let hotCacheTruncatedFailClosedOkCount = 0;
     const runEvidence = [];
 
     for (let i = 0; i < attempts; i += 1) {
@@ -443,6 +445,282 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         );
         const bypassBlockedAll = matrix.filter((m) => m.shouldBeProtected).every((m) => m.libraryAssetDeleteHttpStatus === 409);
 
+        // -----------------------------------------------------------------
+        // R1.1: Published local image with `?v=2` query param on banner.layers[0].assetUrl
+        //       + independent library asset.delete bypass + restart + late query-variant write
+        // -----------------------------------------------------------------
+        const dirsR11 = createIsolatedRuntimeDir('om16b1-r11-');
+        let engR11 = null;
+        let r11Evidence = null;
+        let publishedQueryVariantOk = false;
+        try {
+          engR11 = await spawnIsolatedEngine({ dataDir: dirsR11.dataDir, keepDir: true, buildRoot });
+          const seedR11 = await buildSyntheticStation(seed + 710 + i, { customCount: 0 });
+          const upQueryBytes = createSyntheticPngWithTag(`r11-pub-query-${i}`);
+          const upQuerySha = sha256Buf(upQueryBytes);
+          const upQuery = await engR11.request('/api/station/media', {
+            method: 'POST',
+            headers: { 'Content-Type': 'image/png', 'X-File-Name': 'r11-banner-v2.png' },
+            body: upQueryBytes,
+          });
+          if (upQuery.status !== 201 || !upQuery.json?.asset?.id) throw new Error(`R1.1 upload failed: ${upQuery.status}`);
+          const aQ = upQuery.json.asset;
+          const queryUrl = `${aQ.url}?v=2`;
+          const upQueryBytes2 = createSyntheticPngWithTag(`r11-pub-query-lib-${i}`);
+          const upQuerySha2 = sha256Buf(upQueryBytes2);
+          const upQuery2 = await engR11.request('/api/station/media', {
+            method: 'POST',
+            headers: { 'Content-Type': 'image/png', 'X-File-Name': 'r11-lib-v2.png' },
+            body: upQueryBytes2,
+          });
+          if (upQuery2.status !== 201 || !upQuery2.json?.asset?.id) throw new Error(`R1.1 upload #2 failed: ${upQuery2.status}`);
+          const aQ2 = upQuery2.json.asset;
+          const queryUrl2 = `${aQ2.url}?v=2#hero`;
+
+          const draftsR11 = structuredClone(seedR11.draftComponents);
+          draftsR11.banner.layers = [{
+            id: 'l-r11-v2',
+            kind: 'image',
+            name: 'BannerQueryV2',
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 180,
+            rotation: 0,
+            opacity: 1,
+            zIndex: 5,
+            assetUrl: queryUrl,
+          }];
+          draftsR11['lower-third'].layers = [{
+            id: 'l-r11-lib-v2',
+            kind: 'image',
+            name: 'LowerThirdQueryV2',
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 180,
+            rotation: 0,
+            opacity: 1,
+            zIndex: 5,
+            assetUrl: queryUrl2,
+          }];
+          const patchR11 = await engR11.request('/api/station/state', {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              episode: seedR11.episode,
+              components: seedR11.components,
+              draftComponents: draftsR11,
+              countdown: seedR11.countdown,
+            }),
+          });
+          const pubR11 = await engR11.request('/api/station/publications', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'publish', id: 'banner', confirm: 'PUBLICAR' }),
+          });
+          const pubR11Lt = await engR11.request('/api/station/publications', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'publish', id: 'lower-third', confirm: 'PUBLICAR' }),
+          });
+          const preStateR11 = (await engR11.request('/api/station/state')).json?.state;
+          const preGetQuery = await fetchMediaRaw(engR11, queryUrl);
+          const preGetQuery2 = await fetchMediaRaw(engR11, `${aQ2.url}?v=2`);
+          const prePublishedExact = preStateR11?.components?.banner?.layers?.[0]?.assetUrl === queryUrl
+            && preStateR11?.components?.['lower-third']?.layers?.[0]?.assetUrl === queryUrl2;
+
+          // Independent route tests: media-delete on aQ, library asset.delete on independent aQ2
+          const delMediaR11 = await engR11.request('/api/station/media-delete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: aQ.id }),
+          });
+          const delLibR11 = await engR11.request('/api/station/library', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'asset.delete', id: aQ2.id }),
+          });
+
+          // Late write with query+fragment variant of a deleted local resource MUST be rejected (409)
+          const lateBytes = createSyntheticPngWithTag(`r11-late-query-${i}`);
+          const upLateQ = await engR11.request('/api/station/media', {
+            method: 'POST',
+            headers: { 'Content-Type': 'image/png', 'X-File-Name': 'r11-late-del.png' },
+            body: lateBytes,
+          });
+          const aLateQ = upLateQ.json?.asset;
+          const delLateQ = await engR11.request('/api/station/media-delete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: aLateQ.id }),
+          });
+          const draftsLateQ = structuredClone(draftsR11);
+          draftsLateQ.quote.layers = [{
+            id: 'l-late-q',
+            kind: 'image',
+            name: 'LateQuery',
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+            rotation: 0,
+            opacity: 1,
+            zIndex: 4,
+            assetUrl: `${aLateQ.url}?v=9#frag`,
+          }];
+          const lateQueryPatch = await engR11.request('/api/station/state', {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ draftComponents: draftsLateQ }),
+          });
+
+          // Restart engine and verify BOTH published query-variant references, catalogs, and bytes survived
+          await engR11.stop();
+          engR11 = await spawnIsolatedEngine({ dataDir: dirsR11.dataDir, keepDir: true, buildRoot });
+          const postStateR11 = (await engR11.request('/api/station/state')).json?.state;
+          const postLibR11 = (await engR11.request('/api/station/library')).json?.library;
+          const postGetBase = await fetchMediaRaw(engR11, aQ.url);
+          const postGetQuery = await fetchMediaRaw(engR11, queryUrl);
+          const postGetBase2 = await fetchMediaRaw(engR11, aQ2.url);
+          const postEntryR11 = postLibR11?.assets?.find((a) => a.id === aQ.id);
+          const postEntryR11Lib = postLibR11?.assets?.find((a) => a.id === aQ2.id);
+          const postPublishedExact = postStateR11?.components?.banner?.layers?.[0]?.assetUrl === queryUrl
+            && postStateR11?.components?.['lower-third']?.layers?.[0]?.assetUrl === queryUrl2;
+          const noDanglingLateQ = !postStateR11?.draftComponents?.quote?.layers?.some((l) => String(l.assetUrl || '').includes(aLateQ.url));
+
+          publishedQueryVariantOk = Boolean(
+            patchR11.status === 200
+            && pubR11.status === 200
+            && pubR11Lt.status === 200
+            && prePublishedExact
+            && preGetQuery.status === 200
+            && preGetQuery.sha256 === upQuerySha
+            && preGetQuery2.status === 200
+            && preGetQuery2.sha256 === upQuerySha2
+            && delMediaR11.status === 409
+            && delMediaR11.json?.code === 'MEDIA_IN_USE_PUBLISHED'
+            && delLibR11.status === 409
+            && delLibR11.json?.code === 'MEDIA_IN_USE_PUBLISHED'
+            && postPublishedExact
+            && postEntryR11
+            && postEntryR11.isMissing === false
+            && postEntryR11Lib
+            && postEntryR11Lib.isMissing === false
+            && postGetBase.status === 200
+            && postGetBase.sha256 === upQuerySha
+            && postGetQuery.status === 200
+            && postGetQuery.sha256 === upQuerySha
+            && postGetBase2.status === 200
+            && postGetBase2.sha256 === upQuerySha2
+            && delLateQ.status === 200
+            && lateQueryPatch.status === 409
+            && noDanglingLateQ,
+          );
+          r11Evidence = {
+            patchStatus: patchR11.status,
+            publishStatus: pubR11.status,
+            publishLowerThirdStatus: pubR11Lt.status,
+            prePublishedExact,
+            preGetQueryStatus: preGetQuery.status,
+            mediaDeleteStatus: delMediaR11.status,
+            mediaDeleteCode: delMediaR11.json?.code ?? null,
+            libraryAssetDeleteStatus: delLibR11.status,
+            libraryAssetDeleteCode: delLibR11.json?.code ?? null,
+            postRestartPublishedExact: postPublishedExact,
+            postRestartInCatalog: Boolean(postEntryR11),
+            postRestartLibAssetInCatalog: Boolean(postEntryR11Lib),
+            postRestartIsMissing: postEntryR11?.isMissing ?? null,
+            postRestartGetBaseStatus: postGetBase.status,
+            postRestartGetQueryStatus: postGetQuery.status,
+            postRestartShaOk: postGetBase.sha256 === upQuerySha && postGetQuery.sha256 === upQuerySha && postGetBase2.sha256 === upQuerySha2,
+            lateQueryPatchStatus: lateQueryPatch.status,
+            lateQueryPatchCode: lateQueryPatch.json?.code ?? null,
+            noDanglingLateQ,
+            ok: publishedQueryVariantOk,
+          };
+        } finally {
+          if (engR11) await engR11.stop();
+          dirsR11.cleanup();
+        }
+
+        // -----------------------------------------------------------------
+        // R1.2: Fail-closed with LIVE engine & POPULATED in-memory caches
+        //       when library.json OR station.json is truncated on disk separately
+        // -----------------------------------------------------------------
+        const runHotTruncatedCheck = async (targetFile) => {
+          const dirsHot = createIsolatedRuntimeDir(`om16b1-r12-${targetFile.replace('.', '-')}-`);
+          let engHot = null;
+          try {
+            engHot = await spawnIsolatedEngine({ dataDir: dirsHot.dataDir, keepDir: true, buildRoot });
+            const seedHot = await buildSyntheticStation(seed + 740 + i, { customCount: 0 });
+            const stRes = await engHot.request('/api/station/state', {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(seedHot),
+            });
+            if (stRes.status !== 200) throw new Error(`R1.2 seed state failed: ${stRes.status}`);
+            const hotBytes = createSyntheticPngWithTag(`r12-hot-${targetFile}-${i}`);
+            const hotSha = sha256Buf(hotBytes);
+            const upHot = await engHot.request('/api/station/media', {
+              method: 'POST',
+              headers: { 'Content-Type': 'image/png', 'X-File-Name': `r12-${targetFile}.png` },
+              body: hotBytes,
+            });
+            if (upHot.status !== 201 || !upHot.json?.asset?.id) throw new Error(`R1.2 upload failed: ${upHot.status}`);
+            const aHot = upHot.json.asset;
+            const hotFilename = aHot.url.split('/').pop();
+            const hotFilePath = path.join(dirsHot.dataDir, 'media', hotFilename);
+
+            // Populate both in-memory caches explicitly BEFORE truncating disk file
+            await engHot.request('/api/station/state');
+            await engHot.request('/api/station/library');
+
+            const targetPath = path.join(dirsHot.dataDir, targetFile);
+            const truncatedPayload = '{"truncated_by_r12":';
+            fs.writeFileSync(targetPath, truncatedPayload, 'utf8');
+
+            const delMedia = await engHot.request('/api/station/media-delete', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id: aHot.id }),
+            });
+            const delLib = await engHot.request('/api/station/library', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action: 'asset.delete', id: aHot.id }),
+            });
+
+            const fileIntact = fs.existsSync(hotFilePath) && sha256Buf(fs.readFileSync(hotFilePath)) === hotSha;
+            const truncatedBytesPreserved = fs.readFileSync(targetPath, 'utf8') === truncatedPayload;
+            const ok = Boolean(
+              delMedia.status === 409
+              && delMedia.json?.code === 'MEDIA_DELETE_STATE_UNKNOWN'
+              && delLib.status === 409
+              && delLib.json?.code === 'MEDIA_DELETE_STATE_UNKNOWN'
+              && fileIntact
+              && truncatedBytesPreserved,
+            );
+            return {
+              targetFile,
+              mediaDeleteStatus: delMedia.status,
+              mediaDeleteCode: delMedia.json?.code ?? null,
+              libraryAssetDeleteStatus: delLib.status,
+              libraryAssetDeleteCode: delLib.json?.code ?? null,
+              fileIntact,
+              truncatedBytesPreserved,
+              ok,
+            };
+          } finally {
+            if (engHot) await engHot.stop();
+            dirsHot.cleanup();
+          }
+        };
+
+        const r12Lib = await runHotTruncatedCheck('library.json');
+        const r12Station = await runHotTruncatedCheck('station.json');
+        const hotCacheTruncatedFailClosedOk = Boolean(r12Lib.ok && r12Station.ok);
+
         validAttempts += 1;
         if (preRefsVerified) preSeedVerifiedCount += 1;
         if (bypassBlockedAll) libraryBypassBlockedAllCount += 1;
@@ -450,6 +728,8 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         if (transitionOk) protectedToFreeTransitionCount += 1;
         if (sharedOk) sharedFileProtectedCount += 1;
         if (restoredPinnedGetStatus === 200 && restoredPinnedShaMatches) pinnedRecoveryIntactCount += 1;
+        if (publishedQueryVariantOk) publishedQueryVariantOkCount += 1;
+        if (hotCacheTruncatedFailClosedOk) hotCacheTruncatedFailClosedOkCount += 1;
 
         for (const item of matrix) {
           if (item.shouldBeProtected && item.propertySatisfied) categoryProtectedCounts[item.category] += 1;
@@ -481,6 +761,12 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
             episodeStillLinked: sharedEpisodeStillLinked,
             ok: sharedOk,
           },
+          publishedQueryVariant: r11Evidence,
+          hotCacheTruncatedFailClosed: {
+            libraryJson: r12Lib,
+            stationJson: r12Station,
+            ok: hotCacheTruncatedFailClosedOk,
+          },
         });
       } finally {
         if (engine) await engine.stop();
@@ -506,6 +792,14 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         status: sufficientAttempts && okCount === attempts ? 'PASS' : 'FAIL',
         level: 'integration-http-disk',
       })),
+      makeAssertion({
+        id: 'H02.1-PROTECT-PUBLISHED-QUERY-VARIANT',
+        description: 'Medio local publicado con parámetro ?v=2 bloqueado con 409 MEDIA_IN_USE_PUBLISHED en ambas rutas, íntegro tras reinicio, y escritura tardía con variante ?v=9#frag rechazada con 409',
+        expected: `${attempts}/${attempts}`,
+        actual: `${publishedQueryVariantOkCount}/${validAttempts}`,
+        status: sufficientAttempts && publishedQueryVariantOkCount === attempts ? 'PASS' : 'FAIL',
+        level: 'integration-http-disk',
+      }),
       makeAssertion({
         id: 'H02.1-LIBRARY-ASSET-DELETE-NO-BYPASS',
         description: 'Ruta alternativa POST /api/station/library (action=asset.delete) tampoco elude la protección (409 en las 7 categorías)',
@@ -554,6 +848,14 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         status: sufficientAttempts && sharedFileProtectedCount === attempts ? 'PASS' : 'FAIL',
         level: 'integration-http-disk',
       }),
+      makeAssertion({
+        id: 'H02.1-FAIL-CLOSED-HOT-CACHE-TRUNCATED',
+        description: 'Con motor vivo y caché poblada, truncar library.json o station.json por separado devuelve 409 MEDIA_DELETE_STATE_UNKNOWN en ambas rutas sin alterar archivo físico ni bytes truncados',
+        expected: `${attempts}/${attempts}`,
+        actual: `${hotCacheTruncatedFailClosedOkCount}/${validAttempts}`,
+        status: sufficientAttempts && hotCacheTruncatedFailClosedOkCount === attempts ? 'PASS' : 'FAIL',
+        level: 'integration-fault-injection',
+      }),
     ];
 
     const failedIds = assertions.filter((a) => a.status !== 'PASS').map((a) => a.id);
@@ -561,24 +863,36 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
 
     results.push(buildCaseRecord({
       caseId: 'V-H02.1',
-      title: 'Protección integral por modelo real (8 categorías, bypass asset.delete, transición protegido->libre, archivo compartido)',
+      title: 'Protección integral por modelo real (8 categorías, ?v=2, fail-closed en caché caliente, bypass asset.delete, transición y archivo compartido)',
       testLevel: 'integración HTTP (media-delete + library asset.delete) + disco real (SHA-256) + reinicio completo de Graphics Engine',
-      scopeBoundary: 'Verifica existencia previa de referencias, ambas rutas de baja, integridad SHA-256, conservación de vínculos en episodios, restauración real de historial fijado, señuelo en texto libre, transición protegido->libre y archivo físico compartido.',
+      scopeBoundary: 'Verifica existencia previa de referencias, ambas rutas de baja, variantes con parámetros ?v=2, cierre fail-closed con caché caliente ante archivos truncados, integridad SHA-256, conservación de vínculos en episodios, restauración real de historial fijado, señuelo en texto libre, transición protegido->libre y archivo físico compartido.',
       precondition: 'Recursos PNG sintéticos con SHA-256 único en todas las categorías verificados en disco, catálogo y estación antes de la baja.',
-      stimulus: 'Ejecutar POST /api/station/media-delete y POST /api/station/library (asset.delete), reiniciar motor, restaurar historial fijado, liberar referencia y probar archivo compartido.',
-      expected: '409 + conservación íntegra en las 7 categorías referenciadas y en archivo compartido; 200 -> 404 en recurso libre y tras retirar última referencia.',
+      stimulus: 'Ejecutar POST /api/station/media-delete y POST /api/station/library (asset.delete), reiniciar motor, restaurar historial fijado, liberar referencia, probar ?v=2, truncado en caliente y archivo compartido.',
+      expected: '409 + conservación íntegra en las 7 categorías (incl. ?v=2), fail-closed 409 ante truncado en caliente y archivo compartido; 200 -> 404 en recurso libre y tras retirar última referencia.',
       observed: allOk
-        ? `Propiedad verificada en ${validAttempts}/${attempts} intentos: 7/7 categorías protegidas con 409 en ambas rutas, SHA-256 y relaciones intactas tras reinicio, historial fijado restaurado (200), recurso libre eliminado (200->404), transición protegido->libre y archivo compartido preservado.`
+        ? `Propiedad verificada en ${validAttempts}/${attempts} intentos: 7/7 categorías + variante ?v=2 protegidas con 409 en ambas rutas, fail-closed en caché caliente verificado, SHA-256 y relaciones intactas tras reinicio, historial fijado restaurado (200), recurso libre eliminado (200->404), transición protegido->libre y archivo compartido preservado.`
         : `Incumplimientos en ${validAttempts}/${attempts} intentos: fallaron ${failedIds.length} aserciones (${failedIds.join(', ')}).`,
       harnessStatus: sufficientAttempts ? HARNESS_STATUS.PASS : HARNESS_STATUS.FAIL,
       executionStatus: EXECUTION_STATUS.EXECUTED,
       productResult: allOk ? PRODUCT_RESULT.PROPERTY_VERIFIED : PRODUCT_RESULT.DEFECT_REPRODUCED,
       productStatusReason: allOk
-        ? 'Protección integral H02.1 verificada en todas las categorías, rutas y transiciones.'
+        ? 'Protección integral H02.1 (incluyendo R1.1 y R1.2) verificada en todas las categorías, rutas y transiciones.'
         : `Violaciones detectadas en 4.2.0/candidato: ${failedIds.join(', ')}.`,
       reproFrequency: allOk ? `0/${validAttempts} defectos` : `${validAttempts}/${validAttempts} intentos con violaciones`,
       assertions,
-      evidence: { categoryProtectedCounts, libraryBypassBlockedAllCount, episodeLinksIntactCount, pinnedRecoveryIntactCount, freeLegitimatelyDeletedCount, protectedToFreeTransitionCount, sharedFileProtectedCount, runs: runEvidence },
+      attemptStats: { requestedAttempts: attempts, validAttempts, completedRuns: runEvidence.length },
+      evidence: {
+        categoryProtectedCounts,
+        publishedQueryVariantOkCount,
+        hotCacheTruncatedFailClosedOkCount,
+        libraryBypassBlockedAllCount,
+        episodeLinksIntactCount,
+        pinnedRecoveryIntactCount,
+        freeLegitimatelyDeletedCount,
+        protectedToFreeTransitionCount,
+        sharedFileProtectedCount,
+        runs: runEvidence,
+      },
     }));
   }
 
@@ -595,6 +909,7 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
     let concurrentRaceSerializedOkCount = 0;
     let preCommitCrashRecoveryOkCount = 0;
     let postCommitCrashRecoveryOkCount = 0;
+    let lateAssetSaveAfterDeleteRejectedOkCount = 0;
     const runEvidence = [];
 
     for (let i = 0; i < attempts; i += 1) {
@@ -943,6 +1258,99 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
           && ctrlGetR2.status === 200 && ctrlGetR2.sha256 === aControlUntouched.sha256,
         );
 
+        // -----------------------------------------------------------------
+        // Scenario 6 (R1.3): Late `asset.save` metadata re-introduction AFTER delete
+        //             + reverse order (rename first -> delete) + valid alias of existing file
+        // -----------------------------------------------------------------
+        const aLateMeta = await uploadOne('r13-late-meta-after-del');
+        const metaCopy = {
+          id: aLateMeta.id,
+          name: aLateMeta.name,
+          type: aLateMeta.type,
+          url: aLateMeta.url,
+          sizeBytes: aLateMeta.sizeBytes,
+          uploadedAt: aLateMeta.uploadedAt,
+          tags: aLateMeta.tags ?? [],
+        };
+        const r13DelFirst = await engine.request('/api/station/media-delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: aLateMeta.id }),
+        });
+        const r13LateAssetSave = await engine.request('/api/station/library', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'asset.save', asset: { ...metaCopy, name: 'Renombrado tardío post-baja' } }),
+        });
+
+        // Reverse order: normal rename via asset.save FIRST (200) -> media-delete AFTER (200)
+        const aMetaFirst = await uploadOne('r13-rename-first');
+        const r13RenameFirst = await engine.request('/api/station/library', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'asset.save',
+            asset: {
+              id: aMetaFirst.id,
+              name: 'Renombrado previo legítimo',
+              type: aMetaFirst.type,
+              url: aMetaFirst.url,
+              sizeBytes: aMetaFirst.sizeBytes,
+              uploadedAt: aMetaFirst.uploadedAt,
+              tags: ['editado'],
+            },
+          }),
+        });
+        const r13RenameFirstGet = await fetchMediaRaw(engine, aMetaFirst.url);
+        const r13DelAfterRename = await engine.request('/api/station/media-delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: aMetaFirst.id }),
+        });
+        const r13DelAfterRenameGet = await fetchMediaRaw(engine, aMetaFirst.url);
+
+        // Existing-file alias creation via asset.save MUST still succeed (200)
+        const aAliasBase = await uploadOne('r13-alias-existing');
+        const r13ValidAliasSave = await engine.request('/api/station/library', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'asset.save',
+            asset: {
+              id: `r13-valid-alias-${i}`,
+              name: 'Alias válido de archivo existente',
+              type: aAliasBase.type,
+              url: aAliasBase.url,
+              sizeBytes: aAliasBase.sizeBytes,
+              uploadedAt: aAliasBase.uploadedAt,
+              tags: ['alias'],
+            },
+          }),
+        });
+
+        // Restart engine to confirm NO `isMissing=true` ghost reappeared for aLateMeta
+        await engine.stop();
+        engine = await spawnIsolatedEngine({ dataDir: dirs.dataDir, keepDir: true, buildRoot });
+        const libAfterR13Restart = (await engine.request('/api/station/library')).json?.library;
+        const r13GhostEntryAfterRestart = libAfterR13Restart?.assets?.find((a) => a.id === aLateMeta.id) ?? null;
+        const r13MetaFirstAfterRestart = libAfterR13Restart?.assets?.find((a) => a.id === aMetaFirst.id) ?? null;
+        const r13AliasAfterRestart = libAfterR13Restart?.assets?.find((a) => a.id === `r13-valid-alias-${i}`) ?? null;
+        const lateAssetSaveAfterDeleteRejectedOk = Boolean(
+          r13DelFirst.status === 200
+          && r13LateAssetSave.status === 409
+          && r13LateAssetSave.json?.code === 'MEDIA_REFERENCE_NOT_FOUND'
+          && !r13GhostEntryAfterRestart
+          && r13RenameFirst.status === 200
+          && r13RenameFirstGet.status === 200
+          && r13RenameFirstGet.sha256 === aMetaFirst.sha256
+          && r13DelAfterRename.status === 200
+          && r13DelAfterRenameGet.status === 404
+          && !r13MetaFirstAfterRestart
+          && r13ValidAliasSave.status === 200
+          && r13AliasAfterRestart
+          && r13AliasAfterRestart.isMissing === false,
+        );
+
         validAttempts += 1;
         if (catFailStrictOk) catalogFailStrictOkCount += 1;
         if (physFailStrictOk) physicalFailAndSingleRetryOkCount += 1;
@@ -952,6 +1360,7 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         if (concurrentRaceSerializedOk) concurrentRaceSerializedOkCount += 1;
         if (preCommitOk) preCommitCrashRecoveryOkCount += 1;
         if (postCommitOk) postCommitCrashRecoveryOkCount += 1;
+        if (lateAssetSaveAfterDeleteRejectedOk) lateAssetSaveAfterDeleteRejectedOkCount += 1;
 
         runEvidence.push({
           attempt: i + 1,
@@ -1010,6 +1419,17 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
             residualTxR1,
             residualTxR2,
             controlUntouchedOk: ctrlGetR2.status === 200 && ctrlGetR2.sha256 === aControlUntouched.sha256,
+          },
+          lateAssetSaveAfterDelete: {
+            deleteFirstStatus: r13DelFirst.status,
+            lateAssetSaveStatus: r13LateAssetSave.status,
+            lateAssetSaveCode: r13LateAssetSave.json?.code ?? null,
+            ghostReappearedAfterRestart: Boolean(r13GhostEntryAfterRestart),
+            ghostIsMissingAfterRestart: r13GhostEntryAfterRestart?.isMissing ?? null,
+            renameFirstStatus: r13RenameFirst.status,
+            deleteAfterRenameStatus: r13DelAfterRename.status,
+            validAliasSaveStatus: r13ValidAliasSave.status,
+            ok: lateAssetSaveAfterDeleteRejectedOk,
           },
         });
       } finally {
@@ -1086,6 +1506,14 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         status: sufficientAttempts && postCommitCrashRecoveryOkCount === attempts ? 'PASS' : 'FAIL',
         level: 'integration-crash-recovery',
       }),
+      makeAssertion({
+        id: 'H02.2-A9-LATE-ASSET-SAVE-AFTER-DELETE-REJECTED',
+        description: 'Guardado tardío de metadatos (asset.save) tras baja rechaza con 409 MEDIA_REFERENCE_NOT_FOUND sin entrada fantasma isMissing=true tras reinicio, preservando edición normal, orden inverso y alias válido',
+        expected: `${attempts}/${attempts}`,
+        actual: `${lateAssetSaveAfterDeleteRejectedOkCount}/${validAttempts}`,
+        status: sufficientAttempts && lateAssetSaveAfterDeleteRejectedOkCount === attempts ? 'PASS' : 'FAIL',
+        level: 'integration-concurrency',
+      }),
     ];
 
     const failedIds = assertions.filter((a) => a.status !== 'PASS').map((a) => a.id);
@@ -1093,23 +1521,24 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
 
     results.push(buildCaseRecord({
       caseId: 'V-H02.2',
-      title: 'Coherencia transaccional ante fallos (catálogo/disco), concurrencia determinista e interrupciones pre/post-commit',
+      title: 'Coherencia transaccional ante fallos (catálogo/disco), concurrencia determinista, asset.save tardío e interrupciones pre/post-commit',
       testLevel: 'integración HTTP + Graphics Engine real + fallos POSIX + fronteras deterministas de reinicio',
-      scopeBoundary: 'Induce fallos y fronteras de interrupción exclusivamente sobre datos sintéticos en directorios temporales privados; verifica que cada fallo se activa efectivamente.',
+      scopeBoundary: 'Induce fallos y fronteras de interrupción exclusivamente sobre datos sintéticos en directorios temporales privados; verifica que cada fallo se activa efectivamente y cubre reintroducción tardía de metadatos asset.save.',
       precondition: 'Recursos sintéticos validados + recurso de control intacto en motor aislado.',
-      stimulus: '1) Fallo de catálogo 503 + reinicio + reintento; 2) Fallo físico + reintento único; 3) Referencia primero vs baja primero (borrador y episodio) + carrera simultánea + control no interferencia; 4) Interrupción pre-commit y post-commit + doble reinicio.',
-      expected: 'Cero pérdidas irreversibles, cero referencias colgantes, serialización coherente y recuperación idempotente en 1.º y 2.º reinicio.',
+      stimulus: '1) Fallo de catálogo 503 + reinicio + reintento; 2) Fallo físico + reintento único; 3) Referencia primero vs baja primero (borrador y episodio) + carrera simultánea + control no interferencia; 4) Interrupción pre-commit y post-commit + doble reinicio; 5) asset.save tardío post-baja y orden inverso.',
+      expected: 'Cero pérdidas irreversibles, cero referencias colgantes ni fantasmas isMissing=true, serialización coherente y recuperación idempotente en 1.º y 2.º reinicio.',
       observed: allOk
-        ? `Propiedad verificada en ${validAttempts}/${attempts} intentos: todos los fallos inyectados activados y recuperados coherentemente, concurrencia determinista y carrera simultánea serializadas sin referencias colgantes, y recuperación pre/post-commit idempotente en doble reinicio.`
+        ? `Propiedad verificada en ${validAttempts}/${attempts} intentos: todos los fallos inyectados activados y recuperados coherentemente, concurrencia determinista, asset.save tardío rechazado (409) y recuperación pre/post-commit idempotente en doble reinicio.`
         : `Incumplimientos en ${validAttempts}/${attempts} intentos: fallaron ${failedIds.length} aserciones (${failedIds.join(', ')}).`,
       harnessStatus: sufficientAttempts ? HARNESS_STATUS.PASS : HARNESS_STATUS.FAIL,
       executionStatus: EXECUTION_STATUS.EXECUTED,
       productResult: allOk ? PRODUCT_RESULT.PROPERTY_VERIFIED : PRODUCT_RESULT.DEFECT_REPRODUCED,
       productStatusReason: allOk
-        ? 'Coherencia transaccional, concurrencia determinista y recuperación pre/post-commit verificadas al 100%.'
+        ? 'Coherencia transaccional, concurrencia determinista, bloqueo asset.save tardío y recuperación pre/post-commit verificados al 100%.'
         : `Violaciones detectadas: ${failedIds.join(', ')}.`,
       reproFrequency: allOk ? `0/${validAttempts} defectos` : `${validAttempts}/${validAttempts} intentos con violaciones`,
       assertions,
+      attemptStats: { requestedAttempts: attempts, validAttempts, completedRuns: runEvidence.length },
       evidence: { runs: runEvidence },
     }));
   }
