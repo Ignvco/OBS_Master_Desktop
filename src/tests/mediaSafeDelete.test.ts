@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -1224,4 +1225,404 @@ test('R1.4 unitario: contrato independiente OM16B1 rechaza attempts<3, aserción
   const emptyStrict = summarizeRunResults({ allCases: [], obsControlsReport: makeValidObs(), strictMode: true });
   assert.equal(emptyStrict.phaseVerdicts.OM16B1.approved, false);
   assert.equal(emptyStrict.exitCode, EXIT_CODES.STRICT_INCOMPLETE_EVIDENCE);
+});
+
+// =============================================================================
+// 5. OM-16B.1-R2 REGRESSION TESTS (R2.1, R2.2, R2.3, R2.4)
+// =============================================================================
+
+test('R2.1 HTTP integración: divergencia válida station.json memoria vs disco protege ambas versiones (409) sin recargar al aire ni alterar disco, y conserva baja libre coherente', async () => {
+  const imgA = await uploadTestPng('r21-http-published');
+  const filePathA = join(dataDir, 'media', imgA.filename);
+  const stationPath = join(dataDir, 'station.json');
+
+  // Ensure station.json exists on disk WITHOUT imgA, then capture its valid bytes
+  const preStateRes = await fetch(`${base}/api/station/state`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      draftComponents: {
+        banner: { ...TEMPLATE, layers: [] },
+      },
+    }),
+  });
+  assert.equal(preStateRes.status, 200);
+  const olderStationBytes = readFileSync(stationPath);
+
+  // Attach imgA to banner draft and publish
+  const linkRes = await fetch(`${base}/api/station/state`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      draftComponents: {
+        banner: {
+          ...TEMPLATE,
+          layers: [{ id: 'l-r21', kind: 'image', name: 'R21Pub', x: 0, y: 0, width: 100, height: 100, rotation: 0, opacity: 1, zIndex: 2, assetUrl: imgA.asset.url }],
+        },
+      },
+    }),
+  });
+  assert.equal(linkRes.status, 200);
+
+  const pubRes = await fetch(`${base}/api/station/publications`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'publish', id: 'banner', confirm: 'PUBLICAR' }),
+  });
+  assert.equal(pubRes.status, 200);
+  const newerStationBytes = readFileSync(stationPath);
+
+  // Verify active GET state and GET media 200 before inducing divergence
+  const preActive = (await (await fetch(`${base}/api/station/state`)).json()).state;
+  assert.equal(preActive.components.banner.layers[0].assetUrl, imgA.asset.url);
+  assert.equal((await fetch(`${base}${imgA.asset.url}`)).status, 200);
+
+  // Forward divergence: restore ONLY older valid station.json on disk while engine is live
+  writeFileSync(stationPath, olderStationBytes);
+  try {
+    const delMedia = await fetch(`${base}/api/station/media-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: imgA.asset.id }),
+    });
+    assert.equal(delMedia.status, 409);
+    assert.equal((await delMedia.json()).code, 'MEDIA_IN_USE_PUBLISHED');
+
+    const delLib = await fetch(`${base}/api/station/library`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'asset.delete', id: imgA.asset.id }),
+    });
+    assert.equal(delLib.status, 409);
+    assert.equal((await delLib.json()).code, 'MEDIA_IN_USE_PUBLISHED');
+
+    // Active state BEFORE restart must still have imgA published (never silently reloaded older disk version!)
+    const activeAfter = (await (await fetch(`${base}/api/station/state`)).json()).state;
+    assert.equal(activeAfter.components.banner.layers[0].assetUrl, imgA.asset.url);
+    const getAfter = await fetch(`${base}${imgA.asset.url}`);
+    assert.equal(getAfter.status, 200);
+    assert.equal(sha256(Buffer.from(await getAfter.arrayBuffer())), imgA.hash);
+    assert.equal(existsSync(filePathA), true);
+    assert.equal(Buffer.compare(readFileSync(stationPath), olderStationBytes), 0, 'station.json en disco no debe alterarse');
+  } finally {
+    writeFileSync(stationPath, newerStationBytes);
+  }
+
+  // Inverse divergence: clear imgA from memory/disk via PATCH + publish, then put newerStationBytes back ONLY on disk
+  const clearDraft = await fetch(`${base}/api/station/state`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ draftComponents: { banner: { ...TEMPLATE, layers: [] } } }),
+  });
+  assert.equal(clearDraft.status, 200);
+  const pubClear = await fetch(`${base}/api/station/publications`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'publish', id: 'banner', confirm: 'PUBLICAR' }),
+  });
+  assert.equal(pubClear.status, 200);
+  const cleanStationBytes = readFileSync(stationPath);
+
+  writeFileSync(stationPath, newerStationBytes);
+  try {
+    const invMedia = await fetch(`${base}/api/station/media-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: imgA.asset.id }),
+    });
+    assert.equal(invMedia.status, 409);
+
+    const invLib = await fetch(`${base}/api/station/library`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'asset.delete', id: imgA.asset.id }),
+    });
+    assert.equal(invLib.status, 409);
+    assert.equal(existsSync(filePathA), true);
+  } finally {
+    writeFileSync(stationPath, cleanStationBytes);
+  }
+
+  // Coherent free resource control: once memory and disk match cleanly and A is unreferenced, delete succeeds (200 -> 404)
+  const delFree = await fetch(`${base}/api/station/media-delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: imgA.asset.id }),
+  });
+  assert.equal(delFree.status, 200);
+  assert.equal((await fetch(`${base}${imgA.asset.url}`)).status, 404);
+});
+
+test('R2.2 HTTP integración: confirmar baja sobre el catálogo validado en disco conserva el nuevo nombre de B en ambas rutas y bloquea si aparece nueva referencia a A', async () => {
+  const libPath = join(dataDir, 'library.json');
+  const { isLibrary } = await import('../utils/libraryCatalog.ts');
+
+  // Part 1: media-delete commits on validated disk catalog -> preserves B's external disk rename + episode link
+  const imgA = await uploadTestPng('r22-http-a1');
+  const imgB = await uploadTestPng('r22-http-b1');
+  const epB = makeEpisode('ep-r22-b1', {
+    title: 'Episodio R2.2 B1',
+    assetIds: [imgB.asset.id],
+  });
+  assert.equal((await fetch(`${base}/api/station/library`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'episode.save', episode: epB }),
+  })).status, 200);
+  // Warm cache
+  assert.equal((await fetch(`${base}/api/station/library`)).status, 200);
+
+  const diskLib1 = JSON.parse(readFileSync(libPath, 'utf8'));
+  const renamedB1 = 'Nombre-nuevo-en-disco-B1';
+  diskLib1.assets = diskLib1.assets.map((entry: MediaAsset) => (entry.id === imgB.asset.id ? { ...entry, name: renamedB1 } : entry));
+  assert.equal(isLibrary(diskLib1), true, 'library.json editado debe ser aceptado por isLibrary');
+  writeFileSync(libPath, JSON.stringify(diskLib1, null, 2), 'utf8');
+
+  const delA1 = await fetch(`${base}/api/station/media-delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: imgA.asset.id }),
+  });
+  assert.equal(delA1.status, 200);
+  const libAfter1 = (await delA1.json()).library as LibraryCatalog;
+  assert.equal(libAfter1.assets.some(a => a.id === imgA.asset.id), false);
+  assert.equal(libAfter1.assets.find(a => a.id === imgB.asset.id)?.name, renamedB1);
+  assert.equal(libAfter1.episodes.find(e => e.id === epB.id)?.assetIds?.includes(imgB.asset.id), true);
+
+  // Confirm disk itself persisted B's new name (simulating restart)
+  resetLibraryCache();
+  const libRestart1 = (await (await fetch(`${base}/api/station/library`)).json()).library as LibraryCatalog;
+  assert.equal(libRestart1.assets.find(a => a.id === imgB.asset.id)?.name, renamedB1);
+
+  // Part 2: POST /api/station/library (asset.delete) also commits on validated disk catalog
+  const imgC = await uploadTestPng('r22-http-c2');
+  const imgD = await uploadTestPng('r22-http-d2');
+  assert.equal((await fetch(`${base}/api/station/library`)).status, 200);
+  const diskLib2 = JSON.parse(readFileSync(libPath, 'utf8'));
+  const renamedD2 = 'Nombre-nuevo-en-disco-D2';
+  diskLib2.assets = diskLib2.assets.map((entry: MediaAsset) => (entry.id === imgD.asset.id ? { ...entry, name: renamedD2 } : entry));
+  assert.equal(isLibrary(diskLib2), true);
+  writeFileSync(libPath, JSON.stringify(diskLib2, null, 2), 'utf8');
+
+  const delC2 = await fetch(`${base}/api/station/library`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'asset.delete', id: imgC.asset.id }),
+  });
+  assert.equal(delC2.status, 200);
+  const libAfter2 = (await delC2.json()).library as LibraryCatalog;
+  assert.equal(libAfter2.assets.some(a => a.id === imgC.asset.id), false);
+  assert.equal(libAfter2.assets.find(a => a.id === imgD.asset.id)?.name, renamedD2);
+
+  // Part 3: New reference to E added on disk library.json blocks BOTH routes (409) without clobbering disk
+  const imgE = await uploadTestPng('r22-http-e3');
+  assert.equal((await fetch(`${base}/api/station/library`)).status, 200);
+  const diskLib3 = JSON.parse(readFileSync(libPath, 'utf8'));
+  const renamedD3 = 'Nombre-D-con-ref-E';
+  diskLib3.assets = diskLib3.assets.map((entry: MediaAsset) => (entry.id === imgD.asset.id ? { ...entry, name: renamedD3 } : entry));
+  diskLib3.episodes = diskLib3.episodes.map((e: EpisodeData) => (e.id === epB.id ? { ...e, assetIds: [imgB.asset.id, imgE.asset.id] } : e));
+  assert.equal(isLibrary(diskLib3), true);
+  writeFileSync(libPath, JSON.stringify(diskLib3, null, 2), 'utf8');
+
+  const blockEMedia = await fetch(`${base}/api/station/media-delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: imgE.asset.id }),
+  });
+  assert.equal(blockEMedia.status, 409);
+  const blockELib = await fetch(`${base}/api/station/library`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'asset.delete', id: imgE.asset.id }),
+  });
+  assert.equal(blockELib.status, 409);
+
+  const diskLib3After = JSON.parse(readFileSync(libPath, 'utf8')) as LibraryCatalog;
+  assert.equal(diskLib3After.assets.some(a => a.id === imgE.asset.id), true);
+  assert.equal(diskLib3After.assets.find(a => a.id === imgD.asset.id)?.name, renamedD3);
+  assert.equal(diskLib3After.episodes.find(e => e.id === epB.id)?.assetIds?.includes(imgE.asset.id), true);
+  assert.equal((await fetch(`${base}${imgE.asset.url}`)).status, 200);
+});
+
+test('R2.3 HTTP integración: studio-presets.json apartado temporalmente en sesión activa devuelve 409 MEDIA_DELETE_STATE_UNKNOWN en ambas rutas, y borrar el último preset legítimamente permite la baja', async () => {
+  const presetsPath = join(dataDir, 'studio-presets.json');
+  const presetsAside = join(dataDir, 'studio-presets.json.r23-aside');
+  const imgP = await uploadTestPng('r23-http-preset');
+  const presetId = 'preset_r23_http_1';
+
+  // Remove any pre-existing presets from earlier tests via API so presetId is the ONLY preset
+  const existingPresets = (await (await fetch(`${base}/api/station/studio-presets`)).json()).presets as StudioPreset[];
+  for (const p of existingPresets) {
+    assert.equal((await fetch(`${base}/api/station/studio-presets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'delete', id: p.id }),
+    })).status, 200);
+  }
+
+  // Save composition preset referencing imgP
+  const saveRes = await fetch(`${base}/api/station/studio-presets`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action: 'save',
+      preset: {
+        id: presetId,
+        name: 'Composición R2.3',
+        kind: 'composition',
+        createdAt: new Date().toISOString(),
+        sourceType: 'banner',
+        composition: {
+          content: TEMPLATE.content,
+          font: TEMPLATE.font,
+          geometry: TEMPLATE.geometry,
+          animation: TEMPLATE.animation,
+          layerOverrides: {},
+          layers: [{ id: 'l-r23-http', kind: 'image', name: 'PImg', x: 0, y: 0, width: 100, height: 100, rotation: 0, opacity: 1, zIndex: 2, assetUrl: imgP.asset.url }],
+        },
+      },
+    }),
+  });
+  assert.equal(saveRes.status, 200);
+
+  // Confirm initially blocked (409)
+  assert.equal((await fetch(`${base}/api/station/media-delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: imgP.asset.id }),
+  })).status, 409);
+
+  // Move studio-presets.json aside within the same session -> BOTH routes MUST fail closed 409 MEDIA_DELETE_STATE_UNKNOWN
+  renameSync(presetsPath, presetsAside);
+  try {
+    const delMedia = await fetch(`${base}/api/station/media-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: imgP.asset.id }),
+    });
+    assert.equal(delMedia.status, 409);
+    assert.equal((await delMedia.json()).code, 'MEDIA_DELETE_STATE_UNKNOWN');
+
+    const delLib = await fetch(`${base}/api/station/library`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'asset.delete', id: imgP.asset.id }),
+    });
+    assert.equal(delLib.status, 409);
+    assert.equal((await delLib.json()).code, 'MEDIA_DELETE_STATE_UNKNOWN');
+  } finally {
+    renameSync(presetsAside, presetsPath);
+  }
+
+  // Verify entry, preset association, and SHA-256 intact after restoring
+  const getImg = await fetch(`${base}${imgP.asset.url}`);
+  assert.equal(getImg.status, 200);
+  assert.equal(sha256(Buffer.from(await getImg.arrayBuffer())), imgP.hash);
+
+  // Legitimately delete the last preset -> studio-presets.json exists with `[]` -> deleting imgP succeeds (200 -> 404)
+  const delPreset = await fetch(`${base}/api/station/studio-presets`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'delete', id: presetId }),
+  });
+  assert.equal(delPreset.status, 200);
+
+  const delNowFree = await fetch(`${base}/api/station/media-delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: imgP.asset.id }),
+  });
+  assert.equal(delNowFree.status, 200);
+  assert.equal((await fetch(`${base}${imgP.asset.url}`)).status, 404);
+});
+
+test('R2.4 unitario: evaluador OM16B1 contrasta evidence.runs frente a attemptStats, rechaza [1,2], [1,1,3], runs ausentes e inválidos con exit 3, y aprueba 3 o 4 intentos coherentes con las 28 aserciones', async () => {
+  const statusModel: any = await import('../../tests-lab/om16a2/lib/statusModel.mjs');
+  const { OM16B1_PHASE_CONTRACT, buildCaseRecord, makeAssertion, summarizeRunResults, HARNESS_STATUS, PRODUCT_RESULT, EXIT_CODES } = statusModel;
+
+  // Verify all 28 assertions (25 previous + 3 new R2) are present in the independent static contract
+  const h021Req: string[] = OM16B1_PHASE_CONTRACT.requiredCaseAssertions['V-H02.1'];
+  const h022Req: string[] = OM16B1_PHASE_CONTRACT.requiredCaseAssertions['V-H02.2'];
+  assert.equal(h021Req.length, 18);
+  assert.equal(h022Req.length, 10);
+  assert.equal(h021Req.includes('H02.1-STATION-MEMORY-DISK-DIVERGENCE-SAFE'), true);
+  assert.equal(h021Req.includes('H02.1-PRESETS-FILE-DISAPPEARED-FAIL-CLOSED'), true);
+  assert.equal(h022Req.includes('H02.2-A10-COMMIT-ON-VALIDATED-DISK-CATALOG'), true);
+
+  const makeValidObs = () => ({
+    allControlsPassed: true,
+    controls: OM16B1_PHASE_CONTRACT.requiredObsControlIds.map((id: string) => ({ id, passed: true })),
+  });
+
+  const makeCases = (attempts = 3) => OM16B1_PHASE_CONTRACT.expectedCaseIds.map((caseId: string) => buildCaseRecord({
+    caseId,
+    title: caseId,
+    testLevel: 'integration',
+    scopeBoundary: 'test',
+    precondition: 'pre',
+    stimulus: 'stim',
+    expected: 'exp',
+    observed: 'obs',
+    harnessStatus: HARNESS_STATUS.PASS,
+    productResult: PRODUCT_RESULT.PROPERTY_VERIFIED,
+    productStatusReason: 'ok',
+    reproFrequency: `0/${attempts}`,
+    attemptStats: { requestedAttempts: attempts, validAttempts: attempts, completedRuns: attempts },
+    assertions: OM16B1_PHASE_CONTRACT.requiredCaseAssertions[caseId].map((id: string) => makeAssertion({
+      id,
+      description: id,
+      expected: `${attempts}/${attempts}`,
+      actual: `${attempts}/${attempts}`,
+      status: 'PASS',
+    })),
+    evidence: { runs: Array.from({ length: attempts }, (_, idx) => ({ attempt: idx + 1 })) },
+  }));
+
+  // 1. Keep attemptStats=3, mutate V-H02.1 evidence.runs to [1, 2] -> INCOMPLETE_EVIDENCE & exit 3
+  const runs12 = makeCases(3);
+  runs12[0].evidence.runs = [{ attempt: 1 }, { attempt: 2 }];
+  const s12 = summarizeRunResults({ allCases: runs12, obsControlsReport: makeValidObs(), strictMode: true });
+  assert.equal(s12.phaseVerdicts.OM16B1.approved, false);
+  assert.equal(s12.phaseVerdicts.OM16B1.status, 'INCOMPLETE_EVIDENCE');
+  assert.equal(s12.exitCode, EXIT_CODES.STRICT_INCOMPLETE_EVIDENCE);
+
+  // 2. Keep attemptStats=3, mutate V-H02.1 evidence.runs to [1, 1, 3] (duplicate attempt ID) -> INCOMPLETE_EVIDENCE & exit 3
+  const runs113 = makeCases(3);
+  runs113[0].evidence.runs = [{ attempt: 1 }, { attempt: 1 }, { attempt: 3 }];
+  const s113 = summarizeRunResults({ allCases: runs113, obsControlsReport: makeValidObs(), strictMode: true });
+  assert.equal(s113.phaseVerdicts.OM16B1.approved, false);
+  assert.equal(s113.phaseVerdicts.OM16B1.status, 'INCOMPLETE_EVIDENCE');
+  assert.equal(s113.exitCode, EXIT_CODES.STRICT_INCOMPLETE_EVIDENCE);
+
+  // 3. Same check on V-H02.2 (missing evidence.runs, duplicate [1, 1, 3], invalid attempt ID) -> INCOMPLETE_EVIDENCE & exit 3
+  const h22MissingRuns = makeCases(3);
+  delete h22MissingRuns[1].evidence.runs;
+  const s22Miss = summarizeRunResults({ allCases: h22MissingRuns, obsControlsReport: makeValidObs(), strictMode: true });
+  assert.equal(s22Miss.phaseVerdicts.OM16B1.approved, false);
+  assert.equal(s22Miss.phaseVerdicts.OM16B1.status, 'INCOMPLETE_EVIDENCE');
+  assert.equal(s22Miss.exitCode, EXIT_CODES.STRICT_INCOMPLETE_EVIDENCE);
+
+  const h22InvalidId = makeCases(3);
+  h22InvalidId[1].evidence.runs = [{ attempt: 1 }, { attempt: 0 }, { attempt: 3 }];
+  const s22Inv = summarizeRunResults({ allCases: h22InvalidId, obsControlsReport: makeValidObs(), strictMode: true });
+  assert.equal(s22Inv.phaseVerdicts.OM16B1.approved, false);
+  assert.equal(s22Inv.phaseVerdicts.OM16B1.status, 'INCOMPLETE_EVIDENCE');
+  assert.equal(s22Inv.exitCode, EXIT_CODES.STRICT_INCOMPLETE_EVIDENCE);
+
+  // 4. Coherent 3 attempts and 4 attempts -> APPROVED & exit 0
+  const s3 = summarizeRunResults({ allCases: makeCases(3), obsControlsReport: makeValidObs(), strictMode: true });
+  assert.equal(s3.phaseVerdicts.OM16B1.approved, true);
+  assert.equal(s3.phaseVerdicts.OM16B1.status, 'APPROVED');
+  assert.equal(s3.phaseVerdicts.OM16B1.mandatoryAssertionsPassed, 28);
+  assert.equal(s3.exitCode, EXIT_CODES.OK);
+
+  const s4 = summarizeRunResults({ allCases: makeCases(4), obsControlsReport: makeValidObs(), strictMode: true });
+  assert.equal(s4.phaseVerdicts.OM16B1.approved, true);
+  assert.equal(s4.phaseVerdicts.OM16B1.status, 'APPROVED');
+  assert.equal(s4.exitCode, EXIT_CODES.OK);
+
+  // 5. Quick diagnostic mode with tampered runs still exits 0 technically while keeping OM16B1 approved=false
+  const sQuick = summarizeRunResults({ allCases: runs113, obsControlsReport: makeValidObs(), strictMode: false });
+  assert.equal(sQuick.exitCode, EXIT_CODES.OK);
+  assert.equal(sQuick.phaseVerdicts.OM16B1.approved, false);
 });

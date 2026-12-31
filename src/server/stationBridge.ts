@@ -10,7 +10,14 @@ import { resolve } from 'node:path';
 import { DATA_DIRECTORY } from './runtimePaths.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isEpisode, isLibrary, isMediaAsset, upsertEpisode, STATION_BYTES, RESTORE_BYTES, restoreSizeError } from '../utils/libraryCatalog.ts';
-import { readLibrary, readLibraryFreshFromDisk, libraryWithStatus, mutateLibrary, resetLibraryCache } from './libraryStore.ts';
+import {
+  readLibrary,
+  readLibraryFreshFromDisk,
+  getCachedLibrarySnapshot,
+  libraryWithStatus,
+  mutateLibrary,
+  resetLibraryCache,
+} from './libraryStore.ts';
 import {
   deleteMediaFile,
   serveMedia,
@@ -33,7 +40,12 @@ import {
   restoreBackup,
   type RecoveryStartupResult,
 } from './recovery.ts';
-import { readStudioPresets, mutateStudioPresets } from './studioPresetsStore.ts';
+import {
+  readStudioPresets,
+  readStudioPresetsForDeleteCheck,
+  mutateStudioPresets,
+  resetStudioPresetsTracking,
+} from './studioPresetsStore.ts';
 import { validStudioPreset } from '../utils/studioPresets.ts';
 import {
   applyPublication,
@@ -396,6 +408,7 @@ export function resetStationCache(): void {
   lastPersistenceError = null;
   obsVisibilityConfirmedMonoMs = null;
   obsVisibilityRuntime = createInitialObsVisibilityState('cache_reset');
+  resetStudioPresetsTracking(DATA_DIRECTORY);
 }
 
 export function getBridgeDiagnostics() {
@@ -531,11 +544,11 @@ function load(): StationDocument | null {
 
 /**
  * Verifies authoritative `station.json` directly from disk (bypassing warm cache).
- * Used exclusively inside serialized destructive media deletion checks (OM-16B.1-R1.2) so
- * truncated, corrupt, or unexpectedly missing persisted station state always fails closed
- * without modifying disk files or adding disk I/O to normal editor events.
+ * Used exclusively inside serialized destructive media deletion checks (OM-16B.1-R1.2 / R2.1) so
+ * truncated, corrupt, diverged, or unexpectedly missing persisted station state always fails closed
+ * without modifying disk files, reloading stale state to air, or adding disk I/O to normal editor events.
  */
-function loadStationFreshFromDisk(): StationDocument | null {
+function loadStationFreshFromDisk(): { document: StationDocument | null; migratedFrom: number | null } {
   if (recoveryLockState.blocked) {
     throw new PersistenceError(
       'RECOVERY_LOCKED',
@@ -552,7 +565,7 @@ function loadStationFreshFromDisk(): StationDocument | null {
         500,
       );
     }
-    return null;
+    return { document: null, migratedFrom: null };
   }
   let rawText: string;
   try {
@@ -570,9 +583,128 @@ function loadStationFreshFromDisk(): StationDocument | null {
       500,
     );
   }
-  const { document } = validateAndMigrateStation(parsed);
+  const { document, migratedFrom } = validateAndMigrateStation(parsed);
   stationPersistedOnDisk = true;
-  return document;
+  return { document, migratedFrom };
+}
+
+/**
+ * Verifies that active in-memory `station.json` state matches the validated on-disk `station.json`
+ * snapshot without ever mutating `cached` or reloading an older snapshot to air (OM-16B.1-R2.1).
+ */
+function areStationDocsCoherent(
+  memoryStation: StationDocument | null,
+  diskStation: StationDocument | null,
+  diskMigratedFrom: number | null,
+): boolean {
+  if (!memoryStation) return true;
+  if (!diskStation) return false;
+  const memMeta = memoryStation._persistence;
+  const diskMeta = diskStation._persistence;
+  if (!memMeta || !diskMeta) return false;
+  if (legacyMigrationPending && diskMigratedFrom === 1) {
+    return typeof memMeta.checksum === 'string' && memMeta.checksum === diskMeta.checksum;
+  }
+  return (
+    memMeta.epoch === diskMeta.epoch
+    && memMeta.revision === diskMeta.revision
+    && memMeta.checksum === diskMeta.checksum
+  );
+}
+
+/**
+ * Unified fail-closed authoritative validation for both `POST /api/station/media-delete`
+ * and `POST /api/station/library` (`action: 'asset.delete'`) inside `writeQueue` (OM-16B.1-R2.1/R2.2/R2.3):
+ * - Reads validated disk snapshots of `library.json`, `station.json`, and `studio-presets.json`.
+ * - Protects active & recoverable references across BOTH in-memory and on-disk versions.
+ * - Fails closed (409) when memory/disk station states diverge or a previously known presets file disappeared,
+ *   without altering disk files, physical media, active state, or OBS visibility.
+ * - Returns the validated `diskLibrary` so commit writes NEVER overwrite valid disk updates with stale cache.
+ */
+function prepareAuthoritativeDelete(assetId: string) {
+  let diskLibrary: ReturnType<typeof readLibraryFreshFromDisk>;
+  let memoryLibrary: ReturnType<typeof getCachedLibrarySnapshot>;
+  let diskStation: StationDocument | null;
+  let diskMigratedFrom: number | null;
+  let memoryStation: StationDocument | null;
+  let currentPresets: ReturnType<typeof readStudioPresetsForDeleteCheck>;
+  try {
+    diskLibrary = readLibraryFreshFromDisk();
+    memoryLibrary = getCachedLibrarySnapshot();
+    const freshStation = loadStationFreshFromDisk();
+    diskStation = freshStation.document;
+    diskMigratedFrom = freshStation.migratedFrom;
+    memoryStation = cached;
+    currentPresets = readStudioPresetsForDeleteCheck();
+  } catch {
+    throw new PersistenceError(
+      'MEDIA_DELETE_STATE_UNKNOWN',
+      'No se puede verificar si el recurso está en uso porque el estado de la estación, catálogo o estilos no es legible.',
+      409,
+    );
+  }
+
+  const diskAsset = diskLibrary.assets.find(a => a.id === assetId) ?? null;
+  const memoryAsset = memoryLibrary?.assets.find(a => a.id === assetId) ?? null;
+
+  // Protect active & recoverable references across BOTH memory and disk snapshots (memory first so
+  // an actively published in-memory asset keeps returning 409 MEDIA_IN_USE_PUBLISHED even if disk rolled back).
+  const candidateAsset = diskAsset ?? memoryAsset;
+  if (candidateAsset) {
+    if (memoryStation) {
+      assertAssetDeletable(candidateAsset, {
+        station: memoryStation,
+        library: diskLibrary,
+        studioPresets: currentPresets,
+      });
+    }
+    if (diskStation) {
+      assertAssetDeletable(candidateAsset, {
+        station: diskStation,
+        library: diskLibrary,
+        studioPresets: currentPresets,
+      });
+    }
+    if (!memoryStation && !diskStation) {
+      assertAssetDeletable(candidateAsset, {
+        station: null,
+        library: diskLibrary,
+        studioPresets: currentPresets,
+      });
+    }
+    if (memoryLibrary) {
+      assertAssetDeletable(candidateAsset, {
+        station: memoryStation ?? diskStation,
+        library: memoryLibrary,
+        studioPresets: currentPresets,
+      });
+    }
+  }
+
+  if (!diskAsset && memoryAsset) {
+    throw new PersistenceError(
+      'MEDIA_DELETE_STATE_UNKNOWN',
+      'El catálogo en memoria difiere de library.json en disco para este recurso; operación destructiva bloqueada sin sobrescribir datos.',
+      409,
+    );
+  }
+
+  if (!areStationDocsCoherent(memoryStation, diskStation, diskMigratedFrom)) {
+    throw new PersistenceError(
+      'MEDIA_DELETE_STATE_UNKNOWN',
+      'El estado activo de la estación en memoria difiere de station.json en disco; operación destructiva bloqueada sin alterar datos ni el estado al aire.',
+      409,
+    );
+  }
+
+  return {
+    diskAsset,
+    diskLibrary,
+    memoryLibrary,
+    diskStation,
+    memoryStation,
+    currentPresets,
+  };
 }
 
 async function save(
@@ -631,6 +763,7 @@ export function reloadStateAfterRestore() {
   recoveryLockState = { blocked: false, action: 'none' };
   obsVisibilityConfirmedMonoMs = null;
   obsVisibilityRuntime = createInitialObsVisibilityState('backup_restored');
+  resetStudioPresetsTracking(DATA_DIRECTORY);
   let state: StationDocument | null = null;
   try {
     state = load();
@@ -1144,33 +1277,15 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
             return;
           }
           try {
-            // OM-16B.1-R1 (H02.1 + R1.2): Prevent POST /api/station/library { action: 'asset.delete' } from bypassing
-            // server-side reference protection or proceeding with stale cache over corrupt/truncated disk files.
+            // OM-16B.1-R2 (H02.1 + R1.2 + R2.1 + R2.2 + R2.3): Enforce unified fail-closed validation across
+            // both memory & disk snapshots and commit directly on the validated `diskLibrary` base.
             if (action && typeof action === 'object' && action.action === 'asset.delete') {
               if (typeof action.id !== 'string') throw new Error('Identificador inválido.');
-              let currentLibrary: ReturnType<typeof readLibraryFreshFromDisk>;
-              let currentStation: StationDocument | null;
-              let currentPresets: ReturnType<typeof readStudioPresets>;
-              try {
-                currentLibrary = readLibraryFreshFromDisk();
-                currentStation = loadStationFreshFromDisk();
-                currentPresets = readStudioPresets();
-              } catch {
-                throw new PersistenceError(
-                  'MEDIA_DELETE_STATE_UNKNOWN',
-                  'No se puede verificar si el recurso está en uso porque el estado de la estación, catálogo o estilos no es legible.',
-                  409,
-                );
-              }
-              const targetAsset = currentLibrary.assets.find(a => a.id === action.id);
-              if (targetAsset) {
-                assertAssetDeletable(targetAsset, {
-                  station: currentStation,
-                  library: currentLibrary,
-                  studioPresets: currentPresets,
-                });
-              }
-            } else if (action && typeof action === 'object' && action.action === 'asset.save' && isMediaAsset(action.asset)) {
+              const ctx = prepareAuthoritativeDelete(action.id);
+              json(res, 200, { library: mutateLibrary(action, ctx.diskLibrary) });
+              return;
+            }
+            if (action && typeof action === 'object' && action.action === 'asset.save' && isMediaAsset(action.asset)) {
               // OM-16B.1-R1 (R1.3): Reject late metadata save re-introducing a deleted/absent local media asset.
               validateAssetSave({
                 asset: action.asset,
@@ -1261,32 +1376,17 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
           try {
             const { id } = JSON.parse(body);
             if (typeof id !== 'string') throw new Error('Recurso inválido');
-            let currentLibrary: ReturnType<typeof readLibraryFreshFromDisk>;
-            let currentStation: StationDocument | null;
-            let currentPresets: ReturnType<typeof readStudioPresets>;
-            try {
-              // OM-16B.1-R1 (R1.2): Verify ALL persisted sources directly from disk inside the serialized
-              // section BEFORE any destructive action so truncated/unreadable files fail closed (409)
-              // even when in-memory caches are warm.
-              currentLibrary = readLibraryFreshFromDisk();
-              currentStation = loadStationFreshFromDisk();
-              currentPresets = readStudioPresets();
-            } catch {
-              json(res, 409, {
-                error: 'No se puede verificar si el recurso está en uso porque el estado de la estación, catálogo o estilos no es legible.',
-                code: 'MEDIA_DELETE_STATE_UNKNOWN',
-              });
-              return;
-            }
-            const asset = currentLibrary.assets.find(a => a.id === id);
-            if (!asset) throw new Error('Recurso no encontrado');
+            const ctx = prepareAuthoritativeDelete(id);
+            if (!ctx.diskAsset) throw new Error('Recurso no encontrado');
             const library = await executeSafeMediaDelete({
               dataDir: DATA_DIRECTORY,
-              asset,
-              station: currentStation,
-              library: currentLibrary,
-              studioPresets: currentPresets,
-              commitCatalogDelete: assetId => mutateLibrary({ action: 'asset.delete', id: assetId }),
+              asset: ctx.diskAsset,
+              station: ctx.memoryStation ?? ctx.diskStation,
+              secondaryStations: [ctx.diskStation],
+              library: ctx.diskLibrary,
+              secondaryLibraries: [ctx.memoryLibrary],
+              studioPresets: ctx.currentPresets,
+              commitCatalogDelete: assetId => mutateLibrary({ action: 'asset.delete', id: assetId }, ctx.diskLibrary),
             });
             json(res, 200, { library });
           } catch (err: any) {

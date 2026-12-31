@@ -51,9 +51,13 @@ export function readLibrary(): LibraryCatalog {
   return structuredClone(initial);
 }
 
+export function getCachedLibrarySnapshot(): LibraryCatalog | null {
+  return cached ? structuredClone(cached) : null;
+}
+
 /**
  * Verifies authoritative `library.json` directly from disk (bypassing warm cache).
- * Used exclusively inside serialized destructive deletion paths (OM-16B.1-R1.2) so truncated,
+ * Used exclusively inside serialized destructive deletion paths (OM-16B.1-R1.2 / R2.2) so truncated,
  * unreadable, or unexpectedly missing persisted files always fail closed without being overwritten.
  * Distinguishes a legitimate brand-new catalog (never persisted yet) from unexpected disappearance.
  */
@@ -84,8 +88,8 @@ export type LibraryMutation =
   | { action: 'settings.save'; settings: unknown }
   | { action: 'library.replace'; library: unknown };
 
-export function mutateLibrary(input: LibraryMutation): LibraryCatalog {
-  const current = readLibrary();
+export function mutateLibrary(input: LibraryMutation, baseCatalog?: LibraryCatalog): LibraryCatalog {
+  const current = baseCatalog ? structuredClone(baseCatalog) : readLibrary();
   switch (input.action) {
     case 'episode.save':
       if (!isEpisode(input.episode)) throw new Error('Episodio inválido.');

@@ -828,17 +828,42 @@ export async function executeSafeMediaDelete(params: {
   station: StationDocument | null;
   library: LibraryCatalog;
   studioPresets: StudioPreset[];
+  secondaryStations?: Array<StationDocument | null>;
+  secondaryLibraries?: Array<LibraryCatalog | null>;
   commitCatalogDelete: (assetId: string) => LibraryCatalog;
   hooks?: SafeMediaDeleteHooks;
 }): Promise<LibraryCatalog> {
-  const { dataDir, asset, station, library, studioPresets, commitCatalogDelete, hooks } = params;
+  const {
+    dataDir,
+    asset,
+    station,
+    library,
+    studioPresets,
+    secondaryStations = [],
+    secondaryLibraries = [],
+    commitCatalogDelete,
+    hooks,
+  } = params;
 
   assertAssetDeletable(asset, { station, library, studioPresets });
+  for (const secStation of secondaryStations) {
+    if (secStation) {
+      assertAssetDeletable(asset, { station: secStation, library, studioPresets });
+    }
+  }
+  for (const secLibrary of secondaryLibraries) {
+    if (secLibrary) {
+      assertAssetDeletable(asset, { station, library: secLibrary, studioPresets });
+    }
+  }
 
   const filename = extractLocalMediaFilename(asset.url);
   const mediaDir = resolve(dataDir, 'media');
   const origPath = filename ? resolve(mediaDir, filename) : null;
-  const sharedEntries = countOtherCatalogEntriesWithUrl(library, asset.id, asset.url);
+  const allLibraries = [library, ...secondaryLibraries.filter((l): l is LibraryCatalog => Boolean(l))];
+  const sharedEntries = Math.max(
+    ...allLibraries.map(lib => countOtherCatalogEntriesWithUrl(lib, asset.id, asset.url)),
+  );
   const shouldUnlinkPhysical = Boolean(
     filename
     && origPath
