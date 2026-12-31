@@ -767,11 +767,12 @@ test('OM-16B.2 OM16B2_PHASE_CONTRACT evaluates V-H02.3 independently of OM16B1 a
     EXIT_CODES,
   } = statusModel;
 
-  // Verify OM16B1 contract remains strictly untouched at 29 assertions and OM16B2 has 6 assertions
+  // Verify OM16B1 contract remains strictly untouched at 29 assertions and OM16B2 has 8 assertions (6 B.2 + 2 R1)
   const b1Total = OM16B1_PHASE_CONTRACT.requiredCaseAssertions['V-H02.1'].length
     + OM16B1_PHASE_CONTRACT.requiredCaseAssertions['V-H02.2'].length;
+  const b2Total = OM16B2_PHASE_CONTRACT.requiredCaseAssertions['V-H02.3'].length;
   assert.equal(b1Total, 29);
-  assert.equal(OM16B2_PHASE_CONTRACT.requiredCaseAssertions['V-H02.3'].length, 6);
+  assert.equal(b2Total, 8);
 
   const okObs = {
     allControlsPassed: true,
@@ -810,8 +811,8 @@ test('OM-16B.2 OM16B2_PHASE_CONTRACT evaluates V-H02.3 independently of OM16B1 a
   });
   assert.equal(validSummary.phaseVerdicts.OM16B2.approved, true);
   assert.equal(validSummary.phaseVerdicts.OM16B2.status, 'APPROVED');
-  assert.equal(validSummary.phaseVerdicts.OM16B2.mandatoryAssertionsPassed, 6);
-  assert.equal(validSummary.phaseVerdicts.OM16B2.mandatoryAssertionsTotal, 6);
+  assert.equal(validSummary.phaseVerdicts.OM16B2.mandatoryAssertionsPassed, b2Total);
+  assert.equal(validSummary.phaseVerdicts.OM16B2.mandatoryAssertionsTotal, b2Total);
   assert.equal(validSummary.exitCode, EXIT_CODES.OK);
   assert.equal(validSummary.phaseVerdicts.OM16B1.approved, false);
 
@@ -837,7 +838,7 @@ test('OM-16B.2 OM16B2_PHASE_CONTRACT evaluates V-H02.3 independently of OM16B1 a
 
   // 4. Missing one mandatory assertion MUST prevent approval
   const missingAssertionCase = makeValidH023(3);
-  missingAssertionCase.assertions = missingAssertionCase.assertions.slice(0, 5);
+  missingAssertionCase.assertions = missingAssertionCase.assertions.slice(0, b2Total - 1);
   const missingAssertionSummary = summarizeRunResults({
     allCases: [missingAssertionCase],
     obsControlsReport: okObs,
@@ -859,4 +860,225 @@ test('OM-16B.2 OM16B2_PHASE_CONTRACT evaluates V-H02.3 independently of OM16B1 a
   assert.equal(failingSummary.phaseVerdicts.OM16B2.approved, false);
   assert.equal(failingSummary.phaseVerdicts.OM16B2.status, 'PRODUCT_VIOLATION');
   assert.equal(failingSummary.exitCode, EXIT_CODES.STRICT_PRODUCT_VIOLATION);
+
+  // 6. INCONCLUSIVE assertion MUST prevent approval with STRICT_INCOMPLETE_EVIDENCE (exitCode 3)
+  const incCase = makeValidH023(3);
+  incCase.productResult = PRODUCT_RESULT.INCONCLUSIVE;
+  incCase.assertions[6].status = 'INCONCLUSIVE';
+  const incSummary = summarizeRunResults({
+    allCases: [incCase],
+    obsControlsReport: okObs,
+    strictMode: true,
+  });
+  assert.equal(incSummary.phaseVerdicts.OM16B2.approved, false);
+  assert.equal(incSummary.exitCode, EXIT_CODES.STRICT_INCOMPLETE_EVIDENCE);
+});
+
+test('OM-16B.2-R1 R1.2 isOrphanTempFilename and both cleanup paths restrict new rules to RFC 4122 UUID v4 lowercase and canonical decimals', async () => {
+  const witnesses = [
+    // Incompatible UUID version (0 instead of 4)
+    { scope: 'media' as const, rel: 'media/.12345678-1234-0123-8123-123456789abc.partial-4242-1767190000000' },
+    { scope: 'assets' as const, rel: 'assets/.12345678-1234-0123-8123-123456789abc.png.logo-tmp-4242-1767190000000-deadbeef' },
+    // Incompatible UUID variant (1 instead of 8/9/a/b)
+    { scope: 'media' as const, rel: 'media/.12345678-1234-4123-1123-123456789abc.partial-4242-1767190000000' },
+    { scope: 'assets' as const, rel: 'assets/.12345678-1234-4123-1123-123456789abc.png.logo-tmp-4242-1767190000000-deadbeef' },
+    // Valid UUID v4 with non-canonical leading-zero ms (0000000000000)
+    { scope: 'media' as const, rel: 'media/.12345678-1234-4123-8123-123456789abc.partial-4242-0000000000000' },
+    { scope: 'assets' as const, rel: 'assets/.12345678-1234-4123-8123-123456789abc.png.logo-tmp-4242-0000000000000-deadbeef' },
+    // Non-canonical leading-zero PID and ms
+    { scope: 'media' as const, rel: 'media/.12345678-1234-4123-8123-123456789abc.partial-04242-1767190000000' },
+    { scope: 'assets' as const, rel: 'assets/.12345678-1234-4123-8123-123456789abc.png.logo-tmp-4242-0176719000000-deadbeef' },
+  ];
+
+  for (const w of witnesses) {
+    const baseName = w.rel.split('/').pop()!;
+    assert.equal(isOrphanTempFilename(w.scope, baseName), false, `must reject non-producer witness: ${w.rel}`);
+  }
+
+  // Valid controls across all 4 RFC 4122 variants (8, 9, a, b) and PNG/JPG/WebP
+  const validControls = [
+    { scope: 'media' as const, rel: 'media/.12345678-1234-4123-8123-123456789abc.partial-4242-1767190000000' },
+    { scope: 'media' as const, rel: 'media/.12345678-1234-4123-9123-123456789abc.partial-4242-1767190000000' },
+    { scope: 'assets' as const, rel: 'assets/.12345678-1234-4123-a123-123456789abc.png.logo-tmp-4242-1767190000000-deadbeef' },
+    { scope: 'assets' as const, rel: 'assets/.12345678-1234-4123-b123-123456789abc.jpg.logo-tmp-4242-1767190000000-deadbeef' },
+    { scope: 'assets' as const, rel: `assets/.${randomUUID()}.webp.logo-tmp-4242-1767190000000-deadbeef` },
+  ];
+  for (const c of validControls) {
+    const baseName = c.rel.split('/').pop()!;
+    assert.equal(isOrphanTempFilename(c.scope, baseName), true, `must accept valid producer control: ${c.rel}`);
+  }
+
+  const root = mkdtempSync(join(tmpdir(), 'obs16b2r1-r12-'));
+  try {
+    for (const mode of ['sync', 'async'] as const) {
+      const d = join(root, mode);
+      mkdirSync(join(d, 'media'), { recursive: true });
+      mkdirSync(join(d, 'assets'), { recursive: true });
+      for (const w of witnesses) writeFileSync(join(d, w.rel), `KEEP:${w.rel}`);
+      for (const c of validControls) writeFileSync(join(d, c.rel), `CLEAN:${c.rel}`);
+
+      const removed = (mode === 'sync' ? cleanupOrphanTempsSync(d) : await cleanupOrphanTemps(d))
+        .map(p => relative(d, p))
+        .sort();
+      assert.deepEqual(removed, validControls.map(c => c.rel).sort());
+      for (const w of witnesses) {
+        assert.equal(existsSync(join(d, w.rel)), true, `${mode} must preserve ${w.rel}`);
+        assert.equal(readFileSync(join(d, w.rel), 'utf8'), `KEEP:${w.rel}`);
+      }
+      // Idempotent second call
+      const removed2 = mode === 'sync' ? cleanupOrphanTempsSync(d) : await cleanupOrphanTemps(d);
+      assert.deepEqual(removed2, []);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('OM-16B.2-R1 R1.1 stationBridge Vite hooks acquire SingleWriterLock before recovery, reject 2nd writer with WRITER_LOCKED, and release cleanly on close or listen error', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'obs16b2r1-r11-unit-'));
+  try {
+    const script1 = `
+      import { EventEmitter } from 'node:events';
+      import { existsSync, readFileSync } from 'node:fs';
+      import { join } from 'node:path';
+      process.env.STDQ_DATA_DIR = ${JSON.stringify(dir)};
+      const { stationBridge } = await import(${JSON.stringify(BRIDGE_MODULE)});
+      const plugin = stationBridge();
+      const httpServer = Object.assign(new EventEmitter(), { listening: false, address: () => ({ port: 43210 }) });
+      let middlewareMounted = false;
+      const fakeViteServer = {
+        config: { root: process.cwd() },
+        httpServer,
+        middlewares: { use: () => { middlewareMounted = true; } },
+        close: async () => { httpServer.emit('close'); },
+      };
+      await plugin.configurePreviewServer(fakeViteServer);
+      httpServer.listening = true;
+      httpServer.emit('listening');
+      const lockExists = existsSync(join(${JSON.stringify(dir)}, '.writer.lock'));
+      const lockPid = lockExists ? JSON.parse(readFileSync(join(${JSON.stringify(dir)}, '.writer.lock'), 'utf8')).pid : null;
+      process.stdout.write('LOCK_READY:' + JSON.stringify({ middlewareMounted, lockExists, lockPidMatch: lockPid === process.pid }) + '\\n');
+      process.stdin.resume();
+      process.stdin.on('data', async (buf) => {
+        if (buf.toString('utf8').includes('CLOSE')) {
+          await fakeViteServer.close();
+          process.stdout.write('LOCK_AFTER_CLOSE:' + existsSync(join(${JSON.stringify(dir)}, '.writer.lock')) + '\\n');
+          process.exit(0);
+        }
+      });
+    `;
+
+    const child1 = spawn(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', script1], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    try {
+      const readyLine = await new Promise<string>((res, rej) => {
+        let out = '';
+        let err = '';
+        const t = setTimeout(() => rej(new Error(`child1 timeout: ${err}`)), 8000);
+        child1.stdout.on('data', (d) => {
+          out += d.toString('utf8');
+          const m = /LOCK_READY:([^\r\n]+)/.exec(out);
+          if (m) { clearTimeout(t); res(m[1]); }
+        });
+        child1.stderr.on('data', (d) => { err += d.toString('utf8'); });
+        child1.once('exit', (code) => { clearTimeout(t); rej(new Error(`child1 early exit ${code}: ${err}`)); });
+      });
+      const ready = JSON.parse(readyLine);
+      assert.equal(ready.middlewareMounted, true);
+      assert.equal(ready.lockExists, true);
+      assert.equal(ready.lockPidMatch, true);
+
+      // Second Vite instance on the same STDQ_DATA_DIR MUST fail fast with WRITER_LOCKED before recovery or middleware mount!
+      const script2 = `
+        import { EventEmitter } from 'node:events';
+        process.env.STDQ_DATA_DIR = ${JSON.stringify(dir)};
+        const { stationBridge } = await import(${JSON.stringify(BRIDGE_MODULE)});
+        const plugin = stationBridge();
+        let mounted = false;
+        try {
+          await plugin.configureServer({
+            config: { root: process.cwd() },
+            httpServer: new EventEmitter(),
+            middlewares: { use: () => { mounted = true; } },
+            close: async () => {},
+          });
+          process.stdout.write('UNEXPECTED_OK');
+        } catch (err) {
+          process.stdout.write(JSON.stringify({ code: err?.code, httpStatus: err?.httpStatus, mounted }));
+        }
+      `;
+      const res2 = await new Promise<{ code: string; httpStatus: number; mounted: boolean }>((res, rej) => {
+        const c2 = spawn(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', script2], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let out = '';
+        let err = '';
+        c2.stdout.on('data', (d) => { out += d.toString('utf8'); });
+        c2.stderr.on('data', (d) => { err += d.toString('utf8'); });
+        c2.once('exit', (code) => {
+          if (code !== 0) rej(new Error(`child2 exit ${code}: ${err}`));
+          else res(JSON.parse(out));
+        });
+      });
+      assert.equal(res2.code, 'WRITER_LOCKED');
+      assert.equal(res2.httpStatus, 423);
+      assert.equal(res2.mounted, false);
+
+      // Close child1 cleanly and verify .writer.lock is released
+      const afterClose = await new Promise<string>((res, rej) => {
+        let out = '';
+        const t = setTimeout(() => rej(new Error('child1 close timeout')), 6000);
+        child1.stdout.on('data', (d) => {
+          out += d.toString('utf8');
+          const m = /LOCK_AFTER_CLOSE:([^\r\n]+)/.exec(out);
+          if (m) { clearTimeout(t); res(m[1].trim()); }
+        });
+        child1.stdin.write('CLOSE\n');
+      });
+      assert.equal(afterClose, 'false');
+      assert.equal(existsSync(join(dir, '.writer.lock')), false);
+
+      // Pre-listen error (e.g. EADDRINUSE) MUST also release .writer.lock cleanly without orphan lock
+      const scriptErr = `
+        import { EventEmitter } from 'node:events';
+        import { existsSync } from 'node:fs';
+        import { join } from 'node:path';
+        process.env.STDQ_DATA_DIR = ${JSON.stringify(dir)};
+        const { stationBridge } = await import(${JSON.stringify(BRIDGE_MODULE)});
+        const plugin = stationBridge();
+        const httpServer = Object.assign(new EventEmitter(), { listening: false });
+        await plugin.configurePreviewServer({
+          config: { root: process.cwd() },
+          httpServer,
+          middlewares: { use: () => {} },
+          close: async () => {},
+        });
+        const heldBeforeErr = existsSync(join(${JSON.stringify(dir)}, '.writer.lock'));
+        httpServer.emit('error', Object.assign(new Error('EADDRINUSE'), { code: 'EADDRINUSE' }));
+        const heldAfterErr = existsSync(join(${JSON.stringify(dir)}, '.writer.lock'));
+        process.stdout.write(JSON.stringify({ heldBeforeErr, heldAfterErr }));
+      `;
+      const errRes = await new Promise<{ heldBeforeErr: boolean; heldAfterErr: boolean }>((res, rej) => {
+        const c3 = spawn(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', scriptErr], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let out = '';
+        let err = '';
+        c3.stdout.on('data', (d) => { out += d.toString('utf8'); });
+        c3.stderr.on('data', (d) => { err += d.toString('utf8'); });
+        c3.once('exit', (code) => {
+          if (code !== 0) rej(new Error(`child3 exit ${code}: ${err}`));
+          else res(JSON.parse(out));
+        });
+      });
+      assert.equal(errRes.heldBeforeErr, true);
+      assert.equal(errRes.heldAfterErr, false);
+    } finally {
+      try { child1.kill('SIGKILL'); } catch { /* ignore */ }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

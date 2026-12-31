@@ -4,7 +4,7 @@
  * Resists PID reuse via instanceId + monotonic heartbeat freshness + optional live HTTP identity verification.
  */
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync, openSync, closeSync, fsyncSync, writeSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, openSync, closeSync, fsyncSync, writeSync } from 'node:fs';
 import { rename, rm, open } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { PersistenceError, syncDirectory, syncDirectorySync } from './atomicStorage.ts';
@@ -224,11 +224,8 @@ export class SingleWriterLock {
     const tmp = join(this.dataDir, `.writer.lock.hb-${process.pid}-${randomBytes(3).toString('hex')}`);
     try {
       this.writeRecordSync(tmp, 'wx');
-      // Atomic replacement of lock metadata without dropping ownership
-      const fsSync = { renameSync: (a: string, b: string) => void 0 };
-      void fsSync;
-      writeFileSync(this.lockPath, readFileSync(tmp), { mode: 0o600 });
-      try { unlinkSync(tmp); } catch { /* ignore */ }
+      // Atomic replacement of lock metadata without exposing truncated bytes to concurrent readers
+      renameSync(tmp, this.lockPath);
     } catch {
       try { unlinkSync(tmp); } catch { /* ignore */ }
     }

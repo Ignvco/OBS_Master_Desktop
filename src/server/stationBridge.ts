@@ -8,6 +8,7 @@ import { MAX_LOGO_BYTES, readLogo, storeLogo } from './logoAsset.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DATA_DIRECTORY } from './runtimePaths.ts';
+import { SingleWriterLock } from './singleWriterLock.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isEpisode, isLibrary, isMediaAsset, upsertEpisode, STATION_BYTES, RESTORE_BYTES, restoreSizeError } from '../utils/libraryCatalog.ts';
 import {
@@ -1697,16 +1698,96 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
     .catch(err => sendPersistenceError(res, err, 413, 'Estado demasiado grande'));
 }
 
+function attachViteStationBridge(server: any): Promise<void> | void {
+  const isRealViteServer = Boolean(server && (server.httpServer || server.config));
+  if (!isRealViteServer) {
+    // Preserve synchronous registration for lightweight unit-test mocks ({ middlewares: { use } }).
+    void ensureStationReady();
+    server.middlewares.use(stationMiddleware);
+    return;
+  }
+
+  return (async () => {
+    const writerLock = new SingleWriterLock(DATA_DIRECTORY, {
+      version: '4.2.0',
+      port: null,
+    });
+    await writerLock.acquire();
+
+    let released = false;
+    let listening = false;
+    let closingViaServerClose = false;
+    const onExit = () => {
+      if (released) return;
+      released = true;
+      writerLock.release();
+    };
+    const releaseLock = () => {
+      if (released) return;
+      released = true;
+      process.off('exit', onExit);
+      writerLock.release();
+    };
+    process.once('exit', onExit);
+
+    const httpServer = server.httpServer;
+    const onListening = () => {
+      listening = true;
+      const addr = httpServer?.address?.();
+      if (addr && typeof addr === 'object' && typeof addr.port === 'number') {
+        writerLock.updatePort(addr.port);
+      }
+    };
+    const onHttpClose = () => {
+      if (!closingViaServerClose) releaseLock();
+    };
+    const onPreListenError = () => {
+      if (!listening) releaseLock();
+    };
+
+    try {
+      if (httpServer && typeof httpServer.once === 'function') {
+        httpServer.once('listening', onListening);
+        httpServer.once('close', onHttpClose);
+        httpServer.once('error', onPreListenError);
+        if (httpServer.listening) onListening();
+      }
+
+      if (typeof server.close === 'function') {
+        const origClose = server.close.bind(server);
+        server.close = async (...args: unknown[]) => {
+          closingViaServerClose = true;
+          try {
+            return await origClose(...args);
+          } finally {
+            await drainPendingWrites(5000).catch(() => undefined);
+            releaseLock();
+          }
+        };
+      }
+
+      await ensureStationReady();
+      server.middlewares.use(stationMiddleware);
+    } catch (err) {
+      if (httpServer && typeof httpServer.off === 'function') {
+        httpServer.off('listening', onListening);
+        httpServer.off('close', onHttpClose);
+        httpServer.off('error', onPreListenError);
+      }
+      releaseLock();
+      throw err;
+    }
+  })();
+}
+
 export function stationBridge(): Plugin {
   return {
     name: 'stdq-station-bridge',
     configureServer(server) {
-      void ensureStationReady();
-      server.middlewares.use(stationMiddleware);
+      return attachViteStationBridge(server);
     },
     configurePreviewServer(server) {
-      void ensureStationReady();
-      server.middlewares.use(stationMiddleware);
+      return attachViteStationBridge(server);
     },
   };
 }

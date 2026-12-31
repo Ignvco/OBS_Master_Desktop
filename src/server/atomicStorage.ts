@@ -350,10 +350,13 @@ export class SerializedQueue {
 export type OrphanTempDirScope = 'root' | 'media' | 'assets';
 
 const ORPHAN_FILE_PATTERN = /(^.*\.tmp$)|(^.*\.(tmp|restore-tmp)-[0-9]+-[0-9]+-[0-9a-f]+$)|(^.*\.restore-tmp$)|(^.*\.partial$)/;
-const UPLOAD_PARTIAL_TEMP_PATTERN =
-  /^\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.partial-[1-9][0-9]*-[0-9]{10,16}$/;
-const LOGO_ATOMIC_TEMP_PATTERN =
-  /^\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(png|jpg|webp)\.logo-tmp-[1-9][0-9]*-[0-9]{10,16}-[0-9a-f]{8}$/;
+const UUID_V4_LOWER_PATTERN = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
+const UPLOAD_PARTIAL_TEMP_PATTERN = new RegExp(
+  `^\\.${UUID_V4_LOWER_PATTERN}\\.partial-[1-9][0-9]*-[1-9][0-9]{9,15}$`,
+);
+const LOGO_ATOMIC_TEMP_PATTERN = new RegExp(
+  `^\\.${UUID_V4_LOWER_PATTERN}\\.(png|jpg|webp)\\.logo-tmp-[1-9][0-9]*-[1-9][0-9]{9,15}-[0-9a-f]{8}$`,
+);
 const ORPHAN_DIR_PATTERN = /^(\.creating-|\.restore-stage-)/;
 const WRITER_LOCK_FILENAME = '.writer.lock';
 const RESTORE_JOURNAL_FILENAME = '.restore-journal.json';
