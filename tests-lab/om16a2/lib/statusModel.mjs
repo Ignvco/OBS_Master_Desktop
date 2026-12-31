@@ -115,10 +115,10 @@ export const OM16B1_PHASE_CONTRACT = Object.freeze({
 });
 
 /**
- * Independent certification contract for OM-16B.2 (H02.3 — Interrupted temp recovery).
+ * Independent certification contract for OM-16B.2 (H02.3 — Interrupted temp recovery + R1).
  * Strictly separated from OM16B1_PHASE_CONTRACT (29 assertions preserved untouched).
  * Requires 3 valid attempts with real observed SIGKILL partials, 5/5 OBS/SSE controls,
- * and all 6 mandatory H02.3 assertions (3 original + 3 hardened safety/boundary/concurrency assertions).
+ * and all 8 mandatory H02.3 assertions (3 original + 3 B.2 safety/boundary/concurrency + 2 R1 assertions).
  */
 export const OM16B2_PHASE_CONTRACT = Object.freeze({
   phaseName: 'OM-16B.2 (H02.3)',
@@ -133,6 +133,8 @@ export const OM16B2_PHASE_CONTRACT = Object.freeze({
       'H02.3-A4-SECOND-RESTART-IDEMPOTENT-AND-PARITY',
       'H02.3-A5-STRICT-NAME-DIR-SYMLINK-BOUNDARIES',
       'H02.3-A6-ACTIVE-UPLOAD-LOCK-AND-RECOVERY-PROTECTED',
+      'H02.3-A7-CROSS-INSTANCE-ACTIVE-UPLOAD-PROTECTED',
+      'H02.3-A8-PRODUCER-STRICT-UUIDV4-AND-CANONICAL-NUMBERS',
     ]),
   }),
 });

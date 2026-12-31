@@ -2657,6 +2657,402 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
       }
     };
 
+    const projectRoot = buildRoot ? path.resolve(buildRoot) : path.resolve(import.meta.dirname, '../../..');
+    const viteEntryUrl = pathToFileURL(path.join(projectRoot, 'node_modules', 'vite', 'dist', 'node', 'index.js')).href;
+    const viteConfigPath = path.join(projectRoot, 'vite.config.ts');
+    const desktopServerUrl = pathToFileURL(path.join(projectRoot, 'desktop-app', 'compiled', 'desktop-app', 'server.js')).href;
+    const distStaticDir = path.join(projectRoot, 'dist');
+
+    /**
+     * Spawns an isolated real instance ('dev' | 'preview' | 'desktop') importing the target version's
+     * Vite config or compiled desktop server, with isolated HOME and STDQ_DATA_DIR and ephemeral loopback port.
+     */
+    const spawnR11Instance = async ({ kind, dataDir, homeDir, probeDir = null }) => {
+      const childScript = [
+        `import fs from 'node:fs';`,
+        `import fsPromises from 'node:fs/promises';`,
+        `import path from 'node:path';`,
+        `const kind = ${JSON.stringify(kind)};`,
+        `const projectRoot = ${JSON.stringify(projectRoot)};`,
+        `const viteConfigPath = ${JSON.stringify(viteConfigPath)};`,
+        `const distStaticDir = ${JSON.stringify(distStaticDir)};`,
+        `const probeDir = ${JSON.stringify(probeDir)};`,
+        `let lockReadSeen = false;`,
+        `const origReadFile = fsPromises.readFile.bind(fsPromises);`,
+        `fsPromises.readFile = async (...args) => {`,
+        `  try { if (typeof args[0] === 'string' && args[0].endsWith('.writer.lock')) lockReadSeen = true; } catch {}`,
+        `  return origReadFile(...args);`,
+        `};`,
+        `const origReadFileSync = fs.readFileSync.bind(fs);`,
+        `fs.readFileSync = (...args) => {`,
+        `  try { if (typeof args[0] === 'string' && args[0].endsWith('.writer.lock')) lockReadSeen = true; } catch {}`,
+        `  return origReadFileSync(...args);`,
+        `};`,
+        `let closeFn = async () => {};`,
+        `let port = 0;`,
+        `try {`,
+        `  if (kind === 'desktop') {`,
+        `    const { startStationServer } = await import(${JSON.stringify(desktopServerUrl)});`,
+        `    const servers = await startStationServer({ port: 0, staticDir: distStaticDir });`,
+        `    const addr = servers[0]?.address();`,
+        `    port = typeof addr === 'object' && addr ? addr.port : 0;`,
+        `    closeFn = async () => {`,
+        `      await Promise.all(servers.map((s) => new Promise((r) => { try { s.close(() => r()); } catch { r(); } })));`,
+        `    };`,
+        `    process.stdout.write('READY:' + port + '\\n');`,
+        `    process.stdout.write('RECOVERED:desktop\\n');`,
+        `  } else {`,
+        `    const vite = await import(${JSON.stringify(viteEntryUrl)});`,
+        `    if (kind === 'dev') {`,
+        `      const srv = await vite.createServer({`,
+        `        root: projectRoot,`,
+        `        configFile: viteConfigPath,`,
+        `        logLevel: 'error',`,
+        `        clearScreen: false,`,
+        `        server: { host: '127.0.0.1', port: 0, strictPort: false, hmr: false, watch: null },`,
+        `      });`,
+        `      await srv.listen();`,
+        `      const addr = srv.httpServer?.address();`,
+        `      port = typeof addr === 'object' && addr ? addr.port : 0;`,
+        `      closeFn = async () => { await srv.close(); };`,
+        `    } else {`,
+        `      const srv = await vite.preview({`,
+        `        root: projectRoot,`,
+        `        configFile: viteConfigPath,`,
+        `        logLevel: 'error',`,
+        `        clearScreen: false,`,
+        `        preview: { host: '127.0.0.1', port: 0, strictPort: false },`,
+        `      });`,
+        `      const addr = srv.httpServer?.address();`,
+        `      port = typeof addr === 'object' && addr ? addr.port : 0;`,
+        `      closeFn = async () => { await srv.close(); };`,
+        `    }`,
+        `    process.stdout.write('READY:' + port + '\\n');`,
+        `    if (probeDir) {`,
+        `      const deadline = Date.now() + 6000;`,
+        `      let reason = null;`,
+        `      while (Date.now() < deadline) {`,
+        `        if (!fs.existsSync(probeDir)) { reason = 'probe-cleaned'; break; }`,
+        `        if (lockReadSeen) {`,
+        `          try {`,
+        `            const r = await fetch('http://127.0.0.1:' + port + '/api/station/recovery', { headers: { Origin: 'http://127.0.0.1:' + port }, signal: AbortSignal.timeout(1500) });`,
+        `            if (r.status === 200) { reason = 'lock-observed'; break; }`,
+        `          } catch {}`,
+        `        }`,
+        `        await new Promise((r) => setTimeout(r, 15));`,
+        `      }`,
+        `      process.stdout.write((reason ? ('RECOVERED:' + reason) : 'RECOVERED_TIMEOUT') + '\\n');`,
+        `    } else {`,
+        `      const deadline = Date.now() + 6000;`,
+        `      while (Date.now() < deadline) {`,
+        `        try {`,
+        `          const r = await fetch('http://127.0.0.1:' + port + '/api/station/recovery', { headers: { Origin: 'http://127.0.0.1:' + port }, signal: AbortSignal.timeout(1500) });`,
+        `          if (r.status === 200) break;`,
+        `        } catch {}`,
+        `        await new Promise((r) => setTimeout(r, 15));`,
+        `      }`,
+        `      process.stdout.write('RECOVERED:vite-ready\\n');`,
+        `    }`,
+        `  }`,
+        `} catch (err) {`,
+        `  const code = String(err?.code || '');`,
+        `  const msg = String(err?.message || err);`,
+        `  if (code === 'WRITER_LOCKED' || err?.httpStatus === 423 || msg.includes('WRITER_LOCKED')) {`,
+        `    process.stdout.write('REJECTED:WRITER_LOCKED:' + msg.replace(/[\\r\\n]+/g, ' ') + '\\n');`,
+        `    process.exit(0);`,
+        `  }`,
+        `  process.stdout.write('INFRA_ERROR:' + (code || 'ERR') + ':' + msg.replace(/[\\r\\n]+/g, ' ') + '\\n');`,
+        `  process.exit(1);`,
+        `}`,
+        `process.stdin.resume();`,
+        `process.stdin.on('data', async (buf) => {`,
+        `  if (buf.toString('utf8').includes('STOP')) {`,
+        `    try { await closeFn(); } catch {}`,
+        `    process.stdout.write('STOPPED\\n');`,
+        `    process.exit(0);`,
+        `  }`,
+        `});`,
+      ].join('\n');
+
+      const child = spawn(
+        process.execPath,
+        ['--experimental-strip-types', '--input-type=module', '-e', childScript],
+        {
+          cwd: projectRoot,
+          env: {
+            ...process.env,
+            HOME: homeDir,
+            STDQ_DATA_DIR: dataDir,
+            STDQ_STATIC_DIR: distStaticDir,
+            DISABLE_HMR: 'true',
+            NO_COLOR: '1',
+          },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        },
+      );
+
+      let stdoutBuf = '';
+      let stderrBuf = '';
+      let readyPort = null;
+      let outcome = null;
+
+      const waitForOutcome = new Promise((resolveOutcome) => {
+        const timer = setTimeout(() => {
+          resolveOutcome({ status: 'timeout', port: readyPort, stderr: stderrBuf.slice(0, 400), stdout: stdoutBuf.slice(0, 400) });
+        }, 15000);
+        const checkLines = () => {
+          const lines = stdoutBuf.split(/\r?\n/);
+          for (const line of lines) {
+            if (line.startsWith('READY:')) {
+              const p = Number(line.slice(6).trim());
+              if (Number.isInteger(p) && p > 0) readyPort = p;
+            } else if (line.startsWith('RECOVERED:')) {
+              clearTimeout(timer);
+              resolveOutcome({ status: 'recovered', reason: line.slice(10).trim(), port: readyPort });
+              return;
+            } else if (line === 'RECOVERED_TIMEOUT') {
+              clearTimeout(timer);
+              resolveOutcome({ status: 'recovered_timeout', port: readyPort });
+              return;
+            } else if (line.startsWith('REJECTED:WRITER_LOCKED:')) {
+              clearTimeout(timer);
+              resolveOutcome({ status: 'rejected_writer_locked', reason: line.slice(23).trim(), port: null });
+              return;
+            } else if (line.startsWith('INFRA_ERROR:')) {
+              clearTimeout(timer);
+              resolveOutcome({ status: 'infra_error', error: line.slice(12).trim(), stderr: stderrBuf.slice(0, 400) });
+              return;
+            }
+          }
+        };
+        child.stdout.on('data', (chunk) => { stdoutBuf += chunk.toString('utf8'); checkLines(); });
+        child.stderr.on('data', (chunk) => { stderrBuf += chunk.toString('utf8'); });
+        child.once('exit', (code, sig) => {
+          checkLines();
+          clearTimeout(timer);
+          resolveOutcome({ status: 'exited_early', code, sig, port: readyPort, stderr: stderrBuf.slice(0, 400), stdout: stdoutBuf.slice(0, 400) });
+        });
+      });
+
+      outcome = await waitForOutcome;
+      const stop = async () => {
+        if (child.exitCode !== null || child.signalCode !== null) return;
+        await new Promise((done) => {
+          const t = setTimeout(() => {
+            try { child.kill('SIGKILL'); } catch { /* ignore */ }
+            done();
+          }, 5000);
+          child.once('exit', () => { clearTimeout(t); done(); });
+          try { child.stdin.write('STOP\n'); } catch {
+            try { child.kill('SIGTERM'); } catch { /* ignore */ }
+          }
+        });
+      };
+
+      return { kind, child, outcome, port: outcome.port, baseUrl: outcome.port ? `http://127.0.0.1:${outcome.port}` : null, stop };
+    };
+
+    const runR11PairScenario = async ({ name, firstKind, secondKind, attemptIdx }) => {
+      const pairDirs = createIsolatedRuntimeDir(`om16b2r1-${name}-`);
+      const homeDir = path.join(pairDirs.root, 'home');
+      fs.mkdirSync(homeDir, { recursive: true });
+      const mediaDir = path.join(pairDirs.dataDir, 'media');
+      let inst1 = null;
+      let inst2 = null;
+      let instRestart = null;
+      try {
+        inst1 = await spawnR11Instance({ kind: firstKind, dataDir: pairDirs.dataDir, homeDir });
+        if (inst1.outcome.status !== 'recovered' || !inst1.port) {
+          return { name, preconditionOk: false, infraError: `inst1(${firstKind}): ${JSON.stringify(inst1.outcome)}`, ok: false };
+        }
+
+        const fullPng = createSyntheticPngWithTag(`om16b2r1-${name}-a${attemptIdx}`);
+        const expectedSha = sha256Buf(fullPng);
+        const u = new URL('/api/station/media', inst1.baseUrl);
+        let reqErr = null;
+        let finishUploadPromise = null;
+        const uploadReq = http.request({
+          hostname: u.hostname,
+          port: u.port,
+          path: u.pathname,
+          method: 'POST',
+          headers: {
+            Origin: inst1.baseUrl,
+            'Content-Type': 'image/png',
+            'X-File-Name': `r11-${name}-${attemptIdx}.png`,
+            'Content-Length': String(fullPng.length),
+          },
+        });
+        finishUploadPromise = new Promise((resolveRes) => {
+          uploadReq.on('response', (res) => {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => {
+              const text = Buffer.concat(chunks).toString('utf8');
+              let parsed = null;
+              try { parsed = JSON.parse(text); } catch { /* non-json */ }
+              resolveRes({ status: res.statusCode ?? 0, json: parsed, text });
+            });
+          });
+          uploadReq.on('error', (err) => {
+            reqErr = err?.message || String(err);
+            resolveRes({ status: 0, json: null, text: reqErr });
+          });
+        });
+
+        // Send ONLY the first 16 bytes and keep the HTTP request open
+        uploadReq.write(fullPng.subarray(0, 16));
+
+        let observedTempName = null;
+        let observedTempSize = 0;
+        const waitDeadline = Date.now() + 6000;
+        while (Date.now() < waitDeadline) {
+          const entries = fs.existsSync(mediaDir) ? fs.readdirSync(mediaDir) : [];
+          const cand = entries.find((f) => f.includes('.partial-')) ?? null;
+          if (cand) {
+            try {
+              const st = fs.statSync(path.join(mediaDir, cand));
+              if (st.size >= 16) {
+                observedTempName = cand;
+                observedTempSize = st.size;
+                break;
+              }
+            } catch { /* retry */ }
+          }
+          await sleep(15);
+        }
+
+        if (!observedTempName || observedTempSize < 16) {
+          try { uploadReq.destroy(); } catch { /* ignore */ }
+          return {
+            name,
+            preconditionOk: false,
+            infraError: `partial temp not observed with >=16 bytes (found=${observedTempName}, size=${observedTempSize})`,
+            ok: false,
+          };
+        }
+
+        let secondOutcome = null;
+        if (secondKind === 'auxiliary') {
+          const auxScript = [
+            `const mod = await import(${JSON.stringify(atomicModuleUrl)});`,
+            `const a = await mod.cleanupOrphanTemps(${JSON.stringify(pairDirs.dataDir)});`,
+            `const s = mod.cleanupOrphanTempsSync(${JSON.stringify(pairDirs.dataDir)});`,
+            `process.stdout.write(JSON.stringify({ asyncRemoved: a.length, syncRemoved: s.length }));`,
+          ].join('\n');
+          const auxOut = await new Promise((resAux, rejAux) => {
+            const p = spawn(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', auxScript], {
+              env: { ...process.env, HOME: homeDir, STDQ_DATA_DIR: pairDirs.dataDir },
+              stdio: ['ignore', 'pipe', 'pipe'],
+            });
+            let out = '';
+            let err = '';
+            p.stdout.on('data', (d) => { out += d.toString('utf8'); });
+            p.stderr.on('data', (d) => { err += d.toString('utf8'); });
+            p.once('exit', (code) => {
+              if (code !== 0) rejAux(new Error(`aux exit ${code}: ${err}`));
+              else resAux(JSON.parse(out));
+            });
+          });
+          secondOutcome = { status: 'auxiliary_ran', ...auxOut };
+        } else if (secondKind) {
+          const probeDir = path.join(pairDirs.dataDir, 'backups', '.creating-r11-probe');
+          fs.mkdirSync(probeDir, { recursive: true });
+          inst2 = await spawnR11Instance({ kind: secondKind, dataDir: pairDirs.dataDir, homeDir, probeDir });
+          secondOutcome = inst2.outcome;
+          if (!['rejected_writer_locked', 'recovered'].includes(secondOutcome.status)) {
+            try { uploadReq.destroy(); } catch { /* ignore */ }
+            return {
+              name,
+              preconditionOk: false,
+              infraError: `inst2(${secondKind}) failed: ${JSON.stringify(secondOutcome)}`,
+              ok: false,
+            };
+          }
+        } else {
+          secondOutcome = { status: 'single_instance' };
+        }
+
+        const tempStillPresent = fs.existsSync(path.join(mediaDir, observedTempName));
+        const tempSizeAfterSecond = tempStillPresent ? fs.statSync(path.join(mediaDir, observedTempName)).size : 0;
+
+        // Complete the upload with the remaining bytes
+        uploadReq.end(fullPng.subarray(16));
+        const uploadRes = await finishUploadPromise;
+
+        let immediateGetOk = false;
+        let immediateCatalogOk = false;
+        let restartGetOk = false;
+        let restartCatalogOk = false;
+        const assetUrl = uploadRes.json?.asset?.url ?? null;
+        const assetId = uploadRes.json?.asset?.id ?? null;
+
+        if (uploadRes.status === 201 && assetUrl && assetId) {
+          const g1 = await fetchMediaRaw(inst1, assetUrl);
+          immediateGetOk = g1.status === 200 && g1.sha256 === expectedSha;
+          const lib1 = await fetch(`${inst1.baseUrl}/api/station/library`, { headers: { Origin: inst1.baseUrl }, signal: AbortSignal.timeout(5000) });
+          const lib1Json = lib1.status === 200 ? await lib1.json() : null;
+          immediateCatalogOk = Boolean(lib1Json?.library?.assets?.some((a) => a.id === assetId && a.url === assetUrl && a.isMissing !== true));
+        }
+
+        // Cleanly stop inst2 and inst1, then perform a clean restart to verify persistence & lock release
+        if (inst2) { await inst2.stop(); inst2 = null; }
+        await inst1.stop();
+        inst1 = null;
+
+        let restartOutcome = null;
+        if (uploadRes.status === 201 && assetUrl && assetId) {
+          instRestart = await spawnR11Instance({ kind: 'desktop', dataDir: pairDirs.dataDir, homeDir });
+          restartOutcome = instRestart.outcome;
+          if (instRestart.outcome.status === 'recovered' && instRestart.port) {
+            const g2 = await fetchMediaRaw(instRestart, assetUrl);
+            restartGetOk = g2.status === 200 && g2.sha256 === expectedSha;
+            const lib2 = await fetch(`${instRestart.baseUrl}/api/station/library`, { headers: { Origin: instRestart.baseUrl }, signal: AbortSignal.timeout(5000) });
+            const lib2Json = lib2.status === 200 ? await lib2.json() : null;
+            restartCatalogOk = Boolean(lib2Json?.library?.assets?.some((a) => a.id === assetId && a.url === assetUrl && a.isMissing !== true));
+          }
+          await instRestart.stop();
+          instRestart = null;
+        }
+
+        const auxProtected = secondKind !== 'auxiliary'
+          || (secondOutcome?.asyncRemoved === 0 && secondOutcome?.syncRemoved === 0);
+        const ok = tempStillPresent
+          && tempSizeAfterSecond >= 16
+          && auxProtected
+          && uploadRes.status === 201
+          && immediateGetOk
+          && immediateCatalogOk
+          && restartGetOk
+          && restartCatalogOk;
+
+        return {
+          name,
+          firstKind,
+          secondKind: secondKind ?? 'none',
+          preconditionOk: true,
+          observedTempName,
+          observedTempSize,
+          secondOutcome,
+          tempStillPresent,
+          tempSizeAfterSecond,
+          uploadStatus: uploadRes.status,
+          uploadCode: uploadRes.json?.code ?? null,
+          immediateGetOk,
+          immediateCatalogOk,
+          restartOutcome: restartOutcome?.status ?? null,
+          restartGetOk,
+          restartCatalogOk,
+          ok,
+        };
+      } finally {
+        if (inst2) await inst2.stop();
+        if (inst1) await inst1.stop();
+        if (instRestart) await instRestart.stop();
+        pairDirs.cleanup();
+      }
+    };
+
     let validAttempts = 0;
     let realPartialObservedCount = 0;
     let realPartialExistsAfterKillCount = 0;
@@ -2668,6 +3064,9 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
     let secondRestartAndParityOkCount = 0;
     let boundariesSafeOkCount = 0;
     let activeLockRecoveryAndDeleteErrOkCount = 0;
+    let r11PreconditionsCompleteCount = 0;
+    let r11AllScenariosOkCount = 0;
+    let r12StrictWitnessesOkCount = 0;
     const runEvidence = [];
 
     for (let i = 0; i < attempts; i += 1) {
@@ -3031,6 +3430,186 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
           && errRemovedAsync.length === 0
           && fs.existsSync(errPartial);
 
+        // 9. OM-16B.2-R1 (R1.1): Cross-instance active upload protection across Vite dev/preview and compiled desktop
+        const r11Scenarios = [];
+        for (const spec of [
+          { name: 'preview_to_preview', firstKind: 'preview', secondKind: 'preview' },
+          { name: 'dev_to_preview', firstKind: 'dev', secondKind: 'preview' },
+          { name: 'preview_to_desktop', firstKind: 'preview', secondKind: 'desktop' },
+          { name: 'desktop_to_preview', firstKind: 'desktop', secondKind: 'preview' },
+          { name: 'single_instance_preview', firstKind: 'preview', secondKind: null },
+          { name: 'vite_upload_auxiliary_proc', firstKind: 'preview', secondKind: 'auxiliary' },
+        ]) {
+          r11Scenarios.push(await runR11PairScenario({ ...spec, attemptIdx: i }));
+        }
+
+        // Control: post-release restart & legitimate abandoned temp recovery after clean Vite release
+        const postReleaseDirs = createIsolatedRuntimeDir(`om16b2r1-post-release-${i}-`);
+        extraTempDirs.push(postReleaseDirs);
+        const prHome = path.join(postReleaseDirs.root, 'home');
+        fs.mkdirSync(prHome, { recursive: true });
+        let pr1 = null;
+        let pr2 = null;
+        let postReleaseResult = { preconditionOk: false, ok: false };
+        try {
+          pr1 = await spawnR11Instance({ kind: 'preview', dataDir: postReleaseDirs.dataDir, homeDir: prHome });
+          const pr1Ready = pr1.outcome.status === 'recovered' && Boolean(pr1.port);
+          await pr1.stop();
+          pr1 = null;
+          const lockGoneAfterClose = !fs.existsSync(path.join(postReleaseDirs.dataDir, '.writer.lock'));
+          // Seed a legitimate abandoned upload temp to confirm post-release startup still recovers real orphans
+          const prMediaDir = path.join(postReleaseDirs.dataDir, 'media');
+          fs.mkdirSync(prMediaDir, { recursive: true });
+          const prOrphanPath = path.join(prMediaDir, `.${crypto.randomUUID()}.partial-4242-1767190000000`);
+          fs.writeFileSync(prOrphanPath, 'legitimate-abandoned-partial');
+          pr2 = await spawnR11Instance({ kind: 'desktop', dataDir: postReleaseDirs.dataDir, homeDir: prHome });
+          const pr2Ready = pr2.outcome.status === 'recovered' && Boolean(pr2.port);
+          const prOrphanCleaned = !fs.existsSync(prOrphanPath);
+          await pr2.stop();
+          pr2 = null;
+          postReleaseResult = {
+            preconditionOk: pr1Ready,
+            pr1Ready,
+            lockGoneAfterClose,
+            pr2Ready,
+            prOrphanCleaned,
+            ok: pr1Ready && lockGoneAfterClose && pr2Ready && prOrphanCleaned,
+          };
+        } finally {
+          if (pr2) await pr2.stop();
+          if (pr1) await pr1.stop();
+        }
+
+        const r11PreconditionsOk = r11Scenarios.every((s) => s.preconditionOk) && postReleaseResult.preconditionOk;
+        const r11AllOk = r11PreconditionsOk && r11Scenarios.every((s) => s.ok) && postReleaseResult.ok;
+
+        // 10. OM-16B.2-R1 (R1.2): Producer-strict UUID v4 (lowercase, version 4, variant 8/9/a/b) & canonical decimal numbers
+        const r12WitnessSpecs = [
+          {
+            id: 'media-bad-version',
+            relPath: 'media/.12345678-1234-0123-8123-123456789abc.partial-4242-1767190000000',
+            content: Buffer.from(`R12-WITNESS-MEDIA-VER-${i}`),
+          },
+          {
+            id: 'media-bad-variant',
+            relPath: 'media/.12345678-1234-4123-1123-123456789abc.partial-4242-1767190000000',
+            content: Buffer.from(`R12-WITNESS-MEDIA-VAR-${i}`),
+          },
+          {
+            id: 'media-zero-ms',
+            relPath: 'media/.12345678-1234-4123-8123-123456789abc.partial-4242-0000000000000',
+            content: Buffer.from(`R12-WITNESS-MEDIA-MS0-${i}`),
+          },
+          {
+            id: 'assets-bad-version',
+            relPath: 'assets/.12345678-1234-0123-8123-123456789abc.png.logo-tmp-4242-1767190000000-deadbeef',
+            content: Buffer.from(`R12-WITNESS-ASSETS-VER-${i}`),
+          },
+          {
+            id: 'assets-bad-variant',
+            relPath: 'assets/.12345678-1234-4123-1123-123456789abc.png.logo-tmp-4242-1767190000000-deadbeef',
+            content: Buffer.from(`R12-WITNESS-ASSETS-VAR-${i}`),
+          },
+          {
+            id: 'assets-zero-ms',
+            relPath: 'assets/.12345678-1234-4123-8123-123456789abc.png.logo-tmp-4242-0000000000000-deadbeef',
+            content: Buffer.from(`R12-WITNESS-ASSETS-MS0-${i}`),
+          },
+        ].map((w) => ({ ...w, sha256: sha256Buf(w.content) }));
+
+        const seedR12Tree = (rootDataDir) => {
+          fs.mkdirSync(path.join(rootDataDir, 'media'), { recursive: true });
+          fs.mkdirSync(path.join(rootDataDir, 'assets'), { recursive: true });
+          for (const w of r12WitnessSpecs) {
+            fs.writeFileSync(path.join(rootDataDir, w.relPath), w.content);
+          }
+          // Valid producer controls (all 4 RFC 4122 variants 8/9/a/b + PNG/JPG/WebP)
+          const validControls = [
+            `media/.${crypto.randomUUID()}.partial-4242-1767190000000`,
+            `assets/.${crypto.randomUUID()}.png.logo-tmp-4242-1767190000000-deadbeef`,
+            `assets/.${crypto.randomUUID()}.jpg.logo-tmp-4242-1767190000000-deadbeef`,
+            `assets/.${crypto.randomUUID()}.webp.logo-tmp-4242-1767190000000-deadbeef`,
+          ];
+          for (const rel of validControls) {
+            fs.writeFileSync(path.join(rootDataDir, rel), 'valid-producer-orphan');
+          }
+          // Canonical assets PNG/JPG/WebP preserved
+          const canonicalFiles = [
+            { rel: `assets/${crypto.randomUUID()}.png`, buf: createSyntheticPngWithTag(`r12-keep-png-${i}`) },
+            { rel: `assets/${crypto.randomUUID()}.jpg`, buf: createSyntheticJpgWithTag(`r12-keep-jpg-${i}`) },
+            { rel: `assets/${crypto.randomUUID()}.webp`, buf: createSyntheticWebpWithTag(`r12-keep-webp-${i}`) },
+          ].map((c) => ({ ...c, sha256: sha256Buf(c.buf) }));
+          for (const c of canonicalFiles) {
+            fs.writeFileSync(path.join(rootDataDir, c.rel), c.buf);
+          }
+          return { validControls, canonicalFiles };
+        };
+
+        const checkR12TreeState = (rootDataDir, validControls, canonicalFiles) => {
+          const witnessesPreserved = r12WitnessSpecs.map((w) => {
+            const fp = path.join(rootDataDir, w.relPath);
+            const exists = fs.existsSync(fp);
+            const bytesOk = exists && sha256Buf(fs.readFileSync(fp)) === w.sha256;
+            return { id: w.id, relPath: w.relPath, exists, bytesOk };
+          });
+          const controlsCleanedCount = validControls.filter((rel) => !fs.existsSync(path.join(rootDataDir, rel))).length;
+          const canonicalIntactCount = canonicalFiles.filter((c) => {
+            const fp = path.join(rootDataDir, c.rel);
+            return fs.existsSync(fp) && sha256Buf(fs.readFileSync(fp)) === c.sha256;
+          }).length;
+          return {
+            witnessesPreservedCount: witnessesPreserved.filter((w) => w.exists && w.bytesOk).length,
+            witnessesPreserved,
+            controlsCleanedCount,
+            canonicalIntactCount,
+            ok: witnessesPreserved.every((w) => w.exists && w.bytesOk)
+              && controlsCleanedCount === validControls.length
+              && canonicalIntactCount === canonicalFiles.length,
+          };
+        };
+
+        // R1.2a: Automatic startup #1 + second restart #2 on compiled engine
+        const r12AutoDirs = createIsolatedRuntimeDir(`om16b2r1-r12-auto-${i}-`);
+        extraTempDirs.push(r12AutoDirs);
+        const r12SeedAuto = seedR12Tree(r12AutoDirs.dataDir);
+        let r12Eng1 = null;
+        let r12Eng2 = null;
+        let r12Restart1State = null;
+        let r12Restart2State = null;
+        try {
+          r12Eng1 = await spawnIsolatedEngine({ dataDir: r12AutoDirs.dataDir, keepDir: true, buildRoot });
+          r12Restart1State = checkR12TreeState(r12AutoDirs.dataDir, r12SeedAuto.validControls, r12SeedAuto.canonicalFiles);
+          await r12Eng1.stop();
+          r12Eng1 = null;
+
+          r12Eng2 = await spawnIsolatedEngine({ dataDir: r12AutoDirs.dataDir, keepDir: true, buildRoot });
+          r12Restart2State = checkR12TreeState(r12AutoDirs.dataDir, r12SeedAuto.validControls, r12SeedAuto.canonicalFiles);
+          await r12Eng2.stop();
+          r12Eng2 = null;
+        } finally {
+          if (r12Eng2) await r12Eng2.stop();
+          if (r12Eng1) await r12Eng1.stop();
+        }
+
+        // R1.2b: Direct sync & async cleanup parity on identical trees
+        const r12SyncDir = createIsolatedRuntimeDir(`om16b2r1-r12-sync-${i}-`);
+        const r12AsyncDir = createIsolatedRuntimeDir(`om16b2r1-r12-async-${i}-`);
+        extraTempDirs.push(r12SyncDir, r12AsyncDir);
+        const r12SeedSync = seedR12Tree(r12SyncDir.dataDir);
+        const r12SeedAsync = seedR12Tree(r12AsyncDir.dataDir);
+        const r12RemovedSync = cleanupOrphanTempsSync(r12SyncDir.dataDir).map((p) => path.relative(r12SyncDir.dataDir, p)).sort();
+        const r12RemovedAsync = (await cleanupOrphanTemps(r12AsyncDir.dataDir)).map((p) => path.relative(r12AsyncDir.dataDir, p)).sort();
+        const r12SyncState = checkR12TreeState(r12SyncDir.dataDir, r12SeedSync.validControls, r12SeedSync.canonicalFiles);
+        const r12AsyncState = checkR12TreeState(r12AsyncDir.dataDir, r12SeedAsync.validControls, r12SeedAsync.canonicalFiles);
+        const r12SyncRemovedExact = JSON.stringify(r12RemovedSync) === JSON.stringify([...r12SeedSync.validControls].sort());
+        const r12AsyncRemovedExact = JSON.stringify(r12RemovedAsync) === JSON.stringify([...r12SeedAsync.validControls].sort());
+        const r12StrictOk = Boolean(r12Restart1State?.ok)
+          && Boolean(r12Restart2State?.ok)
+          && r12SyncState.ok
+          && r12AsyncState.ok
+          && r12SyncRemovedExact
+          && r12AsyncRemovedExact;
+
         const allLogoFormatsCleaned = realLogoPngKill.existedBeforeKill
           && realLogoPngKill.existsAfterKill
           && realLogoPngCleanedAuto
@@ -3050,6 +3629,9 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         if (secondRestartAndParityOk) secondRestartAndParityOkCount += 1;
         if (boundariesSafeOk) boundariesSafeOkCount += 1;
         if (activeLockRecoveryAndDeleteErrOk) activeLockRecoveryAndDeleteErrOkCount += 1;
+        if (r11PreconditionsOk) r11PreconditionsCompleteCount += 1;
+        if (r11AllOk) r11AllScenariosOkCount += 1;
+        if (r12StrictOk) r12StrictWitnessesOkCount += 1;
 
         runEvidence.push({
           attempt: i + 1,
@@ -3107,6 +3689,23 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
             deleteErrorMockHits: { sync: syncMockHits, async: asyncMockHits },
             ok: activeLockRecoveryAndDeleteErrOk,
           },
+          r11CrossInstance: {
+            preconditionsOk: r11PreconditionsOk,
+            allOk: r11AllOk,
+            scenarios: r11Scenarios,
+            postReleaseRecovery: postReleaseResult,
+          },
+          r12StrictProducerWitnesses: {
+            ok: r12StrictOk,
+            restart1WitnessesPreserved: r12Restart1State?.witnessesPreservedCount ?? 0,
+            restart2WitnessesPreserved: r12Restart2State?.witnessesPreservedCount ?? 0,
+            restart1ControlsCleaned: r12Restart1State?.controlsCleanedCount ?? 0,
+            syncWitnessesPreserved: r12SyncState.witnessesPreservedCount,
+            asyncWitnessesPreserved: r12AsyncState.witnessesPreservedCount,
+            syncRemovedExact: r12SyncRemovedExact,
+            asyncRemovedExact: r12AsyncRemovedExact,
+            restart1Details: r12Restart1State?.witnessesPreserved ?? [],
+          },
         });
       } finally {
         if (engine) await engine.stop();
@@ -3118,6 +3717,7 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
     const sufficientAttempts = validAttempts === attempts && validAttempts >= 1;
     const partialObservationComplete = sufficientAttempts && realPartialObservedCount === attempts && realPartialExistsAfterKillCount === attempts;
     const logoWriterObservationComplete = sufficientAttempts && realLogoWriterObservedCount === attempts;
+    const r11ObservationComplete = sufficientAttempts && r11PreconditionsCompleteCount === attempts;
 
     const assertions = [
       makeAssertion({
@@ -3172,6 +3772,24 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         status: (sufficientAttempts && activeLockRecoveryAndDeleteErrOkCount === attempts) ? 'PASS' : 'FAIL',
         level: 'integration-concurrency-fault',
       }),
+      makeAssertion({
+        id: 'H02.3-A7-CROSS-INSTANCE-ACTIVE-UPLOAD-PROTECTED',
+        description: 'Autoridad única de escritura entre Vite (dev/preview), escritorio compilado y proceso auxiliar: protege subidas activas en las 4 combinaciones (preview->preview, dev->preview, preview->desktop, desktop->preview), instancia única, llamada auxiliar y liberación limpia',
+        expected: `${attempts}/${attempts} intentos completos`,
+        actual: `preconditions=${r11PreconditionsCompleteCount}/${validAttempts}, allScenariosOk=${r11AllScenariosOkCount}/${validAttempts}`,
+        status: !r11ObservationComplete
+          ? 'INCONCLUSIVE'
+          : (r11AllScenariosOkCount === attempts ? 'PASS' : 'FAIL'),
+        level: 'multi-process-vite-desktop',
+      }),
+      makeAssertion({
+        id: 'H02.3-A8-PRODUCER-STRICT-UUIDV4-AND-CANONICAL-NUMBERS',
+        description: 'Reglas nuevas restringidas a UUID v4 minúsculas (versión 4, variante 8/9/a/b) y decimales canónicos sin ceros a la izquierda: preserva 6/6 testigos por intento (18/18) en arranque, 2.º reinicio y paridad sync/async, limpiando controles válidos',
+        expected: `${attempts}/${attempts} (6/6 testigos preservados y 4/4 controles limpiados por intento)`,
+        actual: `${r12StrictWitnessesOkCount}/${validAttempts}`,
+        status: (sufficientAttempts && r12StrictWitnessesOkCount === attempts) ? 'PASS' : 'FAIL',
+        level: 'process-restart-and-parity',
+      }),
     ];
 
     const hasInconclusive = assertions.some((a) => a.status === 'INCONCLUSIVE');
@@ -3180,14 +3798,14 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
 
     results.push(buildCaseRecord({
       caseId: 'V-H02.3',
-      title: 'Limpieza segura en arranque de temporales interrumpidos (.partial-* por SIGKILL real y .logo-tmp-* PNG/JPG/WebP), límites y protección de carga activa',
-      testLevel: 'proceso hijo real con SIGKILL + doble reinicio Graphics Engine + paridad sync/async + límites de filesystem',
-      scopeBoundary: 'Distingue interrupción real por SIGKILL en POST /api/station/media y escritor hijo PNG de temporales JPG/WebP derivados de uniqueTempPath; mide limpieza automática en arranque antes de cualquier llamada manual.',
-      precondition: 'Medios y logos canónicos (PNG/JPG/WebP), subida chunked en vuelo, escritor hijo logo-tmp, señuelos, symlinks, testigo externo y controles de concurrencia/bloqueo.',
-      stimulus: 'SIGKILL al motor en carga activa y a escritor hijo logo-tmp, Reinicio #1 automático, carga activa concurrente con llamada de segundo proceso, Reinicio #2 idempotente, paridad sync/async, recuperación bloqueada y fallo de borrado.',
-      expected: 'Limpieza automática de .partial-* (media/) y .logo-tmp-* PNG/JPG/WebP (assets/) en Reinicio #1 conservando canónicos, señuelos, symlinks, testigo externo, carga activa y recuperación bloqueada.',
+      title: 'Limpieza segura en arranque de temporales interrumpidos (.partial-* por SIGKILL real y .logo-tmp-* PNG/JPG/WebP), límites, autoridad única Vite/escritorio y testigos estrictos UUID v4',
+      testLevel: 'proceso hijo real con SIGKILL + multi-proceso Vite/escritorio + doble reinicio + paridad sync/async + límites de filesystem',
+      scopeBoundary: 'Distingue interrupción real por SIGKILL en POST /api/station/media y escritor hijo PNG de temporales JPG/WebP derivados de uniqueTempPath; verifica autoridad única multi-proceso Vite dev/preview y escritorio compilado y 6 testigos por intento.',
+      precondition: 'Medios y logos canónicos (PNG/JPG/WebP), subida en vuelo con Content-Length, escritor hijo logo-tmp, matriz multi-proceso Vite/escritorio, testigos UUID versión/variante/ms=0, señuelos, symlinks y controles de concurrencia/bloqueo.',
+      stimulus: 'SIGKILL en carga activa y escritor hijo logo-tmp, Reinicio #1 automático, matriz de 2.ª instancia durante carga activa, proceso auxiliar, Reinicio #2 idempotente, paridad sync/async, recuperación bloqueada y fallo de borrado.',
+      expected: 'Limpieza automática de .partial-* (media/) y .logo-tmp-* PNG/JPG/WebP (assets/) restringida a UUID v4 y decimales canónicos, conservando cargas activas entre instancias, 6/6 testigos por intento, canónicos, señuelos, symlinks y recuperación bloqueada.',
       observed: allPassed
-        ? `Propiedad verificada en ${validAttempts}/${attempts} intentos: .partial-* tras SIGKILL real (${realSigkillPartialCleaned}/${validAttempts}) y .logo-tmp-* PNG/JPG/WebP (${logoTmpAllFormatsCleanedCount}/${validAttempts}) limpiados automáticamente, 2.º reinicio idempotente y paridad sync/async OK, límites/symlinks/testigo preservados y carga activa/bloqueo/error de borrado protegidos.`
+        ? `Propiedad verificada en ${validAttempts}/${attempts} intentos: .partial-* tras SIGKILL real (${realSigkillPartialCleaned}/${validAttempts}) y .logo-tmp-* PNG/JPG/WebP (${logoTmpAllFormatsCleanedCount}/${validAttempts}) limpiados automáticamente, autoridad única Vite/escritorio OK (${r11AllScenariosOkCount}/${validAttempts}), testigos UUID v4/decimal preservados (${r12StrictWitnessesOkCount}/${validAttempts}), 2.º reinicio idempotente y paridad sync/async OK.`
         : `En ${validAttempts}/${attempts} intentos: fallaron [${failedIds.join(', ') || 'ninguno'}]${hasInconclusive ? ' (con observaciones inconclusas)' : ''}.`,
       harnessStatus: sufficientAttempts ? HARNESS_STATUS.PASS : HARNESS_STATUS.FAIL,
       executionStatus: EXECUTION_STATUS.EXECUTED,
@@ -3197,7 +3815,7 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
           ? PRODUCT_RESULT.INCONCLUSIVE
           : PRODUCT_RESULT.DEFECT_REPRODUCED,
       productStatusReason: allPassed
-        ? 'Recuperación segura de temporales interrumpidos (OM-16B.2 / H02.3) verificada en los 6 contratos obligatorios.'
+        ? 'Recuperación segura de temporales interrumpidos (OM-16B.2 + R1 / H02.3) verificada en los 8 contratos obligatorios.'
         : `Violaciones detectadas en H02.3: ${failedIds.join(', ') || 'observación inconclusa'}.`,
       reproFrequency: allPassed ? `0/${validAttempts} defectos` : `${validAttempts}/${validAttempts} intentos con violaciones`,
       assertions,
