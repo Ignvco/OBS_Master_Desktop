@@ -43,6 +43,7 @@ async function fetchMediaRaw(engine, url) {
 
 export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, buildRoot = null, cases = null } = {}) {
   const { cleanupOrphanTemps } = await import('../../../src/server/atomicStorage.ts');
+  const { isLibrary } = await import('../../../src/utils/libraryCatalog.ts');
   const results = [];
   const wantCase = (id) => !cases || cases.includes(id.toUpperCase());
 
@@ -1431,6 +1432,7 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
     let postCommitCrashRecoveryOkCount = 0;
     let lateAssetSaveAfterDeleteRejectedOkCount = 0;
     let commitOnValidatedDiskCatalogOkCount = 0;
+    let sameIdUrlDivergenceFailClosedOkCount = 0;
     const runEvidence = [];
 
     for (let i = 0; i < attempts; i += 1) {
@@ -2078,6 +2080,250 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
           r22CommitMedia.ok && r22CommitLib.ok && r22NewRefMedia.ok && r22NewRefLib.ok,
         );
 
+        // -----------------------------------------------------------------
+        // Scenario 8 (OM-16B.1 Closure): Same ID `X` points to `A` in memory
+        // and to distinct valid local UUID `C` in disk `library.json`.
+        // Tested independently on `media-delete` and `library asset.delete`
+        // + 4 controls (rename same URL, shared file across 2 IDs, coherent free,
+        // cold start without warm cache).
+        // -----------------------------------------------------------------
+        const runSameIdUrlDivergenceScenario = async (routeKind) => {
+          const dirsUrl = createIsolatedRuntimeDir(`om16b1-url-div-${routeKind}-`);
+          let engUrl = null;
+          try {
+            engUrl = await spawnIsolatedEngine({ dataDir: dirsUrl.dataDir, keepDir: true, buildRoot });
+            const aBytes = createSyntheticPngWithTag(`closure-img-A-${routeKind}-${i}`);
+            const aSha = sha256Buf(aBytes);
+            const upA = await engUrl.request('/api/station/media', {
+              method: 'POST',
+              headers: { 'Content-Type': 'image/png', 'X-File-Name': `closure-A-${routeKind}.png` },
+              body: aBytes,
+            });
+            if (upA.status !== 201 || !upA.json?.asset?.id) throw new Error(`Closure(${routeKind}) upload A failed: ${upA.status}`);
+            const entryX = upA.json.asset;
+            const aFilename = entryX.url.split('/').pop();
+            const aFilePath = path.join(dirsUrl.dataDir, 'media', aFilename);
+
+            // Populate warm cache so memory sees X -> A
+            const warmLibRes = await engUrl.request('/api/station/library');
+            if (warmLibRes.status !== 200) throw new Error(`Closure(${routeKind}) warm library failed`);
+
+            // Create distinct local PNG C with valid UUID path in media/ (keeping A untouched)
+            const cUuid = crypto.randomUUID();
+            const cFilename = `${cUuid}.png`;
+            const cUrl = `/api/station/media/${cFilename}`;
+            const cBytes = createSyntheticPngWithTag(`closure-img-C-${routeKind}-${i}-${cUuid}`);
+            const cSha = sha256Buf(cBytes);
+            const cFilePath = path.join(dirsUrl.dataDir, 'media', cFilename);
+            fs.writeFileSync(cFilePath, cBytes, { mode: 0o600 });
+
+            // Edit ONLY X.url on disk library.json -> C (same X.id, no other entry shares C)
+            const libPath = path.join(dirsUrl.dataDir, 'library.json');
+            const diskLib = JSON.parse(fs.readFileSync(libPath, 'utf8'));
+            diskLib.assets = diskLib.assets.map((entry) => (entry.id === entryX.id ? { ...entry, url: cUrl } : entry));
+            const diskLibValid = isLibrary(diskLib);
+            if (!diskLibValid) throw new Error(`Closure(${routeKind}) mutated disk library failed isLibrary`);
+            const mutatedDiskBytes = Buffer.from(JSON.stringify(diskLib, null, 2), 'utf8');
+            fs.writeFileSync(libPath, mutatedDiskBytes);
+
+            // Pre-delete checks: GET /library still shows X -> A, GET A 200 + SHA, GET C 200 + SHA
+            const preMemLib = (await engUrl.request('/api/station/library')).json?.library;
+            const preMemUrl = preMemLib?.assets?.find((a) => a.id === entryX.id)?.url ?? null;
+            const preGetA = await fetchMediaRaw(engUrl, entryX.url);
+            const preGetC = await fetchMediaRaw(engUrl, cUrl);
+            const preChecksOk = Boolean(
+              diskLibValid
+              && preMemUrl === entryX.url
+              && preGetA.status === 200
+              && preGetA.sha256 === aSha
+              && preGetC.status === 200
+              && preGetC.sha256 === cSha
+              && aSha !== cSha,
+            );
+
+            // Request delete of X via the route under test
+            const delRes = routeKind === 'media-delete'
+              ? await engUrl.request('/api/station/media-delete', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ id: entryX.id }),
+                })
+              : await engUrl.request('/api/station/library', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ action: 'asset.delete', id: entryX.id }),
+                });
+
+            // Immediate checks (BEFORE restart): active view STILL X -> A, disk bytes unchanged, both A & C 200 + SHA, station stable
+            const immLibRes = await engUrl.request('/api/station/library');
+            const immHealthRes = await engUrl.request('/api/station/health');
+            const immMemUrl = immLibRes.json?.library?.assets?.find((a) => a.id === entryX.id)?.url ?? null;
+            const immGetA = await fetchMediaRaw(engUrl, entryX.url);
+            const immGetC = await fetchMediaRaw(engUrl, cUrl);
+            const diskBytesUnchanged = Buffer.compare(fs.readFileSync(libPath), mutatedDiskBytes) === 0;
+            const filesExistImmediate = fs.existsSync(aFilePath) && fs.existsSync(cFilePath);
+
+            // Restart engine: MUST read unaltered legitimate disk library.json (X -> C) and keep both A & C intact
+            await engUrl.stop();
+            engUrl = await spawnIsolatedEngine({ dataDir: dirsUrl.dataDir, keepDir: true, buildRoot });
+            const restartLibRes = await engUrl.request('/api/station/library');
+            const restartEntryX = restartLibRes.json?.library?.assets?.find((a) => a.id === entryX.id) ?? null;
+            const restartGetA = await fetchMediaRaw(engUrl, entryX.url);
+            const restartGetC = await fetchMediaRaw(engUrl, cUrl);
+
+            const ok = Boolean(
+              preChecksOk
+              && delRes.status === 409
+              && delRes.json?.code === 'MEDIA_DELETE_STATE_UNKNOWN'
+              && immHealthRes.status === 200
+              && immMemUrl === entryX.url
+              && diskBytesUnchanged
+              && filesExistImmediate
+              && immGetA.status === 200
+              && immGetA.sha256 === aSha
+              && immGetC.status === 200
+              && immGetC.sha256 === cSha
+              && restartEntryX?.url === cUrl
+              && restartEntryX?.isMissing === false
+              && restartGetA.status === 200
+              && restartGetA.sha256 === aSha
+              && restartGetC.status === 200
+              && restartGetC.sha256 === cSha,
+            );
+            return {
+              routeKind,
+              preChecksOk,
+              deleteStatus: delRes.status,
+              deleteCode: delRes.json?.code ?? null,
+              immediateActiveViewStillA: immMemUrl === entryX.url,
+              immediateDiskBytesUnchanged: diskBytesUnchanged,
+              immediateGetAStatus: immGetA.status,
+              immediateGetCStatus: immGetC.status,
+              immediateBothShaOk: immGetA.sha256 === aSha && immGetC.sha256 === cSha,
+              afterRestartDiskUrl: restartEntryX?.url ?? null,
+              afterRestartMatchesC: restartEntryX?.url === cUrl && restartEntryX?.isMissing === false,
+              afterRestartGetAStatus: restartGetA.status,
+              afterRestartGetCStatus: restartGetC.status,
+              afterRestartBothShaOk: restartGetA.sha256 === aSha && restartGetC.sha256 === cSha,
+              ok,
+            };
+          } finally {
+            if (engUrl) await engUrl.stop();
+            dirsUrl.cleanup();
+          }
+        };
+
+        const runSameIdPositiveControls = async () => {
+          const dirsCtrl = createIsolatedRuntimeDir('om16b1-url-div-ctrl-');
+          let engCtrl = null;
+          try {
+            engCtrl = await spawnIsolatedEngine({ dataDir: dirsCtrl.dataDir, keepDir: true, buildRoot });
+            // Control 1: Rename entry on disk without changing URL -> delete succeeds (200 -> 404)
+            const renBytes = createSyntheticPngWithTag(`closure-ctrl-rename-${i}`);
+            const upRen = await engCtrl.request('/api/station/media', {
+              method: 'POST',
+              headers: { 'Content-Type': 'image/png', 'X-File-Name': 'ctrl-rename.png' },
+              body: renBytes,
+            });
+            const aRen = upRen.json?.asset;
+            await engCtrl.request('/api/station/library');
+            const libPath = path.join(dirsCtrl.dataDir, 'library.json');
+            const dLib = JSON.parse(fs.readFileSync(libPath, 'utf8'));
+            dLib.assets = dLib.assets.map((e) => (e.id === aRen.id ? { ...e, name: 'Renombrado-misma-URL' } : e));
+            fs.writeFileSync(libPath, JSON.stringify(dLib, null, 2), 'utf8');
+            const delRen = await engCtrl.request('/api/station/media-delete', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id: aRen.id }),
+            });
+            const getRenAfter = await fetchMediaRaw(engCtrl, aRen.url);
+
+            // Control 2: Two legitimate IDs sharing same physical file -> deleting X succeeds (200) while file stays 200 for Y
+            const shBytes = createSyntheticPngWithTag(`closure-ctrl-shared-${i}`);
+            const shSha = sha256Buf(shBytes);
+            const upSh = await engCtrl.request('/api/station/media', {
+              method: 'POST',
+              headers: { 'Content-Type': 'image/png', 'X-File-Name': 'ctrl-shared.png' },
+              body: shBytes,
+            });
+            const aSh = upSh.json?.asset;
+            const aliasYId = `closure-shared-alias-${i}`;
+            const saveAlias = await engCtrl.request('/api/station/library', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                action: 'asset.save',
+                asset: { ...aSh, id: aliasYId, name: 'Alias Y legítimo' },
+              }),
+            });
+            const delSh = await engCtrl.request('/api/station/media-delete', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id: aSh.id }),
+            });
+            const getShAfter = await fetchMediaRaw(engCtrl, aSh.url);
+
+            // Control 3: Coherent free resource -> delete succeeds (200 -> 404)
+            const upFree = await engCtrl.request('/api/station/media', {
+              method: 'POST',
+              headers: { 'Content-Type': 'image/png', 'X-File-Name': 'ctrl-free.png' },
+              body: createSyntheticPngWithTag(`closure-ctrl-free-${i}`),
+            });
+            const aFree = upFree.json?.asset;
+            const delFree = await engCtrl.request('/api/station/media-delete', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id: aFree.id }),
+            });
+            const getFreeAfter = await fetchMediaRaw(engCtrl, aFree.url);
+
+            // Control 4: Cold start without warm cache -> upload, restart engine, immediately delete BEFORE any GET /library -> 200 -> 404
+            const upCold = await engCtrl.request('/api/station/media', {
+              method: 'POST',
+              headers: { 'Content-Type': 'image/png', 'X-File-Name': 'ctrl-cold.png' },
+              body: createSyntheticPngWithTag(`closure-ctrl-cold-${i}`),
+            });
+            const aCold = upCold.json?.asset;
+            await engCtrl.stop();
+            engCtrl = await spawnIsolatedEngine({ dataDir: dirsCtrl.dataDir, keepDir: true, buildRoot });
+            const delCold = await engCtrl.request('/api/station/media-delete', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id: aCold.id }),
+            });
+            const getColdAfter = await fetchMediaRaw(engCtrl, aCold.url);
+
+            return {
+              renameSameUrlOk: delRen.status === 200 && getRenAfter.status === 404,
+              sharedTwoIdsOk: saveAlias.status === 200 && delSh.status === 200 && getShAfter.status === 200 && getShAfter.sha256 === shSha,
+              coherentFreeOk: delFree.status === 200 && getFreeAfter.status === 404,
+              coldNoCacheOk: delCold.status === 200 && getColdAfter.status === 404,
+              ok: Boolean(
+                delRen.status === 200
+                && getRenAfter.status === 404
+                && saveAlias.status === 200
+                && delSh.status === 200
+                && getShAfter.status === 200
+                && getShAfter.sha256 === shSha
+                && delFree.status === 200
+                && getFreeAfter.status === 404
+                && delCold.status === 200
+                && getColdAfter.status === 404,
+              ),
+            };
+          } finally {
+            if (engCtrl) await engCtrl.stop();
+            dirsCtrl.cleanup();
+          }
+        };
+
+        const closureUrlDivMedia = await runSameIdUrlDivergenceScenario('media-delete');
+        const closureUrlDivLib = await runSameIdUrlDivergenceScenario('library-asset-delete');
+        const closureUrlDivControls = await runSameIdPositiveControls();
+        const sameIdUrlDivergenceFailClosedOk = Boolean(
+          closureUrlDivMedia.ok && closureUrlDivLib.ok && closureUrlDivControls.ok,
+        );
+
         validAttempts += 1;
         if (catFailStrictOk) catalogFailStrictOkCount += 1;
         if (physFailStrictOk) physicalFailAndSingleRetryOkCount += 1;
@@ -2089,6 +2335,7 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         if (postCommitOk) postCommitCrashRecoveryOkCount += 1;
         if (lateAssetSaveAfterDeleteRejectedOk) lateAssetSaveAfterDeleteRejectedOkCount += 1;
         if (commitOnValidatedDiskCatalogOk) commitOnValidatedDiskCatalogOkCount += 1;
+        if (sameIdUrlDivergenceFailClosedOk) sameIdUrlDivergenceFailClosedOkCount += 1;
 
         runEvidence.push({
           attempt: i + 1,
@@ -2165,6 +2412,12 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
             mediaDeleteNewDiskRefBlocked: r22NewRefMedia,
             libraryDeleteNewDiskRefBlocked: r22NewRefLib,
             ok: commitOnValidatedDiskCatalogOk,
+          },
+          sameIdUrlDivergenceFailClosed: {
+            mediaDelete: closureUrlDivMedia,
+            libraryAssetDelete: closureUrlDivLib,
+            positiveControls: closureUrlDivControls,
+            ok: sameIdUrlDivergenceFailClosedOk,
           },
         });
       } finally {
@@ -2257,6 +2510,14 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         status: sufficientAttempts && commitOnValidatedDiskCatalogOkCount === attempts ? 'PASS' : 'FAIL',
         level: 'integration-http-disk',
       }),
+      makeAssertion({
+        id: 'H02.2-A11-SAME-ID-URL-DIVERGENCE-FAIL-CLOSED',
+        description: 'Si para el mismo ID X la memoria apunta a A y library.json en disco apunta a C, ambas rutas responden 409 MEDIA_DELETE_STATE_UNKNOWN conservando A, C, vista activa y disco sin alterar, preservando los 4 controles positivos',
+        expected: `${attempts}/${attempts}`,
+        actual: `${sameIdUrlDivergenceFailClosedOkCount}/${validAttempts}`,
+        status: sufficientAttempts && sameIdUrlDivergenceFailClosedOkCount === attempts ? 'PASS' : 'FAIL',
+        level: 'integration-http-disk',
+      }),
     ];
 
     const failedIds = assertions.filter((a) => a.status !== 'PASS').map((a) => a.id);
@@ -2264,20 +2525,20 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
 
     results.push(buildCaseRecord({
       caseId: 'V-H02.2',
-      title: 'Coherencia transaccional ante fallos (catálogo/disco), concurrencia determinista, asset.save tardío, confirmación sobre catálogo validado en disco e interrupciones pre/post-commit',
+      title: 'Coherencia transaccional ante fallos (catálogo/disco), concurrencia determinista, asset.save tardío, catálogo validado en disco, divergencia de URL mismo ID e interrupciones pre/post-commit',
       testLevel: 'integración HTTP + Graphics Engine real + fallos POSIX + fronteras deterministas de reinicio',
-      scopeBoundary: 'Induce fallos y fronteras de interrupción exclusivamente sobre datos sintéticos en directorios temporales privados; verifica que cada fallo se activa efectivamente, cubre asset.save tardío y garantiza confirmación sobre el catálogo validado en disco.',
+      scopeBoundary: 'Induce fallos y fronteras de interrupción exclusivamente sobre datos sintéticos en directorios temporales privados; verifica que cada fallo se activa efectivamente, cubre asset.save tardío, confirmación sobre catálogo validado en disco y divergencia de URL para un mismo ID.',
       precondition: 'Recursos sintéticos validados + recurso de control intacto en motor aislado.',
-      stimulus: '1) Fallo de catálogo 503 + reinicio + reintento; 2) Fallo físico + reintento único; 3) Referencia primero vs baja primero (borrador y episodio) + carrera simultánea + control no interferencia; 4) Interrupción pre-commit y post-commit + doble reinicio; 5) asset.save tardío post-baja y orden inverso; 6) Edición externa válida en library.json (renombre de B y nueva referencia a A) antes de eliminar A por ambas rutas.',
-      expected: 'Cero pérdidas irreversibles, cero referencias colgantes ni fantasmas isMissing=true, conservación del nombre nuevo de B y bloqueo ante nueva referencia en disco, serialización coherente y recuperación idempotente en 1.º y 2.º reinicio.',
+      stimulus: '1) Fallo de catálogo 503 + reinicio + reintento; 2) Fallo físico + reintento único; 3) Referencia primero vs baja primero (borrador y episodio) + carrera simultánea + control no interferencia; 4) Interrupción pre-commit y post-commit + doble reinicio; 5) asset.save tardío post-baja y orden inverso; 6) Edición externa válida en library.json (renombre de B y nueva referencia a A); 7) Divergencia de URL (X->A en memoria vs X->C en disco) en ambas rutas + 4 controles.',
+      expected: 'Cero pérdidas irreversibles, cero referencias colgantes ni fantasmas isMissing=true, conservación del nombre nuevo de B, bloqueo 409 MEDIA_DELETE_STATE_UNKNOWN ante divergencia de URL para el mismo ID, serialización coherente y recuperación idempotente en 1.º y 2.º reinicio.',
       observed: allOk
-        ? `Propiedad verificada en ${validAttempts}/${attempts} intentos: todos los fallos inyectados activados y recuperados coherentemente, concurrencia determinista, asset.save tardío rechazado (409), confirmación sobre catálogo validado en disco (sin sobrescribir B) y recuperación pre/post-commit idempotente en doble reinicio.`
+        ? `Propiedad verificada en ${validAttempts}/${attempts} intentos: todos los fallos inyectados activados y recuperados coherentemente, concurrencia determinista, asset.save tardío rechazado (409), confirmación sobre catálogo validado en disco, divergencia de URL mismo ID bloqueada (409) y recuperación pre/post-commit idempotente en doble reinicio.`
         : `Incumplimientos en ${validAttempts}/${attempts} intentos: fallaron ${failedIds.length} aserciones (${failedIds.join(', ')}).`,
       harnessStatus: sufficientAttempts ? HARNESS_STATUS.PASS : HARNESS_STATUS.FAIL,
       executionStatus: EXECUTION_STATUS.EXECUTED,
       productResult: allOk ? PRODUCT_RESULT.PROPERTY_VERIFIED : PRODUCT_RESULT.DEFECT_REPRODUCED,
       productStatusReason: allOk
-        ? 'Coherencia transaccional, concurrencia determinista, bloqueo asset.save tardío, confirmación sobre catálogo validado en disco y recuperación pre/post-commit verificados al 100%.'
+        ? 'Coherencia transaccional, concurrencia determinista, bloqueo asset.save tardío, confirmación sobre catálogo validado en disco, cierre por divergencia de URL mismo ID y recuperación pre/post-commit verificados al 100%.'
         : `Violaciones detectadas: ${failedIds.join(', ')}.`,
       reproFrequency: allOk ? `0/${validAttempts} defectos` : `${validAttempts}/${validAttempts} intentos con violaciones`,
       assertions,
