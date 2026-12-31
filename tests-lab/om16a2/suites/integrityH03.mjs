@@ -11,7 +11,7 @@
  * - Explicit separation between real service-layer execution and UI-only AssetLibrarySpace/Preflight checks.
  */
 import { createIsolatedRuntimeDir, createLoopbackProxy, spawnIsolatedEngine } from '../lib/engineHarness.mjs';
-import { buildSyntheticEpisode, buildSyntheticStation } from '../lib/syntheticFixtures.mjs';
+import { buildSyntheticEpisode, buildSyntheticStation, createSyntheticPngWithTag } from '../lib/syntheticFixtures.mjs';
 import { createSeededRng, DEFAULT_SEED } from '../lib/stats.mjs';
 import {
   buildCaseRecord,
@@ -481,8 +481,14 @@ export async function runIntegrityH03({ attempts = 3, seed = DEFAULT_SEED, build
         const editInactiveWrites = proxy.getRequests();
         proxy.resetRequests();
 
-        // Link asset on active episode (ep3)
-        const ep3Linked = { ...ep3, assetIds: ['asset-synth-1'] };
+        // Link real synthetic asset on active episode (ep3)
+        const upH03 = await engine.request('/api/station/media', {
+          method: 'POST',
+          headers: { 'Content-Type': 'image/png', 'X-File-Name': `h03-link-${i}.png` },
+          body: createSyntheticPngWithTag(`h03-link-${i}`),
+        });
+        const linkedAssetId = upH03.json?.asset?.id || 'stdq-logo-oficial';
+        const ep3Linked = { ...ep3, assetIds: [linkedAssetId] };
         await LibraryService.saveEpisode(ep3Linked);
         handleUpdateEpisodeLikeApp(ep3Linked);
         await epQueue;
@@ -498,7 +504,7 @@ export async function runIntegrityH03({ attempts = 3, seed = DEFAULT_SEED, build
           JSON.stringify(finalEp1?.rundown?.map((b) => b.id)) === JSON.stringify(expectedEp1Order)
           && finalEp2?.subtitle === `EditInactive-${i}`
           && finalStationEp?.id === ep3.id
-          && finalStationEp?.assetIds?.includes('asset-synth-1'),
+          && finalStationEp?.assetIds?.includes(linkedAssetId),
         );
         const createLibPosts = createWrites.filter((r) => r.route === '/api/station/library' && r.method === 'POST').length;
         const linkLibPosts = linkActiveWrites.filter((r) => r.route === '/api/station/library' && r.method === 'POST').length;
@@ -513,7 +519,7 @@ export async function runIntegrityH03({ attempts = 3, seed = DEFAULT_SEED, build
           attempt: i + 1,
           ep1PreservedAfter5ReordersAndSwitch: JSON.stringify(finalEp1?.rundown?.map((b) => b.id)) === JSON.stringify(expectedEp1Order),
           ep2InactiveEditPreserved: finalEp2?.subtitle === `EditInactive-${i}`,
-          activeStationIsEp3Linked: finalStationEp?.id === ep3.id && finalStationEp?.assetIds?.includes('asset-synth-1'),
+          activeStationIsEp3Linked: finalStationEp?.id === ep3.id && finalStationEp?.assetIds?.includes(linkedAssetId),
           writeCounts: {
             fiveReordersAndSwitch: {
               stationPatch: reorderAndSwitchReqs.filter((r) => r.route === '/api/station/state' && r.method === 'PATCH').length,

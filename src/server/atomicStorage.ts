@@ -28,6 +28,11 @@ export type PersistenceErrorCode =
   | 'WRITER_LOCKED'
   | 'RECOVERY_LOCKED'
   | 'QUEUE_OVERLOADED'
+  | 'MEDIA_IN_USE_PUBLISHED'
+  | 'MEDIA_IN_USE'
+  | 'MEDIA_DELETE_STATE_UNKNOWN'
+  | 'MEDIA_REFERENCE_NOT_FOUND'
+  | 'MEDIA_REFERENCE_STATE_UNKNOWN'
   | 'IO_ERROR';
 
 export class PersistenceError extends Error {

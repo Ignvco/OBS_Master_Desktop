@@ -11,7 +11,18 @@ import { DATA_DIRECTORY } from './runtimePaths.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isEpisode, isLibrary, upsertEpisode, STATION_BYTES, RESTORE_BYTES, restoreSizeError } from '../utils/libraryCatalog.ts';
 import { readLibrary, libraryWithStatus, mutateLibrary, resetLibraryCache } from './libraryStore.ts';
-import { deleteMediaFile, serveMedia, uploadMedia, MAX_MEDIA_BYTES } from './mediaStore.ts';
+import {
+  deleteMediaFile,
+  serveMedia,
+  uploadMedia,
+  MAX_MEDIA_BYTES,
+  assertAssetDeletable,
+  executeSafeMediaDelete,
+  recoverPendingMediaDeletes,
+  validateNewlyIntroducedEpisodeSaveRefs,
+  validateNewlyIntroducedPresetSaveRefs,
+  validateNewlyIntroducedStationPatchRefs,
+} from './mediaStore.ts';
 import {
   createBackup,
   inspectBackups,
@@ -22,6 +33,7 @@ import {
   type RecoveryStartupResult,
 } from './recovery.ts';
 import { readStudioPresets, mutateStudioPresets } from './studioPresetsStore.ts';
+import { validStudioPreset } from '../utils/studioPresets.ts';
 import {
   applyPublication,
   saveRevision,
@@ -352,7 +364,8 @@ export function ensureStationReady(): Promise<RecoveryStartupResult> {
           cached = null;
         } else {
           recoveryLockState = { blocked: false, action: result.action };
-          if (result.recovered) {
+          const mediaRecovery = recoverPendingMediaDeletes(DATA_DIRECTORY);
+          if (result.recovered || mediaRecovery.recoveredCount > 0) {
             cached = null;
             resetLibraryCache();
           }
@@ -1023,6 +1036,20 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
             return;
           }
           try {
+            if (
+              parsed
+              && typeof parsed === 'object'
+              && !Array.isArray(parsed)
+              && (parsed as { action?: unknown }).action === 'save'
+              && validStudioPreset((parsed as { preset?: unknown }).preset)
+            ) {
+              validateNewlyIntroducedPresetSaveRefs({
+                preset: (parsed as { preset: Parameters<typeof validateNewlyIntroducedPresetSaveRefs>[0]['preset'] }).preset,
+                existingPresets: readStudioPresets(),
+                getLibrary: () => readLibrary(),
+                dataDir: DATA_DIRECTORY,
+              });
+            }
             json(res, 200, { presets: mutateStudioPresets(parsed) });
           } catch (e: any) {
             if (e instanceof PersistenceError) {
@@ -1065,6 +1092,48 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
             return;
           }
           try {
+            // OM-16B.1 (H02.1): Prevent POST /api/station/library { action: 'asset.delete' } from bypassing
+            // server-side reference protection or silently stripping episode links for referenced assets.
+            if (action && typeof action === 'object' && action.action === 'asset.delete') {
+              if (typeof action.id !== 'string') throw new Error('Identificador inválido.');
+              let currentLibrary: ReturnType<typeof readLibrary>;
+              let currentStation: StationDocument | null;
+              let currentPresets: ReturnType<typeof readStudioPresets>;
+              try {
+                currentLibrary = readLibrary();
+                currentStation = load();
+                currentPresets = readStudioPresets();
+              } catch {
+                throw new PersistenceError(
+                  'MEDIA_DELETE_STATE_UNKNOWN',
+                  'No se puede verificar si el recurso está en uso porque el estado de la estación, catálogo o estilos no es legible.',
+                  409,
+                );
+              }
+              const targetAsset = currentLibrary.assets.find(a => a.id === action.id);
+              if (targetAsset) {
+                assertAssetDeletable(targetAsset, {
+                  station: currentStation,
+                  library: currentLibrary,
+                  studioPresets: currentPresets,
+                });
+              }
+            } else if (action && typeof action === 'object' && action.action === 'episode.save' && isEpisode(action.episode)) {
+              // OM-16B.1 (H02.2): Reject late episode writes that newly introduce deleted/missing assetIds or media URLs.
+              const currentLibrary = readLibrary();
+              let currentStation: StationDocument | null = null;
+              try {
+                currentStation = load();
+              } catch {
+                currentStation = null;
+              }
+              validateNewlyIntroducedEpisodeSaveRefs({
+                episode: action.episode,
+                library: currentLibrary,
+                station: currentStation,
+                dataDir: DATA_DIRECTORY,
+              });
+            }
             json(res, 200, { library: mutateLibrary(action) });
           } catch (err: any) {
             if (err instanceof PersistenceError) {
@@ -1133,33 +1202,41 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
           try {
             const { id } = JSON.parse(body);
             if (typeof id !== 'string') throw new Error('Recurso inválido');
-            const asset = libraryWithStatus().assets.find(a => a.id === id);
-            if (!asset) throw new Error('Recurso no encontrado');
-            // Broadcast Guardian server-side bypass guard (06.1 / F06-27 / F06-37):
-            // Never delete a media asset still referenced by published graphics.
+            let currentLibrary: ReturnType<typeof readLibrary>;
             try {
-              const current = load();
-              const publishedSnapshot = JSON.stringify({
-                components: current?.components ?? {},
-                customComponents: current?.customComponents ?? {},
-              });
-              if (asset.url && publishedSnapshot.includes(asset.url)) {
-                json(res, 409, {
-                  error: 'No se puede eliminar un recurso multimedia referenciado por una gráfica publicada.',
-                  code: 'MEDIA_IN_USE_PUBLISHED',
-                });
-                return;
-              }
+              currentLibrary = readLibrary();
             } catch {
-              // If station document is unreadable (corrupt/locked), block destructive media deletion safely
               json(res, 409, {
-                error: 'No se puede verificar si el recurso está en uso porque el estado publicado no es legible.',
+                error: 'No se puede verificar si el recurso está en uso porque el catálogo no es legible.',
                 code: 'MEDIA_DELETE_STATE_UNKNOWN',
               });
               return;
             }
-            await deleteMediaFile(asset.url);
-            const library = mutateLibrary({ action: 'asset.delete', id });
+            const asset = currentLibrary.assets.find(a => a.id === id);
+            if (!asset) throw new Error('Recurso no encontrado');
+            // OM-16B.1 (H02.1 + H02.2): Verify ALL active & recoverable references inside the serialized
+            // write queue (fail-closed if station or presets cannot be read) and execute crash-safe
+            // two-phase staged deletion with rollback on catalog persistence failure.
+            let currentStation: StationDocument | null;
+            let currentPresets: ReturnType<typeof readStudioPresets>;
+            try {
+              currentStation = load();
+              currentPresets = readStudioPresets();
+            } catch {
+              json(res, 409, {
+                error: 'No se puede verificar si el recurso está en uso porque el estado publicado o estilos no es legible.',
+                code: 'MEDIA_DELETE_STATE_UNKNOWN',
+              });
+              return;
+            }
+            const library = await executeSafeMediaDelete({
+              dataDir: DATA_DIRECTORY,
+              asset,
+              station: currentStation,
+              library: currentLibrary,
+              studioPresets: currentPresets,
+              commitCatalogDelete: assetId => mutateLibrary({ action: 'asset.delete', id: assetId }),
+            });
             json(res, 200, { library });
           } catch (err: any) {
             if (!res.headersSent) {
@@ -1404,6 +1481,14 @@ export function stationMiddleware(req: IncomingMessage, res: ServerResponse, nex
           const cleanPatch = Object.fromEntries(
             Object.entries(patch).filter(([k]) => k !== 'expectedRevision' && k !== 'expectedEpoch'),
           );
+          if (restore === undefined) {
+            validateNewlyIntroducedStationPatchRefs({
+              previous,
+              patch: cleanPatch,
+              getLibrary: () => readLibrary(),
+              dataDir: DATA_DIRECTORY,
+            });
+          }
           let newState: Record<string, unknown> = { ...(previous || {}), ...cleanPatch };
           // B01-GRD-001 (09D.1): A generic data PATCH MUST NEVER auto-confirm OBS visibility.
           // Live status mirrors ONLY verified runtime OBS visibility state established via /api/station/obs-visibility.
