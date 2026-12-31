@@ -4,19 +4,17 @@
  * Windows transient rename retry, orphan temp cleanup, serialized write queues, and structured errors.
  */
 import { randomBytes } from 'node:crypto';
-import {
+import fs, {
   closeSync,
   fsyncSync,
   mkdirSync,
   openSync,
-  readdirSync,
   renameSync,
-  rmSync,
   unlinkSync,
   writeSync,
 } from 'node:fs';
-import { mkdir, open, readdir, rename, rm, unlink } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
+import fsPromises, { mkdir, open, rename, unlink } from 'node:fs/promises';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 
 export type PersistenceErrorCode =
   | 'ENOSPC'
@@ -64,6 +62,36 @@ export interface StorageFaultHooks {
   afterRename?: (target: string) => void | Promise<void>;
   beforeDirSync?: (target: string, parentDir: string) => void | Promise<void>;
   afterDirSync?: (target: string, parentDir: string) => void | Promise<void>;
+}
+
+/** Tracks in-process active temporary paths (uploads & atomic writes) so auxiliary cleanup calls never remove live files (OM-16B.2). */
+const activeTempPaths = new Map<string, number>();
+
+function expandActiveTempKeys(tempPath: string): string[] {
+  const abs = resolve(tempPath);
+  const keys = [abs];
+  try {
+    const realParent = fs.realpathSync(dirname(abs));
+    const realKey = join(realParent, basename(abs));
+    if (realKey !== abs) keys.push(realKey);
+  } catch {
+    // Parent directory may not exist yet before mkdirSync; resolved path is still tracked.
+  }
+  return keys;
+}
+
+export function registerActiveTempPath(tempPath: string): void {
+  for (const key of expandActiveTempKeys(tempPath)) {
+    activeTempPaths.set(key, (activeTempPaths.get(key) ?? 0) + 1);
+  }
+}
+
+export function unregisterActiveTempPath(tempPath: string): void {
+  for (const key of expandActiveTempKeys(tempPath)) {
+    const next = (activeTempPaths.get(key) ?? 0) - 1;
+    if (next <= 0) activeTempPaths.delete(key);
+    else activeTempPaths.set(key, next);
+  }
 }
 
 export function classifyFsError(err: unknown, context: string): PersistenceError {
@@ -174,6 +202,7 @@ export function atomicWriteFileSync(
   const temp = uniqueTempPath(absTarget, options?.tag ?? 'tmp');
   let fd: number | undefined;
   let created = false;
+  registerActiveTempPath(temp);
   try {
     mkdirSync(parent, { recursive: true });
     if (hooks?.beforeWrite) hooks.beforeWrite(absTarget, temp);
@@ -202,6 +231,8 @@ export function atomicWriteFileSync(
       try { unlinkSync(temp); } catch { /* ignore */ }
     }
     throw classifyFsError(err, basename(absTarget));
+  } finally {
+    unregisterActiveTempPath(temp);
   }
 }
 
@@ -222,6 +253,7 @@ export async function atomicWriteFile(
   const temp = uniqueTempPath(absTarget, options?.tag ?? 'tmp');
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   let created = false;
+  registerActiveTempPath(temp);
   try {
     await mkdir(parent, { recursive: true });
     if (hooks?.beforeWrite) await hooks.beforeWrite(absTarget, temp);
@@ -255,6 +287,8 @@ export async function atomicWriteFile(
       await unlink(temp).catch(() => undefined);
     }
     throw classifyFsError(err, basename(absTarget));
+  } finally {
+    unregisterActiveTempPath(temp);
   }
 }
 
@@ -313,75 +347,251 @@ export class SerializedQueue {
   }
 }
 
+export type OrphanTempDirScope = 'root' | 'media' | 'assets';
+
 const ORPHAN_FILE_PATTERN = /(^.*\.tmp$)|(^.*\.(tmp|restore-tmp)-[0-9]+-[0-9]+-[0-9a-f]+$)|(^.*\.restore-tmp$)|(^.*\.partial$)/;
+const UPLOAD_PARTIAL_TEMP_PATTERN =
+  /^\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.partial-[1-9][0-9]*-[0-9]{10,16}$/;
+const LOGO_ATOMIC_TEMP_PATTERN =
+  /^\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(png|jpg|webp)\.logo-tmp-[1-9][0-9]*-[0-9]{10,16}-[0-9a-f]{8}$/;
 const ORPHAN_DIR_PATTERN = /^(\.creating-|\.restore-stage-)/;
+const WRITER_LOCK_FILENAME = '.writer.lock';
+const RESTORE_JOURNAL_FILENAME = '.restore-journal.json';
+
+/**
+ * Shared directory-scoped orphan filename classifier used by BOTH `cleanupOrphanTempsSync`
+ * and `cleanupOrphanTemps` (OM-16B.2 / H02.3):
+ * - Preserves legacy `.tmp`, `.(tmp|restore-tmp)-*`, `.restore-tmp`, and `.partial` rules across root/media/assets.
+ * - Matches `uploadMedia` partials (`media/.<uuid>.partial-<pid>-<ms>`) ONLY inside `media/`.
+ * - Matches `storeLogo` atomic temps (`assets/.<uuid>.<png|jpg|webp>.logo-tmp-<pid>-<ms>-<8hex>`) ONLY inside `assets/`.
+ * - Never matches canonical files, `.media-delete-tx-*`, `.media-delete-staged-*`, backups, quarantine, or decoys.
+ */
+export function isOrphanTempFilename(scope: OrphanTempDirScope, name: string): boolean {
+  if (!name || name === '.' || name === '..' || name.includes('/') || name.includes('\\')) return false;
+  if (ORPHAN_FILE_PATTERN.test(name)) return true;
+  if (scope === 'media') return UPLOAD_PARTIAL_TEMP_PATTERN.test(name);
+  if (scope === 'assets') return LOGO_ATOMIC_TEMP_PATTERN.test(name);
+  return false;
+}
+
+function isInsideRealRoot(realRoot: string, candidateRealPath: string): boolean {
+  return candidateRealPath === realRoot || candidateRealPath.startsWith(realRoot + sep);
+}
+
+function isOwnedWriterLockRecord(rawText: string): boolean {
+  try {
+    const parsed = JSON.parse(rawText) as { pid?: unknown; instanceId?: unknown };
+    return Boolean(
+      parsed
+      && typeof parsed === 'object'
+      && !Array.isArray(parsed)
+      && typeof parsed.instanceId === 'string'
+      && parsed.instanceId.length > 0
+      && Number.isInteger(parsed.pid)
+      && parsed.pid === process.pid,
+    );
+  } catch {
+    return false;
+  }
+}
+
+function canSafelyCleanDataDirSync(root: string): string | null {
+  let rootStat: fs.Stats;
+  let realRoot: string;
+  try {
+    rootStat = fs.lstatSync(root);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return null;
+    realRoot = fs.realpathSync(root);
+  } catch {
+    return null;
+  }
+
+  // Respect pending / locked recovery state: never sweep while .restore-journal.json is present or unverifiable.
+  const journalPath = join(root, RESTORE_JOURNAL_FILENAME);
+  try {
+    fs.lstatSync(journalPath);
+    return null;
+  } catch (err: any) {
+    if (err?.code !== 'ENOENT') return null;
+  }
+
+  // Cross-process single-writer ownership check: if .writer.lock exists, only the owning process may clean.
+  const lockPath = join(root, WRITER_LOCK_FILENAME);
+  try {
+    const lockStat = fs.lstatSync(lockPath);
+    if (!lockStat.isFile() || lockStat.isSymbolicLink()) return null;
+    const raw = fs.readFileSync(lockPath, 'utf8');
+    if (!isOwnedWriterLockRecord(raw)) return null;
+  } catch (err: any) {
+    if (err?.code !== 'ENOENT') return null;
+  }
+
+  return realRoot;
+}
+
+async function canSafelyCleanDataDir(root: string): Promise<string | null> {
+  let realRoot: string;
+  try {
+    const rootStat = await fsPromises.lstat(root);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return null;
+    realRoot = await fsPromises.realpath(root);
+  } catch {
+    return null;
+  }
+
+  const journalPath = join(root, RESTORE_JOURNAL_FILENAME);
+  try {
+    await fsPromises.lstat(journalPath);
+    return null;
+  } catch (err: any) {
+    if (err?.code !== 'ENOENT') return null;
+  }
+
+  const lockPath = join(root, WRITER_LOCK_FILENAME);
+  try {
+    const lockStat = await fsPromises.lstat(lockPath);
+    if (!lockStat.isFile() || lockStat.isSymbolicLink()) return null;
+    const raw = await fsPromises.readFile(lockPath, 'utf8');
+    if (!isOwnedWriterLockRecord(raw)) return null;
+  } catch (err: any) {
+    if (err?.code !== 'ENOENT') return null;
+  }
+
+  return realRoot;
+}
+
+function resolveSafeSubdirSync(realRoot: string, dirPath: string): string | null {
+  try {
+    const st = fs.lstatSync(dirPath);
+    if (!st.isDirectory() || st.isSymbolicLink()) return null;
+    const realDir = fs.realpathSync(dirPath);
+    return isInsideRealRoot(realRoot, realDir) ? realDir : null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveSafeSubdir(realRoot: string, dirPath: string): Promise<string | null> {
+  try {
+    const st = await fsPromises.lstat(dirPath);
+    if (!st.isDirectory() || st.isSymbolicLink()) return null;
+    const realDir = await fsPromises.realpath(dirPath);
+    return isInsideRealRoot(realRoot, realDir) ? realDir : null;
+  } catch {
+    return null;
+  }
+}
+
+function isProtectedActiveTemp(full: string, safeDir: string, item: string): boolean {
+  return activeTempPaths.has(resolve(full)) || activeTempPaths.has(join(safeDir, item));
+}
 
 /**
  * Removes abandoned temporary files/staging folders left by interrupted crashes.
- * Never touches canonical data files, completed backups, or quarantine files.
+ * Never follows symlinks, never escapes `dataDir`, never touches active in-process uploads/writes,
+ * respects `.writer.lock` ownership and `.restore-journal.json` recovery lockouts,
+ * and never reports a file as removed when unlinking fails or the file vanished concurrently.
  */
 export function cleanupOrphanTempsSync(dataDir: string): string[] {
   const removed: string[] = [];
   const root = resolve(dataDir);
-  const sweepFiles = (dir: string) => {
+  const realRoot = canSafelyCleanDataDirSync(root);
+  if (!realRoot) return removed;
+
+  const sweepFiles = (scope: OrphanTempDirScope, dir: string) => {
+    const safeDir = dir === root ? realRoot : resolveSafeSubdirSync(realRoot, dir);
+    if (!safeDir) return;
     let items: string[];
-    try { items = readdirSync(dir); } catch { return; }
+    try { items = fs.readdirSync(safeDir); } catch { return; }
     for (const item of items) {
-      if (!ORPHAN_FILE_PATTERN.test(item)) continue;
+      if (!isOrphanTempFilename(scope, item)) continue;
       const full = join(dir, item);
+      if (isProtectedActiveTemp(full, safeDir, item)) continue;
       try {
-        rmSync(full, { force: true });
+        const st = fs.lstatSync(full);
+        if (!st.isFile() || st.isSymbolicLink()) continue;
+        fs.unlinkSync(full);
         removed.push(full);
-      } catch { /* ignore busy/permission */ }
+      } catch {
+        // Ignore ENOENT (vanished between inspection & unlink) and EACCES/EPERM/EROFS without claiming removal.
+      }
     }
   };
-  sweepFiles(root);
-  sweepFiles(join(root, 'media'));
-  sweepFiles(join(root, 'assets'));
+  sweepFiles('root', root);
+  sweepFiles('media', join(root, 'media'));
+  sweepFiles('assets', join(root, 'assets'));
 
   const backupsDir = join(root, 'backups');
-  try {
-    for (const item of readdirSync(backupsDir)) {
-      if (!ORPHAN_DIR_PATTERN.test(item)) continue;
-      const full = join(backupsDir, item);
-      try {
-        rmSync(full, { recursive: true, force: true });
-        removed.push(full);
-      } catch { /* ignore */ }
-    }
-  } catch { /* backups dir may not exist yet */ }
+  const safeBackupsDir = resolveSafeSubdirSync(realRoot, backupsDir);
+  if (safeBackupsDir) {
+    try {
+      for (const item of fs.readdirSync(safeBackupsDir)) {
+        if (!ORPHAN_DIR_PATTERN.test(item)) continue;
+        const full = join(backupsDir, item);
+        try {
+          const st = fs.lstatSync(full);
+          if (!st.isDirectory() || st.isSymbolicLink()) continue;
+          const realCandidate = fs.realpathSync(full);
+          if (!isInsideRealRoot(safeBackupsDir, realCandidate) || realCandidate === safeBackupsDir) continue;
+          fs.rmSync(full, { recursive: true, force: false });
+          removed.push(full);
+        } catch {
+          // Ignore disappeared/busy/permission errors without claiming removal.
+        }
+      }
+    } catch { /* backups dir may not be readable */ }
+  }
   return removed;
 }
 
 export async function cleanupOrphanTemps(dataDir: string): Promise<string[]> {
   const removed: string[] = [];
   const root = resolve(dataDir);
-  const sweepFiles = async (dir: string) => {
+  const realRoot = await canSafelyCleanDataDir(root);
+  if (!realRoot) return removed;
+
+  const sweepFiles = async (scope: OrphanTempDirScope, dir: string) => {
+    const safeDir = dir === root ? realRoot : await resolveSafeSubdir(realRoot, dir);
+    if (!safeDir) return;
     let items: string[];
-    try { items = await readdir(dir); } catch { return; }
+    try { items = await fsPromises.readdir(safeDir); } catch { return; }
     for (const item of items) {
-      if (!ORPHAN_FILE_PATTERN.test(item)) continue;
+      if (!isOrphanTempFilename(scope, item)) continue;
       const full = join(dir, item);
+      if (isProtectedActiveTemp(full, safeDir, item)) continue;
       try {
-        await rm(full, { force: true });
+        const st = await fsPromises.lstat(full);
+        if (!st.isFile() || st.isSymbolicLink()) continue;
+        await fsPromises.unlink(full);
         removed.push(full);
-      } catch { /* ignore */ }
+      } catch {
+        // Ignore ENOENT (vanished between inspection & unlink) and EACCES/EPERM/EROFS without claiming removal.
+      }
     }
   };
-  await sweepFiles(root);
-  await sweepFiles(join(root, 'media'));
-  await sweepFiles(join(root, 'assets'));
+  await sweepFiles('root', root);
+  await sweepFiles('media', join(root, 'media'));
+  await sweepFiles('assets', join(root, 'assets'));
 
   const backupsDir = join(root, 'backups');
-  try {
-    for (const item of await readdir(backupsDir)) {
-      if (!ORPHAN_DIR_PATTERN.test(item)) continue;
-      const full = join(backupsDir, item);
-      try {
-        await rm(full, { recursive: true, force: true });
-        removed.push(full);
-      } catch { /* ignore */ }
-    }
-  } catch { /* backups dir may not exist yet */ }
+  const safeBackupsDir = await resolveSafeSubdir(realRoot, backupsDir);
+  if (safeBackupsDir) {
+    try {
+      for (const item of await fsPromises.readdir(safeBackupsDir)) {
+        if (!ORPHAN_DIR_PATTERN.test(item)) continue;
+        const full = join(backupsDir, item);
+        try {
+          const st = await fsPromises.lstat(full);
+          if (!st.isDirectory() || st.isSymbolicLink()) continue;
+          const realCandidate = await fsPromises.realpath(full);
+          if (!isInsideRealRoot(safeBackupsDir, realCandidate) || realCandidate === safeBackupsDir) continue;
+          await fsPromises.rm(full, { recursive: true, force: false });
+          removed.push(full);
+        } catch {
+          // Ignore disappeared/busy/permission errors without claiming removal.
+        }
+      }
+    } catch { /* backups dir may not be readable */ }
+  }
   return removed;
 }

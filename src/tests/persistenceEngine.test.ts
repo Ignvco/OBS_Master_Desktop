@@ -1,15 +1,22 @@
-import test from 'node:test';
+import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import {
   PersistenceError,
   atomicWriteFile,
   atomicWriteFileSync,
   cleanupOrphanTemps,
+  cleanupOrphanTempsSync,
+  isOrphanTempFilename,
+  registerActiveTempPath,
+  uniqueTempPath,
+  unregisterActiveTempPath,
 } from '../server/atomicStorage.ts';
 import {
   STATION_SCHEMA_VERSION,
@@ -453,4 +460,403 @@ test('OM09B: rejects invalid restores and rolls back the catalog on station writ
     await srv.stop();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('OM-16B.2 isOrphanTempFilename enforces strict directory-scoped patterns and rejects decoys, wrong dirs, and media-delete journals', () => {
+  const validUuid = '12345678-1234-4123-8123-123456789abc';
+  const validPartial = `.${validUuid}.partial-4242-1767190000000`;
+  const validLogoPng = `.${validUuid}.png.logo-tmp-4242-1767190000000-deadbeef`;
+  const validLogoJpg = `.${validUuid}.jpg.logo-tmp-4242-1767190000000-0123abcd`;
+  const validLogoWebp = `.${validUuid}.webp.logo-tmp-4242-1767190000000-fedcba98`;
+
+  // Legacy rules preserved across root/media/assets
+  for (const scope of ['root', 'media', 'assets'] as const) {
+    assert.equal(isOrphanTempFilename(scope, 'station.json.tmp'), true);
+    assert.equal(isOrphanTempFilename(scope, '.station.json.tmp-123-1767190000000-deadbeef'), true);
+    assert.equal(isOrphanTempFilename(scope, '.station.json.restore-tmp-123-1767190000000-deadbeef'), true);
+    assert.equal(isOrphanTempFilename(scope, 'file.restore-tmp'), true);
+    assert.equal(isOrphanTempFilename(scope, 'upload.partial'), true);
+  }
+
+  // Strict directory scoping for new patterns
+  assert.equal(isOrphanTempFilename('media', validPartial), true);
+  assert.equal(isOrphanTempFilename('root', validPartial), false);
+  assert.equal(isOrphanTempFilename('assets', validPartial), false);
+
+  for (const logo of [validLogoPng, validLogoJpg, validLogoWebp]) {
+    assert.equal(isOrphanTempFilename('assets', logo), true);
+    assert.equal(isOrphanTempFilename('root', logo), false);
+    assert.equal(isOrphanTempFilename('media', logo), false);
+  }
+
+  // Decoys, invalid UUID/ext/pid/hex, canonical files, and media-delete recovery journals MUST be rejected
+  const rejectedMedia = [
+    `${validUuid}.png`,
+    `${validUuid}.partial-4242-1767190000000`, // missing leading dot
+    '.not-a-uuid.partial-4242-1767190000000',
+    `.${validUuid.toUpperCase()}.partial-4242-1767190000000`,
+    `.${validUuid}.partial-0-1767190000000`, // pid cannot be 0
+    `.${validUuid}.partial-4242-123`, // ms too short
+    `.${validUuid}.partial-4242-1767190000000.bak`,
+    `.media-delete-staged-${validUuid}-tx1`,
+    '../escape.tmp',
+    'sub/file.tmp',
+    '',
+    '.',
+    '..',
+  ];
+  for (const name of rejectedMedia) {
+    assert.equal(isOrphanTempFilename('media', name), false, `media must reject ${name}`);
+  }
+
+  const rejectedAssets = [
+    `${validUuid}.png`,
+    `${validUuid}.png.logo-tmp-4242-1767190000000-deadbeef`, // missing leading dot
+    `.${validUuid}.gif.logo-tmp-4242-1767190000000-deadbeef`, // disallowed ext
+    `.${validUuid}.jpeg.logo-tmp-4242-1767190000000-deadbeef`, // disallowed ext
+    `.${validUuid}.png.logo-tmp-0-1767190000000-deadbeef`, // pid 0
+    `.${validUuid}.png.logo-tmp-4242-1767190000000-deadbee`, // 7 hex chars
+    `.${validUuid}.png.logo-tmp-4242-1767190000000-DEADBEEF`, // uppercase hex
+    `.not-a-uuid.png.logo-tmp-4242-1767190000000-deadbeef`,
+  ];
+  for (const name of rejectedAssets) {
+    assert.equal(isOrphanTempFilename('assets', name), false, `assets must reject ${name}`);
+  }
+
+  assert.equal(isOrphanTempFilename('root', '.media-delete-tx-abc123.json'), false);
+  assert.equal(isOrphanTempFilename('root', 'station.json'), false);
+  assert.equal(isOrphanTempFilename('root', 'library.json'), false);
+});
+
+test('OM-16B.2 cleanupOrphanTempsSync and cleanupOrphanTemps achieve strict parity and protect symlinks, decoys, matching dirs, and external witness', async () => {
+  const outer = mkdtempSync(join(tmpdir(), 'obs16b2-parity-'));
+  const sha = (buf: Buffer) => createHash('sha256').update(buf).digest('hex');
+  try {
+    const extWitness = join(outer, 'external-witness.bin');
+    const extWitnessBuf = Buffer.from('EXTERNAL-WITNESS-OM16B2');
+    writeFileSync(extWitness, extWitnessBuf);
+    const extBackupDir = join(outer, 'external-backup-dir');
+    mkdirSync(extBackupDir, { recursive: true });
+    const extBackupFile = join(extBackupDir, 'keep.txt');
+    writeFileSync(extBackupFile, 'KEEP-EXT-DIR');
+
+    const uuid1 = randomUUID();
+    const uuid2 = randomUUID();
+    const uuid3 = randomUUID();
+    const uuid4 = randomUUID();
+    const validPartial = `.${uuid1}.partial-5555-1767190000000`;
+    const validLogoPng = uniqueTempPath(join('assets', `${uuid2}.png`), 'logo-tmp').split('/').pop()!;
+    const validLogoJpg = uniqueTempPath(join('assets', `${uuid3}.jpg`), 'logo-tmp').split('/').pop()!;
+    const validLogoWebp = uniqueTempPath(join('assets', `${uuid4}.webp`), 'logo-tmp').split('/').pop()!;
+    const dirWithPartialName = `.${randomUUID()}.partial-5556-1767190000001`;
+    const dirWithLogoName = `.${randomUUID()}.png.logo-tmp-5556-1767190000001-aabbccdd`;
+    const symPartialName = `.${randomUUID()}.partial-5557-1767190000002`;
+    const symLogoName = `.${randomUUID()}.webp.logo-tmp-5557-1767190000002-11223344`;
+
+    const buildTree = (root: string) => {
+      mkdirSync(join(root, 'media', dirWithPartialName), { recursive: true });
+      mkdirSync(join(root, 'assets', dirWithLogoName), { recursive: true });
+      mkdirSync(join(root, 'backups', '.creating-stage-real'), { recursive: true });
+      mkdirSync(join(root, 'quarantine'), { recursive: true });
+
+      // Legitimate orphans to clean (6 total)
+      writeFileSync(join(root, 'legacy.tmp'), 'tmp');
+      writeFileSync(join(root, 'media', validPartial), 'half-media');
+      writeFileSync(join(root, 'assets', validLogoPng), 'half-png');
+      writeFileSync(join(root, 'assets', validLogoJpg), 'half-jpg');
+      writeFileSync(join(root, 'assets', validLogoWebp), 'half-webp');
+      writeFileSync(join(root, 'backups', '.creating-stage-real', 'part.json'), '{}');
+
+      // Protected files & boundaries
+      writeFileSync(join(root, 'station.json'), '{"v":1}');
+      writeFileSync(join(root, 'library.json'), '{"version":1,"assets":[],"episodes":[]}');
+      writeFileSync(join(root, '.media-delete-tx-999.json'), '{"stage":"staged"}');
+      writeFileSync(join(root, 'media', `${uuid1}.png`), 'CANONICAL-MEDIA');
+      writeFileSync(join(root, 'media', `.media-delete-staged-${uuid1}-tx999`), 'STAGED-DELETE');
+      writeFileSync(join(root, 'assets', `${uuid2}.png`), 'CANONICAL-LOGO');
+      writeFileSync(join(root, 'quarantine', 'evidence.tmp'), 'KEEP-QUARANTINE');
+      writeFileSync(join(root, validPartial), 'WRONG-DIR-ROOT');
+      writeFileSync(join(root, 'assets', validPartial), 'WRONG-DIR-ASSETS');
+      writeFileSync(join(root, 'media', validLogoPng), 'WRONG-DIR-MEDIA');
+      writeFileSync(join(root, 'media', '.invalid-uuid.partial-5555-1767190000000'), 'DECOY-MEDIA');
+      writeFileSync(join(root, 'assets', `.${uuid2}.gif.logo-tmp-5555-1767190000000-deadbeef`), 'DECOY-GIF');
+      writeFileSync(join(root, 'media', dirWithPartialName, 'inside.txt'), 'KEEP-DIR');
+      writeFileSync(join(root, 'assets', dirWithLogoName, 'inside.txt'), 'KEEP-DIR');
+
+      // Symlinks (must NOT be followed or deleted)
+      symlinkSync(extWitness, join(root, 'media', symPartialName));
+      symlinkSync(extWitness, join(root, 'assets', symLogoName));
+      symlinkSync(extBackupDir, join(root, 'backups', '.creating-symlink-witness'));
+    };
+
+    const syncDir = join(outer, 'sync-tree');
+    const asyncDir = join(outer, 'async-tree');
+    buildTree(syncDir);
+    buildTree(asyncDir);
+
+    const relSync = cleanupOrphanTempsSync(syncDir).map(p => relative(syncDir, p)).sort();
+    const relAsync = (await cleanupOrphanTemps(asyncDir)).map(p => relative(asyncDir, p)).sort();
+
+    assert.deepEqual(relSync, relAsync, 'sync and async cleanup MUST remove the exact same paths');
+    assert.equal(relSync.length, 6);
+    assert.deepEqual(relSync, [
+      join('assets', validLogoJpg),
+      join('assets', validLogoPng),
+      join('assets', validLogoWebp),
+      join('backups', '.creating-stage-real'),
+      'legacy.tmp',
+      join('media', validPartial),
+    ].sort());
+
+    for (const root of [syncDir, asyncDir]) {
+      assert.equal(readFileSync(join(root, 'media', `${uuid1}.png`), 'utf8'), 'CANONICAL-MEDIA');
+      assert.equal(readFileSync(join(root, 'assets', `${uuid2}.png`), 'utf8'), 'CANONICAL-LOGO');
+      assert.equal(existsSync(join(root, '.media-delete-tx-999.json')), true);
+      assert.equal(existsSync(join(root, 'media', `.media-delete-staged-${uuid1}-tx999`)), true);
+      assert.equal(existsSync(join(root, 'quarantine', 'evidence.tmp')), true);
+      assert.equal(existsSync(join(root, validPartial)), true);
+      assert.equal(existsSync(join(root, 'assets', validPartial)), true);
+      assert.equal(existsSync(join(root, 'media', validLogoPng)), true);
+      assert.equal(existsSync(join(root, 'media', '.invalid-uuid.partial-5555-1767190000000')), true);
+      assert.equal(existsSync(join(root, 'assets', `.${uuid2}.gif.logo-tmp-5555-1767190000000-deadbeef`)), true);
+      assert.equal(existsSync(join(root, 'media', dirWithPartialName, 'inside.txt')), true);
+      assert.equal(existsSync(join(root, 'assets', dirWithLogoName, 'inside.txt')), true);
+      assert.equal(lstatSync(join(root, 'media', symPartialName)).isSymbolicLink(), true);
+      assert.equal(lstatSync(join(root, 'assets', symLogoName)).isSymbolicLink(), true);
+      assert.equal(lstatSync(join(root, 'backups', '.creating-symlink-witness')).isSymbolicLink(), true);
+    }
+
+    assert.equal(sha(readFileSync(extWitness)), sha(extWitnessBuf));
+    assert.equal(readFileSync(extBackupFile, 'utf8'), 'KEEP-EXT-DIR');
+
+    // Idempotent second run
+    assert.deepEqual(cleanupOrphanTempsSync(syncDir), []);
+    assert.deepEqual(await cleanupOrphanTemps(asyncDir), []);
+
+    // Symlinked media/ subdir pointing outside dataDir must NEVER be traversed
+    const escapeRoot = join(outer, 'escape-tree');
+    const externalMedia = join(outer, 'external-media');
+    mkdirSync(escapeRoot, { recursive: true });
+    mkdirSync(externalMedia, { recursive: true });
+    writeFileSync(join(externalMedia, validPartial), 'OUTSIDE-PARTIAL');
+    symlinkSync(externalMedia, join(escapeRoot, 'media'));
+    assert.deepEqual(cleanupOrphanTempsSync(escapeRoot), []);
+    assert.deepEqual(await cleanupOrphanTemps(escapeRoot), []);
+    assert.equal(existsSync(join(externalMedia, validPartial)), true);
+  } finally {
+    rmSync(outer, { recursive: true, force: true });
+  }
+});
+
+test('OM-16B.2 cleanup respects .writer.lock ownership, .restore-journal.json recovery lockout, and activeTempPaths', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'obs16b2-guards-'));
+  try {
+    mkdirSync(join(dir, 'media'), { recursive: true });
+    mkdirSync(join(dir, 'assets'), { recursive: true });
+    const orphanA = join(dir, 'media', `.${randomUUID()}.partial-8888-1767190000000`);
+    const activeB = join(dir, 'media', `.${randomUUID()}.partial-${process.pid}-1767190000001`);
+    const legacyTmp = join(dir, 'station.json.tmp');
+    writeFileSync(orphanA, 'orphan-a');
+    writeFileSync(activeB, 'active-b');
+    writeFileSync(legacyTmp, 'legacy');
+
+    // 1. Foreign .writer.lock blocks BOTH sync & async cleanup
+    writeFileSync(join(dir, '.writer.lock'), JSON.stringify({ pid: process.pid + 99999, instanceId: 'foreign-writer' }));
+    assert.deepEqual(cleanupOrphanTempsSync(dir), []);
+    assert.deepEqual(await cleanupOrphanTemps(dir), []);
+    assert.equal(existsSync(orphanA), true);
+    assert.equal(existsSync(legacyTmp), true);
+
+    // 2. Corrupt .writer.lock also fails closed
+    writeFileSync(join(dir, '.writer.lock'), '{corrupt-lock');
+    assert.deepEqual(cleanupOrphanTempsSync(dir), []);
+    assert.deepEqual(await cleanupOrphanTemps(dir), []);
+    assert.equal(existsSync(orphanA), true);
+
+    // 3. Owned .writer.lock + .restore-journal.json (recovery locked) blocks ALL cleanup
+    writeFileSync(join(dir, '.writer.lock'), JSON.stringify({ pid: process.pid, instanceId: 'self-writer' }));
+    writeFileSync(join(dir, RESTORE_JOURNAL_FILE), '{"status":"COMMITTING"}');
+    assert.deepEqual(cleanupOrphanTempsSync(dir), []);
+    assert.deepEqual(await cleanupOrphanTemps(dir), []);
+    assert.equal(existsSync(orphanA), true);
+    assert.equal(existsSync(legacyTmp), true);
+    rmSync(join(dir, RESTORE_JOURNAL_FILE));
+
+    // 4. Owned .writer.lock + activeTempPaths protects activeB while cleaning orphanA and legacyTmp
+    registerActiveTempPath(activeB);
+    try {
+      const removed = await cleanupOrphanTemps(dir);
+      assert.equal(removed.length, 2);
+      assert.equal(existsSync(orphanA), false);
+      assert.equal(existsSync(legacyTmp), false);
+      assert.equal(existsSync(activeB), true, 'active in-process upload temp must be preserved');
+    } finally {
+      unregisterActiveTempPath(activeB);
+    }
+
+    // 5. After unregistering, cleanup removes activeB cleanly
+    const removedAfter = cleanupOrphanTempsSync(dir);
+    assert.deepEqual(removedAfter, [activeB]);
+    assert.equal(existsSync(activeB), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('OM-16B.2 cleanup tolerates ENOENT disappearance and reports unlink failures honestly without claiming removal', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'obs16b2-errors-'));
+  try {
+    mkdirSync(join(dir, 'media'), { recursive: true });
+    const targetSync = join(dir, 'media', `.${randomUUID()}.partial-7777-1767190000000`);
+    const targetAsync = join(dir, 'media', `.${randomUUID()}.partial-7778-1767190000001`);
+    writeFileSync(targetSync, 'sync-file');
+    writeFileSync(targetAsync, 'async-file');
+
+    // EACCES on sync unlink -> does not throw, does not claim removed, file survives
+    const mSyncErr = mock.method(fs, 'unlinkSync', () => {
+      throw Object.assign(new Error('EACCES mock'), { code: 'EACCES' });
+    });
+    try {
+      assert.deepEqual(cleanupOrphanTempsSync(dir), []);
+    } finally {
+      mSyncErr.mock.restore();
+    }
+    assert.equal(existsSync(targetSync), true);
+
+    // EACCES on async unlink -> does not throw, does not claim removed, file survives
+    const mAsyncErr = mock.method(fsPromises, 'unlink', async () => {
+      throw Object.assign(new Error('EACCES mock'), { code: 'EACCES' });
+    });
+    try {
+      assert.deepEqual(await cleanupOrphanTemps(dir), []);
+    } finally {
+      mAsyncErr.mock.restore();
+    }
+    assert.equal(existsSync(targetAsync), true);
+
+    // ENOENT between lstat and unlink (file disappeared concurrently) -> does not throw & does not claim removed
+    const mAsyncEnoent = mock.method(fsPromises, 'unlink', async () => {
+      throw Object.assign(new Error('ENOENT mock'), { code: 'ENOENT' });
+    });
+    try {
+      assert.deepEqual(await cleanupOrphanTemps(dir), []);
+    } finally {
+      mAsyncEnoent.mock.restore();
+    }
+
+    // Without mocks, both orphans are actually removed and reported
+    const cleaned = await cleanupOrphanTemps(dir);
+    assert.equal(cleaned.length, 2);
+    assert.equal(existsSync(targetSync), false);
+    assert.equal(existsSync(targetAsync), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('OM-16B.2 OM16B2_PHASE_CONTRACT evaluates V-H02.3 independently of OM16B1 and rejects incomplete or failing evidence', async () => {
+  const statusModel: any = await import('../../tests-lab/om16a2/lib/statusModel.mjs');
+  const {
+    OM16B1_PHASE_CONTRACT,
+    OM16B2_PHASE_CONTRACT,
+    buildCaseRecord,
+    makeAssertion,
+    summarizeRunResults,
+    HARNESS_STATUS,
+    PRODUCT_RESULT,
+    EXIT_CODES,
+  } = statusModel;
+
+  // Verify OM16B1 contract remains strictly untouched at 29 assertions and OM16B2 has 6 assertions
+  const b1Total = OM16B1_PHASE_CONTRACT.requiredCaseAssertions['V-H02.1'].length
+    + OM16B1_PHASE_CONTRACT.requiredCaseAssertions['V-H02.2'].length;
+  assert.equal(b1Total, 29);
+  assert.equal(OM16B2_PHASE_CONTRACT.requiredCaseAssertions['V-H02.3'].length, 6);
+
+  const okObs = {
+    allControlsPassed: true,
+    controls: OM16B2_PHASE_CONTRACT.requiredObsControlIds.map((id: string) => ({ id, passed: true })),
+  };
+
+  const makeValidH023 = (attempts = 3, runs?: number[]) => buildCaseRecord({
+    caseId: 'V-H02.3',
+    title: 'Temporales',
+    testLevel: 'integration+http',
+    scopeBoundary: 'test',
+    precondition: 'pre',
+    stimulus: 'stim',
+    expected: 'exp',
+    observed: 'obs',
+    harnessStatus: HARNESS_STATUS.PASS,
+    productResult: PRODUCT_RESULT.PROPERTY_VERIFIED,
+    productStatusReason: 'ok',
+    reproFrequency: `0/${attempts}`,
+    attemptStats: { requestedAttempts: attempts, validAttempts: attempts, completedRuns: attempts },
+    assertions: OM16B2_PHASE_CONTRACT.requiredCaseAssertions['V-H02.3'].map((id: string) => makeAssertion({
+      id,
+      description: id,
+      expected: `${attempts}/${attempts}`,
+      actual: `${attempts}/${attempts}`,
+      status: 'PASS',
+    })),
+    evidence: { runs: (runs ?? Array.from({ length: attempts }, (_, i) => i + 1)).map(attempt => ({ attempt })) },
+  });
+
+  // 1. Valid 3-attempt V-H02.3 approves OM16B2 with exitCode 0 (while OM16B1 stays unapproved)
+  const validSummary = summarizeRunResults({
+    allCases: [makeValidH023(3)],
+    obsControlsReport: okObs,
+    strictMode: true,
+  });
+  assert.equal(validSummary.phaseVerdicts.OM16B2.approved, true);
+  assert.equal(validSummary.phaseVerdicts.OM16B2.status, 'APPROVED');
+  assert.equal(validSummary.phaseVerdicts.OM16B2.mandatoryAssertionsPassed, 6);
+  assert.equal(validSummary.phaseVerdicts.OM16B2.mandatoryAssertionsTotal, 6);
+  assert.equal(validSummary.exitCode, EXIT_CODES.OK);
+  assert.equal(validSummary.phaseVerdicts.OM16B1.approved, false);
+
+  // 2. Zero or < 3 attempts MUST be rejected with STRICT_INCOMPLETE_EVIDENCE (exitCode 3)
+  const lowAttempts = summarizeRunResults({
+    allCases: [makeValidH023(1)],
+    obsControlsReport: okObs,
+    strictMode: true,
+  });
+  assert.equal(lowAttempts.phaseVerdicts.OM16B2.approved, false);
+  assert.equal(lowAttempts.phaseVerdicts.OM16B2.status, 'INCOMPLETE_EVIDENCE');
+  assert.equal(lowAttempts.exitCode, EXIT_CODES.STRICT_INCOMPLETE_EVIDENCE);
+
+  // 3. Duplicate run IDs [1, 1, 3] MUST fail completeness
+  const dupRuns = summarizeRunResults({
+    allCases: [makeValidH023(3, [1, 1, 3])],
+    obsControlsReport: okObs,
+    strictMode: true,
+  });
+  assert.equal(dupRuns.phaseVerdicts.OM16B2.approved, false);
+  assert.equal(dupRuns.phaseVerdicts.OM16B2.status, 'INCOMPLETE_EVIDENCE');
+  assert.equal(dupRuns.exitCode, EXIT_CODES.STRICT_INCOMPLETE_EVIDENCE);
+
+  // 4. Missing one mandatory assertion MUST prevent approval
+  const missingAssertionCase = makeValidH023(3);
+  missingAssertionCase.assertions = missingAssertionCase.assertions.slice(0, 5);
+  const missingAssertionSummary = summarizeRunResults({
+    allCases: [missingAssertionCase],
+    obsControlsReport: okObs,
+    strictMode: true,
+  });
+  assert.equal(missingAssertionSummary.phaseVerdicts.OM16B2.approved, false);
+  assert.equal(missingAssertionSummary.phaseVerdicts.OM16B2.status, 'INCOMPLETE_EVIDENCE');
+  assert.equal(missingAssertionSummary.exitCode, EXIT_CODES.STRICT_INCOMPLETE_EVIDENCE);
+
+  // 5. Real failing assertion MUST yield PRODUCT_VIOLATION (exitCode 1)
+  const failingCase = makeValidH023(3);
+  failingCase.productResult = PRODUCT_RESULT.DEFECT_REPRODUCED;
+  failingCase.assertions[1].status = 'FAIL';
+  const failingSummary = summarizeRunResults({
+    allCases: [failingCase],
+    obsControlsReport: okObs,
+    strictMode: true,
+  });
+  assert.equal(failingSummary.phaseVerdicts.OM16B2.approved, false);
+  assert.equal(failingSummary.phaseVerdicts.OM16B2.status, 'PRODUCT_VIOLATION');
+  assert.equal(failingSummary.exitCode, EXIT_CODES.STRICT_PRODUCT_VIOLATION);
 });

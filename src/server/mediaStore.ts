@@ -16,8 +16,10 @@ import {
   PersistenceError,
   atomicWriteFileSync,
   classifyFsError,
+  registerActiveTempPath,
   syncDirectory,
   syncDirectorySync,
+  unregisterActiveTempPath,
 } from './atomicStorage.ts';
 import { isLibrary } from '../utils/libraryCatalog.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -89,10 +91,12 @@ export async function uploadMedia(req: IncomingMessage): Promise<MediaAsset> {
   mkdirSync(DIRECTORY, { recursive: true });
   const id = randomUUID();
   const temp = resolve(DIRECTORY, `.${id}.partial-${process.pid}-${Date.now()}`);
+  registerActiveTempPath(temp);
   let file: Awaited<ReturnType<typeof open>>;
   try {
     file = await open(temp, 'wx', 0o600);
   } catch (err) {
+    unregisterActiveTempPath(temp);
     throw classifyFsError(err, `media/${id}`);
   }
   let size = 0;
@@ -135,6 +139,8 @@ export async function uploadMedia(req: IncomingMessage): Promise<MediaAsset> {
     await unlink(temp).catch(() => undefined);
     if (err === validationError) throw err;
     throw classifyFsError(err, `media/${id}`);
+  } finally {
+    unregisterActiveTempPath(temp);
   }
 }
 
