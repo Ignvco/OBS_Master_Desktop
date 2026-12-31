@@ -95,6 +95,8 @@ export const OM16B1_PHASE_CONTRACT = Object.freeze({
       'H02.1-PROTECTED-TO-FREE-TRANSITION',
       'H02.1-SHARED-PHYSICAL-FILE-PROTECTED',
       'H02.1-FAIL-CLOSED-HOT-CACHE-TRUNCATED',
+      'H02.1-STATION-MEMORY-DISK-DIVERGENCE-SAFE',
+      'H02.1-PRESETS-FILE-DISAPPEARED-FAIL-CLOSED',
     ]),
     'V-H02.2': Object.freeze([
       'H02.2-A1-CATALOG-FAIL-ROLLBACK-AND-RECOVER',
@@ -106,6 +108,7 @@ export const OM16B1_PHASE_CONTRACT = Object.freeze({
       'H02.2-A7-INTERRUPTION-PRE-COMMIT-RECOVERY',
       'H02.2-A8-INTERRUPTION-POST-COMMIT-RECOVERY',
       'H02.2-A9-LATE-ASSET-SAVE-AFTER-DELETE-REJECTED',
+      'H02.2-A10-COMMIT-ON-VALIDATED-DISK-CATALOG',
     ]),
   }),
 });
@@ -275,14 +278,45 @@ function validateObsControlsAgainstContract(obsControlsReport, requiredObsContro
 
 function resolveCaseAttemptCounts(caseRecord) {
   const stats = caseRecord?.attemptStats;
-  const runsCount = Array.isArray(caseRecord?.evidence?.runs) ? caseRecord.evidence.runs.length : 0;
-  if (stats && typeof stats === 'object') {
-    const requested = Number.isInteger(stats.requestedAttempts) ? stats.requestedAttempts : runsCount;
-    const valid = Number.isInteger(stats.validAttempts) ? stats.validAttempts : runsCount;
-    const completed = Number.isInteger(stats.completedRuns) ? stats.completedRuns : runsCount;
-    return { requestedAttempts: requested, validAttempts: valid, completedRuns: completed };
+  const hasRunsArray = Array.isArray(caseRecord?.evidence?.runs);
+  const runs = hasRunsArray ? caseRecord.evidence.runs : [];
+  const recordedRuns = runs.length;
+
+  const seenAttemptIds = new Set();
+  const duplicateRunAttemptIds = [];
+  let invalidRunAttemptIds = 0;
+  for (const run of runs) {
+    const attemptId = run && typeof run === 'object' ? run.attempt : null;
+    if (!Number.isInteger(attemptId) || attemptId < 1) {
+      invalidRunAttemptIds += 1;
+      continue;
+    }
+    if (seenAttemptIds.has(attemptId)) {
+      duplicateRunAttemptIds.push(attemptId);
+    }
+    seenAttemptIds.add(attemptId);
   }
-  return { requestedAttempts: runsCount, validAttempts: runsCount, completedRuns: runsCount };
+
+  const requestedAttempts = stats && typeof stats === 'object' && Number.isInteger(stats.requestedAttempts)
+    ? stats.requestedAttempts
+    : recordedRuns;
+  const validAttempts = stats && typeof stats === 'object' && Number.isInteger(stats.validAttempts)
+    ? stats.validAttempts
+    : recordedRuns;
+  const completedRuns = stats && typeof stats === 'object' && Number.isInteger(stats.completedRuns)
+    ? stats.completedRuns
+    : recordedRuns;
+
+  return {
+    hasRunsArray,
+    recordedRuns,
+    uniqueRecordedAttempts: seenAttemptIds.size,
+    duplicateRunAttemptIds: Array.from(new Set(duplicateRunAttemptIds)),
+    invalidRunAttemptIds,
+    requestedAttempts,
+    validAttempts,
+    completedRuns,
+  };
 }
 
 /**
@@ -290,7 +324,7 @@ function resolveCaseAttemptCounts(caseRecord) {
  * independent static contract:
  * - All required case IDs present without duplicates
  * - All 5 unique OBS/SSE controls present and passed
- * - Minimum 3 completed valid attempts per required scenario
+ * - Minimum 3 completed valid attempts per required scenario, strictly coherent with unique recorded `evidence.runs`
  * - All required unique assertion IDs present (no missing, no duplicate, no failed/incomplete)
  */
 export function evaluatePhaseVerdict({
@@ -381,17 +415,28 @@ export function evaluatePhaseVerdict({
       }
     }
 
-    // Verify minimum completed valid attempts per scenario
+    // Verify minimum completed valid attempts AND strict coherence with unique recorded evidence.runs (R2.4)
     const counts = resolveCaseAttemptCounts(c);
-    const attemptsSufficient = Boolean(
-      counts.requestedAttempts >= minAttemptsPerCase
+    const attemptsCoherentAndSufficient = Boolean(
+      counts.hasRunsArray
+      && counts.requestedAttempts >= minAttemptsPerCase
       && counts.validAttempts >= minAttemptsPerCase
       && counts.completedRuns >= minAttemptsPerCase
+      && counts.recordedRuns >= minAttemptsPerCase
+      && counts.invalidRunAttemptIds === 0
+      && counts.duplicateRunAttemptIds.length === 0
+      && counts.uniqueRecordedAttempts === counts.recordedRuns
+      && counts.recordedRuns === counts.completedRuns
+      && counts.completedRuns === counts.validAttempts
       && counts.validAttempts === counts.requestedAttempts,
     );
-    if (!attemptsSufficient) {
+    if (!attemptsCoherentAndSufficient) {
+      const extra = [];
+      if (!counts.hasRunsArray) extra.push('runs=ausente');
+      if (counts.duplicateRunAttemptIds.length > 0) extra.push(`dupAttempt=[${counts.duplicateRunAttemptIds.join(',')}]`);
+      if (counts.invalidRunAttemptIds > 0) extra.push(`invalidAttempt=${counts.invalidRunAttemptIds}`);
       insufficientAttemptsCases.push(
-        `${c.caseId} (valid=${counts.validAttempts}, completed=${counts.completedRuns}, min=${minAttemptsPerCase})`,
+        `${c.caseId} (req=${counts.requestedAttempts}, valid=${counts.validAttempts}, completed=${counts.completedRuns}, recorded=${counts.recordedRuns}, unique=${counts.uniqueRecordedAttempts}, min=${minAttemptsPerCase}${extra.length ? `, ${extra.join(', ')}` : ''})`,
       );
       caseHasIncomplete = true;
     }

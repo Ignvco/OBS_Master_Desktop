@@ -69,6 +69,8 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
     let preSeedVerifiedCount = 0;
     let publishedQueryVariantOkCount = 0;
     let hotCacheTruncatedFailClosedOkCount = 0;
+    let stationMemoryDiskDivergenceSafeCount = 0;
+    let presetsFileDisappearedFailClosedCount = 0;
     const runEvidence = [];
 
     for (let i = 0; i < attempts; i += 1) {
@@ -721,6 +723,490 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         const r12Station = await runHotTruncatedCheck('station.json');
         const hotCacheTruncatedFailClosedOk = Boolean(r12Lib.ok && r12Station.ok);
 
+        // -----------------------------------------------------------------
+        // R2.1: Published in-memory state vs older valid disk station.json
+        //       + inverse discrepancy (disk has ref, memory doesn't)
+        //       + brand-new station control + coherent live free-resource control
+        // -----------------------------------------------------------------
+        const runStationForwardDivergence = async (routeKind) => {
+          const dirsDiv = createIsolatedRuntimeDir(`om16b1-r21-fwd-${routeKind}-`);
+          let engDiv = null;
+          try {
+            engDiv = await spawnIsolatedEngine({ dataDir: dirsDiv.dataDir, keepDir: true, buildRoot });
+            const seedDiv = await buildSyntheticStation(seed + 810 + i, { customCount: 0 });
+            const initPatch = await engDiv.request('/api/station/state', {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(seedDiv),
+            });
+            if (initPatch.status !== 200) throw new Error(`R2.1(${routeKind}) init state failed: ${initPatch.status}`);
+
+            const aBytes = createSyntheticPngWithTag(`r21-fwd-${routeKind}-${i}`);
+            const aSha = sha256Buf(aBytes);
+            const upA = await engDiv.request('/api/station/media', {
+              method: 'POST',
+              headers: { 'Content-Type': 'image/png', 'X-File-Name': `r21-fwd-${routeKind}.png` },
+              body: aBytes,
+            });
+            if (upA.status !== 201 || !upA.json?.asset?.id) throw new Error(`R2.1(${routeKind}) upload failed: ${upA.status}`);
+            const a = upA.json.asset;
+            const aFilename = a.url.split('/').pop();
+            const aFilePath = path.join(dirsDiv.dataDir, 'media', aFilename);
+
+            // Capture valid station.json bytes BEFORE linking A
+            const stationPath = path.join(dirsDiv.dataDir, 'station.json');
+            const olderStationBytes = fs.readFileSync(stationPath);
+
+            // Link A to banner draft and publish
+            const draftsDiv = structuredClone(seedDiv.draftComponents);
+            draftsDiv.banner.layers = [{
+              id: 'l-r21-pub',
+              kind: 'image',
+              name: 'R21Published',
+              x: 0,
+              y: 0,
+              width: 320,
+              height: 180,
+              rotation: 0,
+              opacity: 1,
+              zIndex: 5,
+              assetUrl: a.url,
+            }];
+            const linkPatch = await engDiv.request('/api/station/state', {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ draftComponents: draftsDiv }),
+            });
+            const pubRes = await engDiv.request('/api/station/publications', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action: 'publish', id: 'banner', confirm: 'PUBLICAR' }),
+            });
+            const preState = (await engDiv.request('/api/station/state')).json?.state;
+            const preGet = await fetchMediaRaw(engDiv, a.url);
+            const prePublishedOk = preState?.components?.banner?.layers?.[0]?.assetUrl === a.url
+              && preGet.status === 200
+              && preGet.sha256 === aSha;
+
+            // Restore ONLY the older valid station.json bytes on disk while engine remains live
+            fs.writeFileSync(stationPath, olderStationBytes);
+
+            const delRes = routeKind === 'media-delete'
+              ? await engDiv.request('/api/station/media-delete', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ id: a.id }),
+                })
+              : await engDiv.request('/api/station/library', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ action: 'asset.delete', id: a.id }),
+                });
+
+            // Immediately BEFORE restart: active state MUST still have A published (never silently reloaded older disk version!)
+            const activeAfterState = (await engDiv.request('/api/station/state')).json?.state;
+            const activeAfterGet = await fetchMediaRaw(engDiv, a.url);
+            const libDiskAfter = JSON.parse(fs.readFileSync(path.join(dirsDiv.dataDir, 'library.json'), 'utf8'));
+            const stationDiskUnchanged = Buffer.compare(fs.readFileSync(stationPath), olderStationBytes) === 0;
+            const fileIntact = fs.existsSync(aFilePath) && sha256Buf(fs.readFileSync(aFilePath)) === aSha;
+            const entryInDiskLib = Boolean(libDiskAfter?.assets?.some((x) => x.id === a.id));
+            const activeStillPublished = activeAfterState?.components?.banner?.layers?.[0]?.assetUrl === a.url;
+            const allowedCode = delRes.json?.code === 'MEDIA_IN_USE_PUBLISHED' || delRes.json?.code === 'MEDIA_DELETE_STATE_UNKNOWN';
+
+            const ok = Boolean(
+              linkPatch.status === 200
+              && pubRes.status === 200
+              && prePublishedOk
+              && delRes.status === 409
+              && allowedCode
+              && activeStillPublished
+              && activeAfterGet.status === 200
+              && activeAfterGet.sha256 === aSha
+              && fileIntact
+              && entryInDiskLib
+              && stationDiskUnchanged,
+            );
+            return {
+              routeKind,
+              prePublishedOk,
+              deleteStatus: delRes.status,
+              deleteCode: delRes.json?.code ?? null,
+              activeStillPublishedBeforeRestart: activeStillPublished,
+              getBeforeRestartStatus: activeAfterGet.status,
+              fileIntact,
+              entryInDiskLib,
+              stationDiskUnchanged,
+              ok,
+            };
+          } finally {
+            if (engDiv) await engDiv.stop();
+            dirsDiv.cleanup();
+          }
+        };
+
+        const runStationInverseDivergence = async (routeKind) => {
+          const dirsInv = createIsolatedRuntimeDir(`om16b1-r21-inv-${routeKind}-`);
+          let engInv = null;
+          try {
+            engInv = await spawnIsolatedEngine({ dataDir: dirsInv.dataDir, keepDir: true, buildRoot });
+            const seedInv = await buildSyntheticStation(seed + 830 + i, { customCount: 0 });
+            const aBytes = createSyntheticPngWithTag(`r21-inv-${routeKind}-${i}`);
+            const aSha = sha256Buf(aBytes);
+            const upA = await engInv.request('/api/station/media', {
+              method: 'POST',
+              headers: { 'Content-Type': 'image/png', 'X-File-Name': `r21-inv-${routeKind}.png` },
+              body: aBytes,
+            });
+            if (upA.status !== 201 || !upA.json?.asset?.id) throw new Error(`R2.1-inv(${routeKind}) upload failed`);
+            const a = upA.json.asset;
+            const aFilename = a.url.split('/').pop();
+            const aFilePath = path.join(dirsInv.dataDir, 'media', aFilename);
+
+            // First persist a valid station.json WITH A linked to banner draft, copy its valid bytes
+            const draftsWithA = structuredClone(seedInv.draftComponents);
+            draftsWithA.banner.layers = [{
+              id: 'l-r21-inv',
+              kind: 'image',
+              name: 'R21Inverse',
+              x: 0,
+              y: 0,
+              width: 240,
+              height: 120,
+              rotation: 0,
+              opacity: 1,
+              zIndex: 5,
+              assetUrl: a.url,
+            }];
+            const pWithA = await engInv.request('/api/station/state', {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ...seedInv, draftComponents: draftsWithA }),
+            });
+            if (pWithA.status !== 200) throw new Error(`R2.1-inv(${routeKind}) seed with A failed`);
+            const stationPath = path.join(dirsInv.dataDir, 'station.json');
+            const stationWithABytes = fs.readFileSync(stationPath);
+
+            // Now clear A from live memory & disk via PATCH so memory does NOT reference A
+            const pWithoutA = await engInv.request('/api/station/state', {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ draftComponents: seedInv.draftComponents }),
+            });
+            if (pWithoutA.status !== 200) throw new Error(`R2.1-inv(${routeKind}) clear A failed`);
+
+            // Replace ONLY disk station.json with the valid snapshot that references A
+            fs.writeFileSync(stationPath, stationWithABytes);
+
+            const delRes = routeKind === 'media-delete'
+              ? await engInv.request('/api/station/media-delete', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ id: a.id }),
+                })
+              : await engInv.request('/api/station/library', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ action: 'asset.delete', id: a.id }),
+                });
+
+            const getNow = await fetchMediaRaw(engInv, a.url);
+            const libDiskAfter = JSON.parse(fs.readFileSync(path.join(dirsInv.dataDir, 'library.json'), 'utf8'));
+            const fileIntact = fs.existsSync(aFilePath) && sha256Buf(fs.readFileSync(aFilePath)) === aSha;
+            const entryInDiskLib = Boolean(libDiskAfter?.assets?.some((x) => x.id === a.id));
+            const ok = Boolean(
+              delRes.status === 409
+              && getNow.status === 200
+              && getNow.sha256 === aSha
+              && fileIntact
+              && entryInDiskLib,
+            );
+            return {
+              routeKind,
+              deleteStatus: delRes.status,
+              deleteCode: delRes.json?.code ?? null,
+              getStatus: getNow.status,
+              fileIntact,
+              entryInDiskLib,
+              ok,
+            };
+          } finally {
+            if (engInv) await engInv.stop();
+            dirsInv.cleanup();
+          }
+        };
+
+        // Positive controls for R2.1: brand-new station (no station.json) + coherent live station free resource
+        const runStationCoherentControls = async () => {
+          const dirsBrandNew = createIsolatedRuntimeDir('om16b1-r21-new-');
+          let engNew = null;
+          try {
+            engNew = await spawnIsolatedEngine({ dataDir: dirsBrandNew.dataDir, keepDir: true, buildRoot });
+            const bytesNew = createSyntheticPngWithTag(`r21-new-${i}`);
+            const upNew = await engNew.request('/api/station/media', {
+              method: 'POST',
+              headers: { 'Content-Type': 'image/png', 'X-File-Name': 'r21-brand-new.png' },
+              body: bytesNew,
+            });
+            const aNew = upNew.json?.asset;
+            const stationExistedBefore = fs.existsSync(path.join(dirsBrandNew.dataDir, 'station.json'));
+            const delNew = await engNew.request('/api/station/media-delete', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id: aNew.id }),
+            });
+            const getNewAfter = await fetchMediaRaw(engNew, aNew.url);
+
+            // Now persist a coherent station.json and delete another free resource
+            const seedCoh = await buildSyntheticStation(seed + 850 + i, { customCount: 0 });
+            const pCoh = await engNew.request('/api/station/state', {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(seedCoh),
+            });
+            const bytesCoh = createSyntheticPngWithTag(`r21-coh-${i}`);
+            const upCoh = await engNew.request('/api/station/media', {
+              method: 'POST',
+              headers: { 'Content-Type': 'image/png', 'X-File-Name': 'r21-coherent-free.png' },
+              body: bytesCoh,
+            });
+            const aCoh = upCoh.json?.asset;
+            const delCoh = await engNew.request('/api/station/media-delete', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id: aCoh.id }),
+            });
+            const getCohAfter = await fetchMediaRaw(engNew, aCoh.url);
+            return {
+              brandNewStationHadNoFile: !stationExistedBefore,
+              brandNewDeleteStatus: delNew.status,
+              brandNewGetAfterStatus: getNewAfter.status,
+              coherentPatchStatus: pCoh.status,
+              coherentDeleteStatus: delCoh.status,
+              coherentGetAfterStatus: getCohAfter.status,
+              ok: Boolean(
+                !stationExistedBefore
+                && delNew.status === 200
+                && getNewAfter.status === 404
+                && pCoh.status === 200
+                && delCoh.status === 200
+                && getCohAfter.status === 404,
+              ),
+            };
+          } finally {
+            if (engNew) await engNew.stop();
+            dirsBrandNew.cleanup();
+          }
+        };
+
+        const r21FwdMedia = await runStationForwardDivergence('media-delete');
+        const r21FwdLib = await runStationForwardDivergence('library-asset-delete');
+        const r21InvMedia = await runStationInverseDivergence('media-delete');
+        const r21InvLib = await runStationInverseDivergence('library-asset-delete');
+        const r21Controls = await runStationCoherentControls();
+        const stationMemoryDiskDivergenceSafeOk = Boolean(
+          r21FwdMedia.ok && r21FwdLib.ok && r21InvMedia.ok && r21InvLib.ok && r21Controls.ok,
+        );
+
+        // -----------------------------------------------------------------
+        // R2.3: Composition preset with studio-presets.json temporarily moved aside
+        //       + separate media-delete & library asset.delete scenarios + restore & restart
+        //       + positive controls (fresh station without presets; legitimate delete of last preset)
+        // -----------------------------------------------------------------
+        const runPresetsDisappearedScenario = async (routeKind) => {
+          const dirsPre = createIsolatedRuntimeDir(`om16b1-r23-${routeKind}-`);
+          let engPre = null;
+          try {
+            engPre = await spawnIsolatedEngine({ dataDir: dirsPre.dataDir, keepDir: true, buildRoot });
+            const seedPre = await buildSyntheticStation(seed + 870 + i, { customCount: 0 });
+            const aBytes = createSyntheticPngWithTag(`r23-${routeKind}-${i}`);
+            const aSha = sha256Buf(aBytes);
+            const upA = await engPre.request('/api/station/media', {
+              method: 'POST',
+              headers: { 'Content-Type': 'image/png', 'X-File-Name': `r23-${routeKind}.png` },
+              body: aBytes,
+            });
+            if (upA.status !== 201 || !upA.json?.asset?.id) throw new Error(`R2.3(${routeKind}) upload failed`);
+            const a = upA.json.asset;
+            const pid = `preset_r23_${routeKind}_${i}`;
+            const savePreset = await engPre.request('/api/station/studio-presets', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                action: 'save',
+                preset: {
+                  id: pid,
+                  name: 'Preset R2.3 composición',
+                  kind: 'composition',
+                  createdAt: new Date().toISOString(),
+                  sourceType: 'editorial',
+                  composition: {
+                    content: seedPre.draftComponents.editorial.content,
+                    font: seedPre.draftComponents.editorial.font,
+                    geometry: seedPre.draftComponents.editorial.geometry,
+                    animation: seedPre.draftComponents.editorial.animation,
+                    layerOverrides: {},
+                    layers: [{ id: 'l-r23', kind: 'image', name: 'R23Img', x: 0, y: 0, width: 100, height: 100, rotation: 0, opacity: 1, zIndex: 5, assetUrl: a.url }],
+                  },
+                },
+              }),
+            });
+            if (savePreset.status !== 200) throw new Error(`R2.3(${routeKind}) preset save failed`);
+
+            // Confirm initial block (409)
+            const initialDel = await engPre.request('/api/station/media-delete', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id: a.id }),
+            });
+
+            // Temporarily move studio-presets.json aside within the same live session
+            const presetsPath = path.join(dirsPre.dataDir, 'studio-presets.json');
+            const presetsBackup = path.join(dirsPre.dataDir, 'studio-presets.json.aside');
+            fs.renameSync(presetsPath, presetsBackup);
+
+            const delMissingPresets = routeKind === 'media-delete'
+              ? await engPre.request('/api/station/media-delete', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ id: a.id }),
+                })
+              : await engPre.request('/api/station/library', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ action: 'asset.delete', id: a.id }),
+                });
+
+            // Restore studio-presets.json and restart engine to confirm full integrity
+            fs.renameSync(presetsBackup, presetsPath);
+            await engPre.stop();
+            engPre = await spawnIsolatedEngine({ dataDir: dirsPre.dataDir, keepDir: true, buildRoot });
+
+            const libAfter = (await engPre.request('/api/station/library')).json?.library;
+            const presetsAfter = (await engPre.request('/api/station/studio-presets')).json?.presets;
+            const getAfter = await fetchMediaRaw(engPre, a.url);
+            const entryAfter = libAfter?.assets?.find((x) => x.id === a.id);
+            const presetAssocAfter = Boolean(presetsAfter?.some((p) => p.id === pid && p.composition?.layers?.some((l) => l.assetUrl === a.url)));
+
+            const ok = Boolean(
+              initialDel.status === 409
+              && delMissingPresets.status === 409
+              && delMissingPresets.json?.code === 'MEDIA_DELETE_STATE_UNKNOWN'
+              && Boolean(entryAfter)
+              && entryAfter.isMissing === false
+              && presetAssocAfter
+              && getAfter.status === 200
+              && getAfter.sha256 === aSha,
+            );
+            return {
+              routeKind,
+              initialDeleteStatus: initialDel.status,
+              deleteWhilePresetsAsideStatus: delMissingPresets.status,
+              deleteWhilePresetsAsideCode: delMissingPresets.json?.code ?? null,
+              afterRestartEntryPresent: Boolean(entryAfter),
+              afterRestartIsMissing: entryAfter?.isMissing ?? null,
+              afterRestartPresetAssocIntact: presetAssocAfter,
+              afterRestartGetStatus: getAfter.status,
+              afterRestartShaMatches: getAfter.sha256 === aSha,
+              ok,
+            };
+          } finally {
+            if (engPre) await engPre.stop();
+            dirsPre.cleanup();
+          }
+        };
+
+        const runPresetsPositiveControls = async () => {
+          const dirsPreCtrl = createIsolatedRuntimeDir('om16b1-r23-ctrl-');
+          let engPreCtrl = null;
+          try {
+            engPreCtrl = await spawnIsolatedEngine({ dataDir: dirsPreCtrl.dataDir, keepDir: true, buildRoot });
+            const seedCtrl = await buildSyntheticStation(seed + 890 + i, { customCount: 0 });
+            // Control 1: Brand-new station without studio-presets.json -> delete free asset succeeds (200)
+            const upFresh = await engPreCtrl.request('/api/station/media', {
+              method: 'POST',
+              headers: { 'Content-Type': 'image/png', 'X-File-Name': 'r23-fresh-free.png' },
+              body: createSyntheticPngWithTag(`r23-fresh-${i}`),
+            });
+            const aFresh = upFresh.json?.asset;
+            const presetsFileAbsentInitially = !fs.existsSync(path.join(dirsPreCtrl.dataDir, 'studio-presets.json'));
+            const delFresh = await engPreCtrl.request('/api/station/media-delete', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id: aFresh.id }),
+            });
+            const getFreshAfter = await fetchMediaRaw(engPreCtrl, aFresh.url);
+
+            // Control 2: Save single preset referencing aLast -> legitimately delete that last preset -> delete aLast succeeds (200)
+            const upLast = await engPreCtrl.request('/api/station/media', {
+              method: 'POST',
+              headers: { 'Content-Type': 'image/png', 'X-File-Name': 'r23-last-preset.png' },
+              body: createSyntheticPngWithTag(`r23-last-${i}`),
+            });
+            const aLast = upLast.json?.asset;
+            const lastPid = `preset_r23_last_${i}`;
+            const saveLast = await engPreCtrl.request('/api/station/studio-presets', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                action: 'save',
+                preset: {
+                  id: lastPid,
+                  name: 'Último preset a borrar legítimamente',
+                  kind: 'composition',
+                  createdAt: new Date().toISOString(),
+                  sourceType: 'editorial',
+                  composition: {
+                    content: seedCtrl.draftComponents.editorial.content,
+                    font: seedCtrl.draftComponents.editorial.font,
+                    geometry: seedCtrl.draftComponents.editorial.geometry,
+                    animation: seedCtrl.draftComponents.editorial.animation,
+                    layerOverrides: {},
+                    layers: [{ id: 'l-r23-last', kind: 'image', name: 'LastImg', x: 0, y: 0, width: 100, height: 100, rotation: 0, opacity: 1, zIndex: 5, assetUrl: aLast.url }],
+                  },
+                },
+              }),
+            });
+            const delLastPreset = await engPreCtrl.request('/api/station/studio-presets', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action: 'delete', id: lastPid }),
+            });
+            const delAfterLastPresetRemoved = await engPreCtrl.request('/api/station/media-delete', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id: aLast.id }),
+            });
+            const getLastAfter = await fetchMediaRaw(engPreCtrl, aLast.url);
+
+            return {
+              presetsFileAbsentInitially,
+              freshFreeDeleteStatus: delFresh.status,
+              freshGetAfterStatus: getFreshAfter.status,
+              saveLastPresetStatus: saveLast.status,
+              deleteLastPresetStatus: delLastPreset.status,
+              deleteAssetAfterLastPresetStatus: delAfterLastPresetRemoved.status,
+              lastAssetGetAfterStatus: getLastAfter.status,
+              ok: Boolean(
+                presetsFileAbsentInitially
+                && delFresh.status === 200
+                && getFreshAfter.status === 404
+                && saveLast.status === 200
+                && delLastPreset.status === 200
+                && delAfterLastPresetRemoved.status === 200
+                && getLastAfter.status === 404,
+              ),
+            };
+          } finally {
+            if (engPreCtrl) await engPreCtrl.stop();
+            dirsPreCtrl.cleanup();
+          }
+        };
+
+        const r23Media = await runPresetsDisappearedScenario('media-delete');
+        const r23Lib = await runPresetsDisappearedScenario('library-asset-delete');
+        const r23Controls = await runPresetsPositiveControls();
+        const presetsFileDisappearedFailClosedOk = Boolean(r23Media.ok && r23Lib.ok && r23Controls.ok);
+
         validAttempts += 1;
         if (preRefsVerified) preSeedVerifiedCount += 1;
         if (bypassBlockedAll) libraryBypassBlockedAllCount += 1;
@@ -730,6 +1216,8 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         if (restoredPinnedGetStatus === 200 && restoredPinnedShaMatches) pinnedRecoveryIntactCount += 1;
         if (publishedQueryVariantOk) publishedQueryVariantOkCount += 1;
         if (hotCacheTruncatedFailClosedOk) hotCacheTruncatedFailClosedOkCount += 1;
+        if (stationMemoryDiskDivergenceSafeOk) stationMemoryDiskDivergenceSafeCount += 1;
+        if (presetsFileDisappearedFailClosedOk) presetsFileDisappearedFailClosedCount += 1;
 
         for (const item of matrix) {
           if (item.shouldBeProtected && item.propertySatisfied) categoryProtectedCounts[item.category] += 1;
@@ -766,6 +1254,20 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
             libraryJson: r12Lib,
             stationJson: r12Station,
             ok: hotCacheTruncatedFailClosedOk,
+          },
+          stationMemoryDiskDivergence: {
+            forwardMediaDelete: r21FwdMedia,
+            forwardLibraryDelete: r21FwdLib,
+            inverseMediaDelete: r21InvMedia,
+            inverseLibraryDelete: r21InvLib,
+            coherentControls: r21Controls,
+            ok: stationMemoryDiskDivergenceSafeOk,
+          },
+          presetsFileDisappearedFailClosed: {
+            mediaDelete: r23Media,
+            libraryAssetDelete: r23Lib,
+            positiveControls: r23Controls,
+            ok: presetsFileDisappearedFailClosedOk,
           },
         });
       } finally {
@@ -856,6 +1358,22 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         status: sufficientAttempts && hotCacheTruncatedFailClosedOkCount === attempts ? 'PASS' : 'FAIL',
         level: 'integration-fault-injection',
       }),
+      makeAssertion({
+        id: 'H02.1-STATION-MEMORY-DISK-DIVERGENCE-SAFE',
+        description: 'Ante divergencia válida entre station.json en memoria y disco (directa o inversa), ambas rutas devuelven 409 sin destruir medio, catálogo ni recargar silenciosamente al aire; estación nueva y coherente permiten baja libre (200)',
+        expected: `${attempts}/${attempts}`,
+        actual: `${stationMemoryDiskDivergenceSafeCount}/${validAttempts}`,
+        status: sufficientAttempts && stationMemoryDiskDivergenceSafeCount === attempts ? 'PASS' : 'FAIL',
+        level: 'integration-http-disk',
+      }),
+      makeAssertion({
+        id: 'H02.1-PRESETS-FILE-DISAPPEARED-FAIL-CLOSED',
+        description: 'Si studio-presets.json previamente conocido desaparece en la misma sesión, ambas rutas devuelven 409 MEDIA_DELETE_STATE_UNKNOWN conservando asociación y SHA-256 tras restituir y reiniciar; estación sin estilos y borrado legítimo del último preset permiten baja (200)',
+        expected: `${attempts}/${attempts}`,
+        actual: `${presetsFileDisappearedFailClosedCount}/${validAttempts}`,
+        status: sufficientAttempts && presetsFileDisappearedFailClosedCount === attempts ? 'PASS' : 'FAIL',
+        level: 'integration-http-disk',
+      }),
     ];
 
     const failedIds = assertions.filter((a) => a.status !== 'PASS').map((a) => a.id);
@@ -863,20 +1381,20 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
 
     results.push(buildCaseRecord({
       caseId: 'V-H02.1',
-      title: 'Protección integral por modelo real (8 categorías, ?v=2, fail-closed en caché caliente, bypass asset.delete, transición y archivo compartido)',
+      title: 'Protección integral por modelo real (8 categorías, ?v=2, fail-closed en caché caliente, divergencia station memoria/disco, presets ausentes, bypass asset.delete, transición y archivo compartido)',
       testLevel: 'integración HTTP (media-delete + library asset.delete) + disco real (SHA-256) + reinicio completo de Graphics Engine',
-      scopeBoundary: 'Verifica existencia previa de referencias, ambas rutas de baja, variantes con parámetros ?v=2, cierre fail-closed con caché caliente ante archivos truncados, integridad SHA-256, conservación de vínculos en episodios, restauración real de historial fijado, señuelo en texto libre, transición protegido->libre y archivo físico compartido.',
+      scopeBoundary: 'Verifica existencia previa de referencias, ambas rutas de baja, variantes ?v=2, cierre fail-closed ante archivos truncados, divergencia válida station.json memoria/disco, desaparición de studio-presets.json, integridad SHA-256, episodios, historial fijado, transición protegido->libre y archivo físico compartido.',
       precondition: 'Recursos PNG sintéticos con SHA-256 único en todas las categorías verificados en disco, catálogo y estación antes de la baja.',
-      stimulus: 'Ejecutar POST /api/station/media-delete y POST /api/station/library (asset.delete), reiniciar motor, restaurar historial fijado, liberar referencia, probar ?v=2, truncado en caliente y archivo compartido.',
-      expected: '409 + conservación íntegra en las 7 categorías (incl. ?v=2), fail-closed 409 ante truncado en caliente y archivo compartido; 200 -> 404 en recurso libre y tras retirar última referencia.',
+      stimulus: 'Ejecutar POST /api/station/media-delete y POST /api/station/library (asset.delete), reiniciar motor, restaurar historial fijado, liberar referencia, probar ?v=2, truncado en caliente, divergencia memoria/disco de station.json, desaparición temporal de studio-presets.json y archivo compartido.',
+      expected: '409 + conservación íntegra en las 7 categorías (incl. ?v=2), fail-closed 409 ante truncado, divergencia station memoria/disco y desaparición de studio-presets.json; 200 -> 404 en recurso libre, estación nueva y tras retirar última referencia/preset.',
       observed: allOk
-        ? `Propiedad verificada en ${validAttempts}/${attempts} intentos: 7/7 categorías + variante ?v=2 protegidas con 409 en ambas rutas, fail-closed en caché caliente verificado, SHA-256 y relaciones intactas tras reinicio, historial fijado restaurado (200), recurso libre eliminado (200->404), transición protegido->libre y archivo compartido preservado.`
+        ? `Propiedad verificada en ${validAttempts}/${attempts} intentos: 7/7 categorías + variante ?v=2 + divergencia station memoria/disco + desaparición de studio-presets.json protegidas con 409 en ambas rutas, fail-closed en caché caliente verificado, SHA-256 y relaciones intactas tras reinicio, historial fijado restaurado (200), recurso libre y controles positivos eliminados (200->404).`
         : `Incumplimientos en ${validAttempts}/${attempts} intentos: fallaron ${failedIds.length} aserciones (${failedIds.join(', ')}).`,
       harnessStatus: sufficientAttempts ? HARNESS_STATUS.PASS : HARNESS_STATUS.FAIL,
       executionStatus: EXECUTION_STATUS.EXECUTED,
       productResult: allOk ? PRODUCT_RESULT.PROPERTY_VERIFIED : PRODUCT_RESULT.DEFECT_REPRODUCED,
       productStatusReason: allOk
-        ? 'Protección integral H02.1 (incluyendo R1.1 y R1.2) verificada en todas las categorías, rutas y transiciones.'
+        ? 'Protección integral H02.1 (incluyendo R1.1, R1.2, R2.1 y R2.3) verificada en todas las categorías, rutas y escenarios de coherencia.'
         : `Violaciones detectadas en 4.2.0/candidato: ${failedIds.join(', ')}.`,
       reproFrequency: allOk ? `0/${validAttempts} defectos` : `${validAttempts}/${validAttempts} intentos con violaciones`,
       assertions,
@@ -885,6 +1403,8 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         categoryProtectedCounts,
         publishedQueryVariantOkCount,
         hotCacheTruncatedFailClosedOkCount,
+        stationMemoryDiskDivergenceSafeCount,
+        presetsFileDisappearedFailClosedCount,
         libraryBypassBlockedAllCount,
         episodeLinksIntactCount,
         pinnedRecoveryIntactCount,
@@ -910,6 +1430,7 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
     let preCommitCrashRecoveryOkCount = 0;
     let postCommitCrashRecoveryOkCount = 0;
     let lateAssetSaveAfterDeleteRejectedOkCount = 0;
+    let commitOnValidatedDiskCatalogOkCount = 0;
     const runEvidence = [];
 
     for (let i = 0; i < attempts; i += 1) {
@@ -1351,6 +1872,212 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
           && r13AliasAfterRestart.isMissing === false,
         );
 
+        // -----------------------------------------------------------------
+        // Scenario 7 (R2.2): Commit deletion on validated disk library.json
+        //   Part A: Warm cache, rename B on valid disk library.json (+ episode link on B),
+        //           delete A via media-delete and library asset.delete (separately) -> B's new
+        //           name & episode link MUST be preserved immediately AND after restart!
+        //   Part B: Warm cache, disk library.json adds a new episode reference to A (+ renames B) ->
+        //           delete A via both routes MUST return 409 leaving A, B's new name & link intact!
+        // -----------------------------------------------------------------
+        const runDiskCatalogCommitScenario = async (routeKind) => {
+          const dirsCat = createIsolatedRuntimeDir(`om16b1-r22-commit-${routeKind}-`);
+          let engCat = null;
+          try {
+            engCat = await spawnIsolatedEngine({ dataDir: dirsCat.dataDir, keepDir: true, buildRoot });
+            const rngCat = createSeededRng(seed + 920 + i);
+            const aBytes = createSyntheticPngWithTag(`r22-a-${routeKind}-${i}`);
+            const bBytes = createSyntheticPngWithTag(`r22-b-${routeKind}-${i}`);
+            const bSha = sha256Buf(bBytes);
+
+            const upA = await engCat.request('/api/station/media', {
+              method: 'POST',
+              headers: { 'Content-Type': 'image/png', 'X-File-Name': `r22-a-${routeKind}.png` },
+              body: aBytes,
+            });
+            const upB = await engCat.request('/api/station/media', {
+              method: 'POST',
+              headers: { 'Content-Type': 'image/png', 'X-File-Name': `r22-b-${routeKind}.png` },
+              body: bBytes,
+            });
+            if (upA.status !== 201 || upB.status !== 201) throw new Error(`R2.2(${routeKind}) upload failed`);
+            const a = upA.json.asset;
+            const b = upB.json.asset;
+            const epB = { ...buildSyntheticEpisode(rngCat, 920 + i), assetIds: [b.id] };
+            const saveEpB = await engCat.request('/api/station/library', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action: 'episode.save', episode: epB }),
+            });
+            if (saveEpB.status !== 200) throw new Error(`R2.2(${routeKind}) epB save failed`);
+
+            // Populate warm cache
+            await engCat.request('/api/station/library');
+
+            // Update ONLY B's name in valid disk library.json
+            const libPath = path.join(dirsCat.dataDir, 'library.json');
+            const diskLib = JSON.parse(fs.readFileSync(libPath, 'utf8'));
+            const newBName = `Renombrado-en-disco-B-${routeKind}-${i}`;
+            diskLib.assets = diskLib.assets.map((entry) => (entry.id === b.id ? { ...entry, name: newBName } : entry));
+            fs.writeFileSync(libPath, JSON.stringify(diskLib, null, 2), 'utf8');
+
+            // Delete A
+            const delA = routeKind === 'media-delete'
+              ? await engCat.request('/api/station/media-delete', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ id: a.id }),
+                })
+              : await engCat.request('/api/station/library', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ action: 'asset.delete', id: a.id }),
+                });
+
+            const libImm = (await engCat.request('/api/station/library')).json?.library;
+            const bImm = libImm?.assets?.find((x) => x.id === b.id);
+            const aImm = libImm?.assets?.find((x) => x.id === a.id);
+            const epBImm = libImm?.episodes?.find((e) => e.id === epB.id);
+
+            // Restart engine to confirm disk durability
+            await engCat.stop();
+            engCat = await spawnIsolatedEngine({ dataDir: dirsCat.dataDir, keepDir: true, buildRoot });
+            const libRestart = (await engCat.request('/api/station/library')).json?.library;
+            const bRestart = libRestart?.assets?.find((x) => x.id === b.id);
+            const aRestart = libRestart?.assets?.find((x) => x.id === a.id);
+            const epBRestart = libRestart?.episodes?.find((e) => e.id === epB.id);
+            const bGetRestart = await fetchMediaRaw(engCat, b.url);
+            const aGetRestart = await fetchMediaRaw(engCat, a.url);
+
+            const physicalAExpectOk = routeKind === 'media-delete' ? aGetRestart.status === 404 : true;
+            const ok = Boolean(
+              delA.status === 200
+              && !aImm
+              && !aRestart
+              && physicalAExpectOk
+              && bImm?.name === newBName
+              && bRestart?.name === newBName
+              && epBImm?.assetIds?.includes(b.id)
+              && epBRestart?.assetIds?.includes(b.id)
+              && bGetRestart.status === 200
+              && bGetRestart.sha256 === bSha,
+            );
+            return {
+              routeKind,
+              deleteStatus: delA.status,
+              expectedNewBName: newBName,
+              immediateBName: bImm?.name ?? null,
+              afterRestartBName: bRestart?.name ?? null,
+              episodeBLinkPreserved: Boolean(epBImm?.assetIds?.includes(b.id) && epBRestart?.assetIds?.includes(b.id)),
+              aRemovedFromCatalog: !aImm && !aRestart,
+              aGetAfterRestartStatus: aGetRestart.status,
+              bShaAfterRestartOk: bGetRestart.status === 200 && bGetRestart.sha256 === bSha,
+              ok,
+            };
+          } finally {
+            if (engCat) await engCat.stop();
+            dirsCat.cleanup();
+          }
+        };
+
+        const runDiskCatalogNewRefBlocksScenario = async (routeKind) => {
+          const dirsRef = createIsolatedRuntimeDir(`om16b1-r22-newref-${routeKind}-`);
+          let engRef = null;
+          try {
+            engRef = await spawnIsolatedEngine({ dataDir: dirsRef.dataDir, keepDir: true, buildRoot });
+            const rngRef = createSeededRng(seed + 950 + i);
+            const aBytes = createSyntheticPngWithTag(`r22-newref-a-${routeKind}-${i}`);
+            const aSha = sha256Buf(aBytes);
+            const bBytes = createSyntheticPngWithTag(`r22-newref-b-${routeKind}-${i}`);
+
+            const upA = await engRef.request('/api/station/media', {
+              method: 'POST',
+              headers: { 'Content-Type': 'image/png', 'X-File-Name': `r22-newref-a-${routeKind}.png` },
+              body: aBytes,
+            });
+            const upB = await engRef.request('/api/station/media', {
+              method: 'POST',
+              headers: { 'Content-Type': 'image/png', 'X-File-Name': `r22-newref-b-${routeKind}.png` },
+              body: bBytes,
+            });
+            if (upA.status !== 201 || upB.status !== 201) throw new Error(`R2.2-newref(${routeKind}) upload failed`);
+            const a = upA.json.asset;
+            const b = upB.json.asset;
+            const ep = { ...buildSyntheticEpisode(rngRef, 950 + i), assetIds: [b.id] };
+            const saveEp = await engRef.request('/api/station/library', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action: 'episode.save', episode: ep }),
+            });
+            if (saveEp.status !== 200) throw new Error(`R2.2-newref(${routeKind}) ep save failed`);
+
+            // Populate warm cache (cache does NOT know A is referenced by ep)
+            await engRef.request('/api/station/library');
+
+            // Update disk library.json: rename B AND add new reference to A in episode
+            const libPath = path.join(dirsRef.dataDir, 'library.json');
+            const diskLib = JSON.parse(fs.readFileSync(libPath, 'utf8'));
+            const newBName = `B-con-nueva-ref-A-${routeKind}-${i}`;
+            diskLib.assets = diskLib.assets.map((entry) => (entry.id === b.id ? { ...entry, name: newBName } : entry));
+            diskLib.episodes = diskLib.episodes.map((e) => (e.id === ep.id ? { ...e, assetIds: [b.id, a.id] } : e));
+            fs.writeFileSync(libPath, JSON.stringify(diskLib, null, 2), 'utf8');
+
+            // Attempt delete A -> MUST fail closed with 409 leaving disk intact
+            const delA = routeKind === 'media-delete'
+              ? await engRef.request('/api/station/media-delete', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ id: a.id }),
+                })
+              : await engRef.request('/api/station/library', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ action: 'asset.delete', id: a.id }),
+                });
+
+            await engRef.stop();
+            engRef = await spawnIsolatedEngine({ dataDir: dirsRef.dataDir, keepDir: true, buildRoot });
+            const libRestart = (await engRef.request('/api/station/library')).json?.library;
+            const aRestart = libRestart?.assets?.find((x) => x.id === a.id);
+            const bRestart = libRestart?.assets?.find((x) => x.id === b.id);
+            const epRestart = libRestart?.episodes?.find((e) => e.id === ep.id);
+            const aGetRestart = await fetchMediaRaw(engRef, a.url);
+
+            const ok = Boolean(
+              delA.status === 409
+              && Boolean(aRestart)
+              && aRestart.isMissing === false
+              && bRestart?.name === newBName
+              && epRestart?.assetIds?.includes(a.id)
+              && epRestart?.assetIds?.includes(b.id)
+              && aGetRestart.status === 200
+              && aGetRestart.sha256 === aSha,
+            );
+            return {
+              routeKind,
+              deleteStatus: delA.status,
+              deleteCode: delA.json?.code ?? null,
+              afterRestartAPresent: Boolean(aRestart),
+              afterRestartBName: bRestart?.name ?? null,
+              afterRestartEpHasA: Boolean(epRestart?.assetIds?.includes(a.id)),
+              afterRestartAGetStatus: aGetRestart.status,
+              afterRestartAShaOk: aGetRestart.status === 200 && aGetRestart.sha256 === aSha,
+              ok,
+            };
+          } finally {
+            if (engRef) await engRef.stop();
+            dirsRef.cleanup();
+          }
+        };
+
+        const r22CommitMedia = await runDiskCatalogCommitScenario('media-delete');
+        const r22CommitLib = await runDiskCatalogCommitScenario('library-asset-delete');
+        const r22NewRefMedia = await runDiskCatalogNewRefBlocksScenario('media-delete');
+        const r22NewRefLib = await runDiskCatalogNewRefBlocksScenario('library-asset-delete');
+        const commitOnValidatedDiskCatalogOk = Boolean(
+          r22CommitMedia.ok && r22CommitLib.ok && r22NewRefMedia.ok && r22NewRefLib.ok,
+        );
+
         validAttempts += 1;
         if (catFailStrictOk) catalogFailStrictOkCount += 1;
         if (physFailStrictOk) physicalFailAndSingleRetryOkCount += 1;
@@ -1361,6 +2088,7 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         if (preCommitOk) preCommitCrashRecoveryOkCount += 1;
         if (postCommitOk) postCommitCrashRecoveryOkCount += 1;
         if (lateAssetSaveAfterDeleteRejectedOk) lateAssetSaveAfterDeleteRejectedOkCount += 1;
+        if (commitOnValidatedDiskCatalogOk) commitOnValidatedDiskCatalogOkCount += 1;
 
         runEvidence.push({
           attempt: i + 1,
@@ -1430,6 +2158,13 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
             deleteAfterRenameStatus: r13DelAfterRename.status,
             validAliasSaveStatus: r13ValidAliasSave.status,
             ok: lateAssetSaveAfterDeleteRejectedOk,
+          },
+          commitOnValidatedDiskCatalog: {
+            mediaDeleteRenamePreserved: r22CommitMedia,
+            libraryDeleteRenamePreserved: r22CommitLib,
+            mediaDeleteNewDiskRefBlocked: r22NewRefMedia,
+            libraryDeleteNewDiskRefBlocked: r22NewRefLib,
+            ok: commitOnValidatedDiskCatalogOk,
           },
         });
       } finally {
@@ -1514,6 +2249,14 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         status: sufficientAttempts && lateAssetSaveAfterDeleteRejectedOkCount === attempts ? 'PASS' : 'FAIL',
         level: 'integration-concurrency',
       }),
+      makeAssertion({
+        id: 'H02.2-A10-COMMIT-ON-VALIDATED-DISK-CATALOG',
+        description: 'Confirmar la baja usa el catálogo validado en disco (conservando el nuevo nombre de B y asociaciones ajenas antes y tras reiniciar en ambas rutas) y bloquea con 409 si aparece una nueva referencia a A en disco',
+        expected: `${attempts}/${attempts}`,
+        actual: `${commitOnValidatedDiskCatalogOkCount}/${validAttempts}`,
+        status: sufficientAttempts && commitOnValidatedDiskCatalogOkCount === attempts ? 'PASS' : 'FAIL',
+        level: 'integration-http-disk',
+      }),
     ];
 
     const failedIds = assertions.filter((a) => a.status !== 'PASS').map((a) => a.id);
@@ -1521,20 +2264,20 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
 
     results.push(buildCaseRecord({
       caseId: 'V-H02.2',
-      title: 'Coherencia transaccional ante fallos (catálogo/disco), concurrencia determinista, asset.save tardío e interrupciones pre/post-commit',
+      title: 'Coherencia transaccional ante fallos (catálogo/disco), concurrencia determinista, asset.save tardío, confirmación sobre catálogo validado en disco e interrupciones pre/post-commit',
       testLevel: 'integración HTTP + Graphics Engine real + fallos POSIX + fronteras deterministas de reinicio',
-      scopeBoundary: 'Induce fallos y fronteras de interrupción exclusivamente sobre datos sintéticos en directorios temporales privados; verifica que cada fallo se activa efectivamente y cubre reintroducción tardía de metadatos asset.save.',
+      scopeBoundary: 'Induce fallos y fronteras de interrupción exclusivamente sobre datos sintéticos en directorios temporales privados; verifica que cada fallo se activa efectivamente, cubre asset.save tardío y garantiza confirmación sobre el catálogo validado en disco.',
       precondition: 'Recursos sintéticos validados + recurso de control intacto en motor aislado.',
-      stimulus: '1) Fallo de catálogo 503 + reinicio + reintento; 2) Fallo físico + reintento único; 3) Referencia primero vs baja primero (borrador y episodio) + carrera simultánea + control no interferencia; 4) Interrupción pre-commit y post-commit + doble reinicio; 5) asset.save tardío post-baja y orden inverso.',
-      expected: 'Cero pérdidas irreversibles, cero referencias colgantes ni fantasmas isMissing=true, serialización coherente y recuperación idempotente en 1.º y 2.º reinicio.',
+      stimulus: '1) Fallo de catálogo 503 + reinicio + reintento; 2) Fallo físico + reintento único; 3) Referencia primero vs baja primero (borrador y episodio) + carrera simultánea + control no interferencia; 4) Interrupción pre-commit y post-commit + doble reinicio; 5) asset.save tardío post-baja y orden inverso; 6) Edición externa válida en library.json (renombre de B y nueva referencia a A) antes de eliminar A por ambas rutas.',
+      expected: 'Cero pérdidas irreversibles, cero referencias colgantes ni fantasmas isMissing=true, conservación del nombre nuevo de B y bloqueo ante nueva referencia en disco, serialización coherente y recuperación idempotente en 1.º y 2.º reinicio.',
       observed: allOk
-        ? `Propiedad verificada en ${validAttempts}/${attempts} intentos: todos los fallos inyectados activados y recuperados coherentemente, concurrencia determinista, asset.save tardío rechazado (409) y recuperación pre/post-commit idempotente en doble reinicio.`
+        ? `Propiedad verificada en ${validAttempts}/${attempts} intentos: todos los fallos inyectados activados y recuperados coherentemente, concurrencia determinista, asset.save tardío rechazado (409), confirmación sobre catálogo validado en disco (sin sobrescribir B) y recuperación pre/post-commit idempotente en doble reinicio.`
         : `Incumplimientos en ${validAttempts}/${attempts} intentos: fallaron ${failedIds.length} aserciones (${failedIds.join(', ')}).`,
       harnessStatus: sufficientAttempts ? HARNESS_STATUS.PASS : HARNESS_STATUS.FAIL,
       executionStatus: EXECUTION_STATUS.EXECUTED,
       productResult: allOk ? PRODUCT_RESULT.PROPERTY_VERIFIED : PRODUCT_RESULT.DEFECT_REPRODUCED,
       productStatusReason: allOk
-        ? 'Coherencia transaccional, concurrencia determinista, bloqueo asset.save tardío y recuperación pre/post-commit verificados al 100%.'
+        ? 'Coherencia transaccional, concurrencia determinista, bloqueo asset.save tardío, confirmación sobre catálogo validado en disco y recuperación pre/post-commit verificados al 100%.'
         : `Violaciones detectadas: ${failedIds.join(', ')}.`,
       reproFrequency: allOk ? `0/${validAttempts} defectos` : `${validAttempts}/${validAttempts} intentos con violaciones`,
       assertions,
