@@ -16,6 +16,7 @@ import { INITIAL_COMPONENTS } from '../../constants/initialData';
 import { LibraryService } from '../../services/libraryService';
 import {
   EpisodeConflictError,
+  EpisodeNotFoundError,
   PartialPersistenceError,
   SharedStation,
   type EpisodeSaveOptions,
@@ -40,6 +41,7 @@ interface Props {
   customComponents:CustomComponentRegistry;
   countdown: CountdownState;
   onUpdateEpisode: (episode: EpisodeData, options?: EpisodeSaveOptions) => Promise<EpisodeSaveResult | void>;
+  onActivateEpisode?: (episodeId: string) => Promise<EpisodeSaveResult | void>;
   onUpdateComponent: (component: EditorialComponentConfig) => void;
   onRestoreSnapshot: (snapshot: BroadcastStateSnapshot) => Promise<void>;
   onShowToast: (type: 'success'|'warning'|'error'|'info', title: string, message?: string) => void;
@@ -108,7 +110,7 @@ function downloadJSON(name: string, obj: unknown) {
 }
 
 export const AssetLibrarySpace: React.FC<Props> = ({
-  episode, components, customComponents, countdown, onUpdateEpisode, onUpdateComponent, onRestoreSnapshot, onShowToast,
+  episode, components, customComponents, countdown, onUpdateEpisode, onActivateEpisode, onUpdateComponent, onRestoreSnapshot, onShowToast,
 }) => {
   const [library, setLibrary] = useState<LibraryCatalog>(emptyLibrary);
   const [tab, setTab] = useState<'episodes'|'assets'|'backups'>('episodes');
@@ -261,7 +263,9 @@ export const AssetLibrarySpace: React.FC<Props> = ({
     setBusy(true);
     setEpisodeError(null);
     try {
-      const res = await onUpdateEpisode(record);
+      const res = onActivateEpisode
+        ? await onActivateEpisode(record.id)
+        : await StorageService.activateEpisode(record.id);
       if (!isMounted.current) return;
       const activeEp = res?.episode ?? record;
       if (res?.library) {
@@ -276,8 +280,26 @@ export const AssetLibrarySpace: React.FC<Props> = ({
     } catch (err: any) {
       if (!isMounted.current) return;
       const message = err?.message || 'No se pudo activar el episodio.';
-      setEpisodeError({ kind: err instanceof PartialPersistenceError ? 'partial' : 'error', message });
-      onShowToast('error', 'No se pudo activar el episodio', message);
+      if (err instanceof EpisodeNotFoundError) {
+        const refreshed = await LibraryService.read().catch(() => null);
+        if (refreshed && isMounted.current) {
+          setLibrary(refreshed);
+          lastSelectedIdRef.current = episode.id;
+          setSelectedId(episode.id);
+          resetDraftFrom(episode);
+        }
+        setEpisodeError({ kind: 'error', message });
+        onShowToast('error', 'No se pudo activar el episodio', message);
+      } else if (err instanceof PartialPersistenceError) {
+        setEpisodeError({ kind: 'partial', message, serverEpisode: err.episode });
+        onShowToast('error', 'No se pudo activar el episodio', message);
+      } else if (err instanceof EpisodeConflictError) {
+        setEpisodeError({ kind: 'conflict', message, serverEpisode: err.currentEpisode });
+        onShowToast('error', 'Conflicto al activar el episodio', message);
+      } else {
+        setEpisodeError({ kind: 'error', message });
+        onShowToast('error', 'No se pudo activar el episodio', message);
+      }
     } finally {
       if (isMounted.current) setBusy(false);
     }

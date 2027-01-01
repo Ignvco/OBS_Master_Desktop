@@ -990,6 +990,50 @@ export default function App() {
     });
   };
 
+  const handleActivateEpisode = (episodeId: string): Promise<EpisodeSaveResult> => {
+    const seq = ++episodeSaveSeq.current;
+    const run = episodeSaveQueue.current
+      .catch(() => undefined)
+      .then(async (): Promise<EpisodeSaveResult> => {
+        const result = await StorageService.activateEpisode(episodeId);
+        activeEpisodeRef.current = result.episode;
+        if (seq === episodeSaveSeq.current) {
+          setEpisode(result.episode);
+          setEpisodeSyncAlert(null);
+        }
+        return result;
+      });
+    episodeSaveQueue.current = run.catch(() => undefined);
+    return run.catch((err: unknown) => {
+      if (err instanceof PartialPersistenceError) {
+        if (err.episode && seq === episodeSaveSeq.current) {
+          activeEpisodeRef.current = err.episode;
+          setEpisode(err.episode);
+        }
+        setEpisodeSyncAlert({
+          kind: 'partial',
+          title: 'Sincronización de episodio pendiente',
+          message: err.message,
+          serverEpisode: err.episode,
+        });
+      } else if (err instanceof EpisodeConflictError) {
+        setEpisodeSyncAlert({
+          kind: 'conflict',
+          title: 'Conflicto al activar el episodio',
+          message: err.message,
+          serverEpisode: err.currentEpisode,
+        });
+      } else {
+        setEpisodeSyncAlert({
+          kind: 'error',
+          title: 'No se pudo activar el episodio',
+          message: err instanceof Error ? err.message : 'Error al activar el episodio en la estación.',
+        });
+      }
+      throw err;
+    });
+  };
+
   const handleRetryEpisodeSave = async () => {
     if (!episodeSyncAlert?.pendingEpisode || episodeRecoveryBusy) return;
     setEpisodeRecoveryBusy(true);
@@ -1485,6 +1529,7 @@ export default function App() {
             customComponents={customComponents}
             countdown={countdown}
             onUpdateEpisode={handleUpdateEpisode}
+            onActivateEpisode={handleActivateEpisode}
             onUpdateComponent={handleUpdateComponent}
             onRestoreSnapshot={handleRestoreSnapshot}
             onShowToast={showToast}

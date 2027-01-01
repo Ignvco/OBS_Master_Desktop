@@ -1360,13 +1360,13 @@ test('OM-16B.3: stale R1 tag save never reverts active R2 rundown and inactive e
   }
 });
 
-test('OM-16B.3: OM16B3_PHASE_CONTRACT independently certifies 9/9 with >=3 attempts and preserves B.1/B.2 contracts', async () => {
+test('OM-16B.3: OM16B3_PHASE_CONTRACT independently certifies 12/12 with >=3 attempts and preserves B.1/B.2 contracts', async () => {
   const statusMod = await import('../../tests-lab/om16a2/lib/statusModel.mjs');
   const countContract = (c: { requiredCaseAssertions: Record<string, readonly string[]> }) =>
     Object.values(c.requiredCaseAssertions).reduce((sum, arr) => sum + arr.length, 0);
   assert.equal(countContract(statusMod.OM16B1_PHASE_CONTRACT), 29);
   assert.equal(countContract(statusMod.OM16B2_PHASE_CONTRACT), 8);
-  assert.equal(countContract(statusMod.OM16B3_PHASE_CONTRACT), 9);
+  assert.equal(countContract(statusMod.OM16B3_PHASE_CONTRACT), 12);
 
   const makeFullB3Cases = (attempts = 3, dropId?: string, dupId?: string, forceStatus?: string) => {
     const cases: any[] = [];
@@ -1402,7 +1402,7 @@ test('OM-16B.3: OM16B3_PHASE_CONTRACT independently certifies 9/9 with >=3 attem
     controls: statusMod.OM16B3_PHASE_CONTRACT.requiredObsControlIds.map((id: string) => ({ id, passed: true })),
   };
 
-  // Valid 9/9 with 3 attempts -> APPROVED, exit 0
+  // Valid 12/12 with 3 attempts -> APPROVED, exit 0
   const approved = statusMod.summarizeRunResults({
     allCases: makeFullB3Cases(3),
     obsControlsReport: okObs,
@@ -1422,7 +1422,7 @@ test('OM-16B.3: OM16B3_PHASE_CONTRACT independently certifies 9/9 with >=3 attem
 
   // Missing 1 assertion -> INCOMPLETE_EVIDENCE, exit 3
   const missing = statusMod.summarizeRunResults({
-    allCases: makeFullB3Cases(3, 'H03.2-A1-TAG-EDIT-CONSERVES-R2-AND-RELOAD'),
+    allCases: makeFullB3Cases(3, 'H03.2-A4-R13-STALE-LIST-ACTIVATION-PRESERVES-B2-AND-NO-RESURRECT'),
     obsControlsReport: okObs,
     strictMode: true,
   });
@@ -1431,7 +1431,7 @@ test('OM-16B.3: OM16B3_PHASE_CONTRACT independently certifies 9/9 with >=3 attem
 
   // Duplicate assertion -> INCOMPLETE_EVIDENCE, exit 3
   const dup = statusMod.summarizeRunResults({
-    allCases: makeFullB3Cases(3, undefined, 'H03.1-A1-NORMAL-CONTROL-SYNCED-AND-RELOAD'),
+    allCases: makeFullB3Cases(3, undefined, 'H03.1-A7-R11-STATION-COMMIT-BEFORE-JOURNAL-STAGE2-RECOVERED'),
     obsControlsReport: okObs,
     strictMode: true,
   });
@@ -1446,4 +1446,229 @@ test('OM-16B.3: OM16B3_PHASE_CONTRACT independently certifies 9/9 with >=3 attem
   });
   assert.equal(inconc.phaseVerdicts.OM16B3.status, 'INCOMPLETE_EVIDENCE');
   assert.equal(inconc.exitCode, 3);
+});
+
+test('OM-16B.3-R1 (R1.1): STATION_PENDING journal reconciles committed A2 on restart and preserves A1 when uncommitted', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'stdq-om16b3r1-r11-'));
+  const staticDir = mkdtempSync(join(tmpdir(), 'stdq-om16b3r1-static-'));
+  let srv = await startIsolatedServer(dir, staticDir);
+  try {
+    let baseUrl = `http://127.0.0.1:${srv.port}`;
+    const a1 = makeTestEpisode('ep-r11-a', 'R11 Episodio A1', ['b1', 'b2', 'b3'], ['a1']);
+    const a2 = makeTestEpisode('ep-r11-a', 'R11 Episodio A2', ['b1', 'b2', 'b3'], ['a1', 'a2']);
+
+    const seed = await fetch(`${baseUrl}/api/station/state`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ episode: a1, syncLibrary: true }),
+    });
+    assert.equal(seed.status, 200);
+    const seedBody = await seed.json() as any;
+
+    // Simulate crash AFTER station.json persisted A2 (without library.json update) while journal remained STATION_PENDING
+    const commitStationOnly = await fetch(`${baseUrl}/api/station/state`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ episode: a2 }),
+    });
+    assert.equal(commitStationOnly.status, 200);
+    const a2Body = await commitStationOnly.json() as any;
+    await srv.stop();
+
+    writeFileSync(join(dir, '.episode-sync-journal.json'), JSON.stringify({
+      version: 1,
+      txId: 'r11-stage1-committed',
+      stage: 'STATION_PENDING',
+      episodeId: a2.id,
+      previousRevision: seedBody.revision,
+      expectedStationRevision: a2Body.revision,
+      stationRevision: seedBody.revision,
+      stationEpoch: seedBody.epoch,
+      targetEpisode: a2,
+      createdAt: new Date().toISOString(),
+    }));
+
+    // Restart 1 -> recovers A2 into library.json and clears journal cleanly
+    srv = await startIsolatedServer(dir, staticDir);
+    baseUrl = `http://127.0.0.1:${srv.port}`;
+    const stAfterR1 = await (await fetch(`${baseUrl}/api/station/state`)).json() as any;
+    const libAfterR1 = await (await fetch(`${baseUrl}/api/station/library`)).json() as any;
+    assert.equal(stAfterR1.state.episode.title, 'R11 Episodio A2');
+    assert.equal(libAfterR1.library.episodes.find((e: any) => e.id === a2.id)?.title, 'R11 Episodio A2');
+    assert.equal(stAfterR1.episodeSync?.diverged, false);
+    assert.equal(existsSync(join(dir, '.episode-sync-journal.json')), false);
+
+    // Simulate crash BEFORE station.json replaced (station still at A2 revision, journal expects next revision for A3)
+    const a3 = makeTestEpisode('ep-r11-a', 'R11 Episodio A3 Uncommitted', ['b1', 'b2', 'b3'], ['a3']);
+    await srv.stop();
+    writeFileSync(join(dir, '.episode-sync-journal.json'), JSON.stringify({
+      version: 1,
+      txId: 'r11-stage1-uncommitted',
+      stage: 'STATION_PENDING',
+      episodeId: a3.id,
+      previousRevision: a2Body.revision,
+      expectedStationRevision: a2Body.revision + 1,
+      stationRevision: a2Body.revision,
+      stationEpoch: a2Body.epoch,
+      targetEpisode: a3,
+      createdAt: new Date().toISOString(),
+    }));
+
+    srv = await startIsolatedServer(dir, staticDir);
+    baseUrl = `http://127.0.0.1:${srv.port}`;
+    const stUncommitted = await (await fetch(`${baseUrl}/api/station/state`)).json() as any;
+    const libUncommitted = await (await fetch(`${baseUrl}/api/station/library`)).json() as any;
+    assert.equal(stUncommitted.state.episode.title, 'R11 Episodio A2');
+    assert.equal(libUncommitted.library.episodes.find((e: any) => e.id === a2.id)?.title, 'R11 Episodio A2');
+    assert.equal(stUncommitted.episodeSync?.diverged, false);
+    assert.equal(existsSync(join(dir, '.episode-sync-journal.json')), false);
+  } finally {
+    await srv.stop();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(staticDir, { recursive: true, force: true });
+  }
+});
+
+test('OM-16B.3-R1 (R1.2): pending episode sync flushes before activation/creation and blocks safely while library.json fails', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'stdq-om16b3r1-r12-'));
+  const staticDir = mkdtempSync(join(tmpdir(), 'stdq-om16b3r1-static-'));
+  let srv = await startIsolatedServer(dir, staticDir);
+  try {
+    let baseUrl = `http://127.0.0.1:${srv.port}`;
+    const a1 = makeTestEpisode('ep-r12-a', 'R12 A1', ['b1', 'b2'], ['a1']);
+    const b1 = makeTestEpisode('ep-r12-b', 'R12 B1', ['c1', 'c2'], ['b1']);
+    const a2 = makeTestEpisode('ep-r12-a', 'R12 A2', ['b2', 'b1'], ['a1', 'a2']);
+
+    await fetch(`${baseUrl}/api/station/state`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ episode: a1, syncLibrary: true }),
+    });
+    await fetch(`${baseUrl}/api/station/library`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'episode.save', episode: b1 }),
+    });
+
+    // Induce library.json failure via EISDIR while saving A2
+    const libPath = join(dir, 'library.json');
+    const savedLibBytes = readFileSync(libPath);
+    rmSync(libPath);
+    mkdirSync(libPath);
+
+    const failA2 = await fetch(`${baseUrl}/api/station/state`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ episode: a2, syncLibrary: true, episodeBase: a1, episodeChangedFields: ['title', 'rundown', 'tags'] }),
+    });
+    assert.equal(failA2.status, 503);
+
+    // While failure persists: activating B1 must be blocked preserving A2 & journal
+    const blockedAct = await fetch(`${baseUrl}/api/station/state`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ activateEpisodeId: b1.id, syncLibrary: true }),
+    });
+    assert.equal(blockedAct.status, 503);
+    assert.equal(existsSync(join(dir, '.episode-sync-journal.json')), true);
+
+    // Clear failure WITHOUT calling episode.reconcile, then activate B1 -> auto-flushes A2 into library before activating B1!
+    rmSync(libPath, { recursive: true, force: true });
+    writeFileSync(libPath, savedLibBytes);
+
+    const actB1 = await fetch(`${baseUrl}/api/station/state`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ activateEpisodeId: b1.id, syncLibrary: true }),
+    });
+    assert.equal(actB1.status, 200);
+
+    // Restart and verify B1 active AND A2 preserved in library.json!
+    await srv.stop();
+    srv = await startIsolatedServer(dir, staticDir);
+    baseUrl = `http://127.0.0.1:${srv.port}`;
+    const stRestart = await (await fetch(`${baseUrl}/api/station/state`)).json() as any;
+    const libRestart = await (await fetch(`${baseUrl}/api/station/library`)).json() as any;
+    assert.equal(stRestart.state.episode.id, b1.id);
+    assert.equal(libRestart.library.episodes.find((e: any) => e.id === a2.id)?.title, 'R12 A2');
+    assert.deepEqual(libRestart.library.episodes.find((e: any) => e.id === a2.id)?.rundown.map((x: any) => x.id), ['b2', 'b1']);
+  } finally {
+    await srv.stop();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(staticDir, { recursive: true, force: true });
+  }
+});
+
+test('OM-16B.3-R1 (R1.3): activateEpisodeId resolves authoritative B2, rejects deleted target 404, and blocks stale raw B1 overwrite 409', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'stdq-om16b3r1-r13-'));
+  const staticDir = mkdtempSync(join(tmpdir(), 'stdq-om16b3r1-static-'));
+  let srv = await startIsolatedServer(dir, staticDir);
+  try {
+    let baseUrl = `http://127.0.0.1:${srv.port}`;
+    const a1 = makeTestEpisode('ep-r13-a', 'R13 A Active', ['a1', 'a2'], ['a']);
+    const b1 = makeTestEpisode('ep-r13-b', 'R13 B1 Stale', ['b1', 'b2'], ['b1']);
+    const b2 = makeTestEpisode('ep-r13-b', 'R13 B2 Current', ['b1-mod', 'b2'], ['b2']);
+
+    await fetch(`${baseUrl}/api/station/state`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ episode: a1, syncLibrary: true }),
+    });
+    await fetch(`${baseUrl}/api/station/library`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'episode.save', episode: b1 }),
+    });
+    await fetch(`${baseUrl}/api/station/library`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'episode.save', episode: b2 }),
+    });
+
+    // Legacy stale object PATCH without activateEpisodeId must reject 409 EPISODE_CONFLICT leaving A & B2 untouched
+    const rawStale = await fetch(`${baseUrl}/api/station/state`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ episode: b1, syncLibrary: true }),
+    });
+    assert.equal(rawStale.status, 409);
+    const rawStaleBody = await rawStale.json() as any;
+    assert.equal(rawStaleBody.code, 'EPISODE_CONFLICT');
+    assert.equal(rawStaleBody.currentEpisode?.title, 'R13 B2 Current');
+
+    // Explicit activateEpisodeId resolves B2 inside writeQueue and activates B2 cleanly
+    const actRes = await fetch(`${baseUrl}/api/station/state`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ activateEpisodeId: b1.id, syncLibrary: true }),
+    });
+    assert.equal(actRes.status, 200);
+    const actBody = await actRes.json() as any;
+    assert.equal(actBody.episode.title, 'R13 B2 Current');
+    assert.deepEqual(actBody.episode.rundown.map((x: any) => x.id), ['b1-mod', 'b2']);
+
+    // Deleted episode ID must reject 404 EPISODE_NOT_FOUND and never recreate the deleted episode
+    const delRes = await fetch(`${baseUrl}/api/station/state`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ activateEpisodeId: 'ep-r13-deleted-missing', syncLibrary: true }),
+    });
+    assert.equal(delRes.status, 404);
+    const delBody = await delRes.json() as any;
+    assert.equal(delBody.code, 'EPISODE_NOT_FOUND');
+
+    // Restart and verify B2 intact in both files and deleted ID absent
+    await srv.stop();
+    srv = await startIsolatedServer(dir, staticDir);
+    baseUrl = `http://127.0.0.1:${srv.port}`;
+    const stEnd = await (await fetch(`${baseUrl}/api/station/state`)).json() as any;
+    const libEnd = await (await fetch(`${baseUrl}/api/station/library`)).json() as any;
+    assert.equal(stEnd.state.episode.title, 'R13 B2 Current');
+    assert.equal(libEnd.library.episodes.find((e: any) => e.id === b1.id)?.title, 'R13 B2 Current');
+    assert.equal(libEnd.library.episodes.some((e: any) => e.id === 'ep-r13-deleted-missing'), false);
+  } finally {
+    await srv.stop();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(staticDir, { recursive: true, force: true });
+  }
 });

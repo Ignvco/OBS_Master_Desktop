@@ -101,6 +101,24 @@ export class PartialPersistenceError extends Error {
   }
 }
 
+export class EpisodeNotFoundError extends Error {
+  readonly code = 'EPISODE_NOT_FOUND';
+  readonly episodeId?: string;
+  readonly currentRevision?: number;
+  readonly epoch?: string;
+
+  constructor(
+    message: string,
+    details?: { episodeId?: string; currentRevision?: number; epoch?: string },
+  ) {
+    super(message);
+    this.name = 'EpisodeNotFoundError';
+    this.episodeId = details?.episodeId;
+    this.currentRevision = details?.currentRevision;
+    this.epoch = details?.epoch;
+  }
+}
+
 export interface EpisodeSaveOptions {
   baseEpisode?: EpisodeData;
   changedFields?: readonly EpisodeFieldKey[] | readonly string[];
@@ -444,6 +462,178 @@ export class SharedStation {
       return {
         ok: true,
         episode: (data?.episode ?? episode) as EpisodeData,
+        library: data?.library,
+        revision: typeof data?.revision === 'number' ? data.revision : undefined,
+        epoch: typeof data?.epoch === 'string' ? data.epoch : undefined,
+        librarySynced: Boolean(data?.librarySynced),
+        idempotentReplay: Boolean(data?.idempotentReplay),
+      };
+    });
+
+    this.writeQueue = operation.catch(() => undefined);
+    return operation;
+  }
+
+  /**
+   * OM-16B.3-R1 (R1.3): Explicit server-authoritative episode activation by ID.
+   * Never sends a stale episode payload from the client list; the server resolves the
+   * current catalog version inside `writeQueue` and rejects with EPISODE_NOT_FOUND if deleted.
+   */
+  static activateEpisode(
+    episodeId: string,
+    options?: Pick<EpisodeSaveOptions, 'expectedRevision' | 'expectedEpoch' | 'clientMutationId'>,
+  ): Promise<EpisodeSaveResult> {
+    const mutationId = options?.clientMutationId
+      || (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `ep-act-${crypto.randomUUID()}`
+        : `ep-act-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+
+    const operation = this.writeQueue.then(async (): Promise<EpisodeSaveResult> => {
+      if (this.hasUnreconciledConflict && options?.expectedRevision === undefined) {
+        throw new RevisionConflictError(
+          'Existe un conflicto de revisión pendiente. Recarga antes de activar otro episodio.',
+          { expectedRevision: this.lastRevision ?? undefined, epoch: this.lastEpoch ?? undefined },
+        );
+      }
+
+      const expectedRevision = options?.expectedRevision ?? (this.lastRevision !== null ? this.lastRevision : undefined);
+      const expectedEpoch = options?.expectedEpoch ?? (this.lastEpoch !== null ? this.lastEpoch : undefined);
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (expectedRevision !== undefined) headers['X-Expected-Revision'] = String(expectedRevision);
+      if (expectedEpoch !== undefined) headers['X-Expected-Epoch'] = expectedEpoch;
+
+      const bodyPayload: Record<string, unknown> = {
+        activateEpisodeId: episodeId,
+        syncLibrary: true,
+        clientMutationId: mutationId,
+      };
+      if (expectedRevision !== undefined) bodyPayload.expectedRevision = expectedRevision;
+      if (expectedEpoch !== undefined) bodyPayload.expectedEpoch = expectedEpoch;
+
+      let response: Response;
+      try {
+        response = await fetch('/api/station/state', {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify(bodyPayload),
+        });
+      } catch (networkErr) {
+        try {
+          const probe = await fetch(`/api/station/state?mutationId=${encodeURIComponent(mutationId)}`, { cache: 'no-store' });
+          if (probe.ok) {
+            const probeJson = await probe.json();
+            const ms = probeJson?.mutationStatus;
+            if (ms?.committed) {
+              if (typeof ms.revision === 'number') this.lastRevision = ms.revision;
+              if (typeof ms.epoch === 'string') this.lastEpoch = ms.epoch;
+              this.hasUnreconciledConflict = false;
+              if (ms.librarySynced) {
+                const libRes = await fetch('/api/station/library', { cache: 'no-store' });
+                const libJson = libRes.ok ? await libRes.json().catch(() => null) : null;
+                this.lastEpisodeSync = { diverged: false };
+                return {
+                  ok: true,
+                  episode: ms.episode as EpisodeData,
+                  library: libJson?.library,
+                  revision: typeof ms.revision === 'number' ? ms.revision : undefined,
+                  epoch: typeof ms.epoch === 'string' ? ms.epoch : undefined,
+                  librarySynced: true,
+                  reconciledAfterLostResponse: true,
+                };
+              }
+              this.lastEpisodeSync = {
+                diverged: true,
+                pendingEpisodeId: ms.episode?.id ?? episodeId,
+                stationRevision: typeof ms.revision === 'number' ? ms.revision : undefined,
+                reason: 'library_write_failed',
+              };
+              throw new PartialPersistenceError(
+                'La estación confirmó la activación antes del corte, pero el catálogo quedó pendiente de sincronizar.',
+                {
+                  stationSaved: true,
+                  librarySaved: false,
+                  revision: typeof ms.revision === 'number' ? ms.revision : undefined,
+                  epoch: typeof ms.epoch === 'string' ? ms.epoch : undefined,
+                  episode: ms.episode,
+                },
+              );
+            }
+          }
+        } catch (probeErr) {
+          if (probeErr instanceof PartialPersistenceError) throw probeErr;
+        }
+        throw networkErr instanceof Error ? networkErr : new Error(String(networkErr));
+      }
+
+      const data = typeof response.json === 'function' ? await response.json().catch(() => null) : null;
+      if (!response.ok) {
+        if (response.status === 404 && data?.code === 'EPISODE_NOT_FOUND') {
+          throw new EpisodeNotFoundError(
+            typeof data?.error === 'string' ? data.error : 'El episodio seleccionado ya no existe en Biblioteca.',
+            {
+              episodeId: typeof data?.episodeId === 'string' ? data.episodeId : episodeId,
+              currentRevision: typeof data?.currentRevision === 'number' ? data.currentRevision : undefined,
+              epoch: typeof data?.epoch === 'string' ? data.epoch : undefined,
+            },
+          );
+        }
+        if (response.status === 409 && data?.code === 'REVISION_CONFLICT') {
+          this.hasUnreconciledConflict = true;
+          throw new RevisionConflictError(
+            typeof data?.error === 'string' ? data.error : 'Conflicto de revisión detectado',
+            {
+              currentRevision: typeof data?.currentRevision === 'number' ? data.currentRevision : undefined,
+              expectedRevision: typeof data?.expectedRevision === 'number' ? data.expectedRevision : expectedRevision,
+              epoch: typeof data?.epoch === 'string' ? data.epoch : undefined,
+            },
+          );
+        }
+        if (response.status === 409 && data?.code === 'EPISODE_CONFLICT') {
+          throw new EpisodeConflictError(
+            typeof data?.error === 'string' ? data.error : 'Conflicto al activar el episodio',
+            {
+              conflictType: typeof data?.conflictType === 'string' ? data.conflictType : undefined,
+              conflicts: Array.isArray(data?.conflicts) ? data.conflicts : [],
+              currentEpisode: data?.currentEpisode,
+              currentRevision: typeof data?.currentRevision === 'number' ? data.currentRevision : undefined,
+              epoch: typeof data?.epoch === 'string' ? data.epoch : undefined,
+            },
+          );
+        }
+        if (response.status === 503 && data?.code === 'PARTIAL_PERSISTENCE') {
+          if (typeof data?.revision === 'number') this.lastRevision = data.revision;
+          if (typeof data?.epoch === 'string') this.lastEpoch = data.epoch;
+          this.lastEpisodeSync = {
+            diverged: true,
+            pendingEpisodeId: data?.pendingEpisodeId ?? data?.episode?.id ?? episodeId,
+            stationRevision: typeof data?.revision === 'number' ? data.revision : undefined,
+            reason: 'pending_sync_flush_failed',
+          };
+          throw new PartialPersistenceError(
+            typeof data?.error === 'string' ? data.error : 'Persistencia parcial pendiente: reconcilia el catálogo antes de activar otro episodio.',
+            {
+              stationSaved: Boolean(data?.stationSaved),
+              librarySaved: Boolean(data?.librarySaved),
+              revision: typeof data?.revision === 'number' ? data.revision : undefined,
+              epoch: typeof data?.epoch === 'string' ? data.epoch : undefined,
+              episode: data?.episode,
+            },
+          );
+        }
+        throw new Error(
+          typeof data?.error === 'string'
+            ? data.error
+            : `No fue posible activar el episodio (${response.status})`,
+        );
+      }
+
+      if (typeof data?.revision === 'number') this.lastRevision = data.revision;
+      if (typeof data?.epoch === 'string') this.lastEpoch = data.epoch;
+      if (data?.episodeSync && typeof data.episodeSync === 'object') this.lastEpisodeSync = data.episodeSync;
+      this.hasUnreconciledConflict = false;
+      return {
+        ok: true,
+        episode: data?.episode as EpisodeData,
         library: data?.library,
         revision: typeof data?.revision === 'number' ? data.revision : undefined,
         epoch: typeof data?.epoch === 'string' ? data.epoch : undefined,

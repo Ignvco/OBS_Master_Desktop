@@ -42,6 +42,22 @@ export class StorageService {
     return result;
   }
 
+  public static async activateEpisode(
+    episodeId: string,
+    options?: Pick<EpisodeSaveOptions, 'expectedRevision' | 'expectedEpoch' | 'clientMutationId'>,
+  ): Promise<EpisodeSaveResult> {
+    if (typeof episodeId !== 'string' || !episodeId.trim()) {
+      throw new Error('Identificador de episodio inválido para activación.');
+    }
+    const result = await SharedStation.activateEpisode(episodeId.trim(), options);
+    try {
+      localStorage.setItem(STORAGE_KEYS.EPISODE, JSON.stringify(result.episode));
+    } catch (err) {
+      console.warn('Episodio activado en estación, pero sin copia local en navegador', err);
+    }
+    return result;
+  }
+
   public static loadComponents(): Record<ComponentType, EditorialComponentConfig> {
     try {
       const saved = localStorage.getItem(STORAGE_KEYS.COMPONENTS);
