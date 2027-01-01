@@ -150,7 +150,7 @@ async function main() {
   const uiScenarios = [];
   if (needH01) uiScenarios.push('H01.1', 'H01.2', 'H01.3', 'H01.4', 'H01.5');
   if (needH03 && (!args.cases || args.cases.includes('V-H03.1') || args.cases.includes('V-H03.2'))) {
-    if (!args.cases || args.cases.includes('V-H03.2')) uiScenarios.push('H03.2');
+    if (!args.cases || args.cases.includes('V-H03.2')) uiScenarios.push('H03.2', 'H03.R1');
     if (!args.cases || args.cases.includes('V-H03.1')) uiScenarios.push('H03.1');
   }
   if (runPerf) {

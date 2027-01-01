@@ -63,6 +63,88 @@ function bumpBasename(targetPath, kind) {
   diskIo.byTargetBasename[name][kind] += 1;
 }
 
+const fsFaultFile = process.env.OM16B3_FS_FAULT_FILE ? path.resolve(process.env.OM16B3_FS_FAULT_FILE) : null;
+const rawReadFileSync = fs.readFileSync.bind(fs);
+
+function maybeTriggerFsFault(point, targetPath, sourcePath = null) {
+  if (!fsFaultFile || !dataDir || !isInsideDataDir(targetPath)) return;
+  let rule = null;
+  try {
+    if (!fs.existsSync(fsFaultFile)) return;
+    rule = JSON.parse(rawReadFileSync(fsFaultFile, 'utf8'));
+  } catch {
+    return;
+  }
+  if (!rule || rule.armed !== true || rule.point !== point) return;
+  const base = path.basename(String(targetPath));
+  if (rule.targetBasename && base !== rule.targetBasename) return;
+  if (rule.matchText && sourcePath) {
+    try {
+      const srcContent = rawReadFileSync(String(sourcePath), 'utf8');
+      if (!srcContent.includes(rule.matchText)) return;
+    } catch {
+      return;
+    }
+  }
+  if (rule.requireJournalStageInSource && sourcePath) {
+    try {
+      const srcJson = JSON.parse(rawReadFileSync(String(sourcePath), 'utf8'));
+      if (srcJson?.stage !== rule.requireJournalStageInSource) return;
+    } catch {
+      return;
+    }
+  }
+  if (rule.requireLibraryOnDiskMatch) {
+    try {
+      const libText = rawReadFileSync(path.join(dataDir, 'library.json'), 'utf8');
+      if (!libText.includes(rule.requireLibraryOnDiskMatch)) return;
+    } catch {
+      return;
+    }
+  }
+
+  // Capture authoritative pre-fault on-disk evidence before acting
+  let stationText = '';
+  let libraryText = '';
+  let journalStage = null;
+  try { stationText = rawReadFileSync(path.join(dataDir, 'station.json'), 'utf8'); } catch { /* ignore */ }
+  try { libraryText = rawReadFileSync(path.join(dataDir, 'library.json'), 'utf8'); } catch { /* ignore */ }
+  try {
+    const jObj = JSON.parse(rawReadFileSync(path.join(dataDir, '.episode-sync-journal.json'), 'utf8'));
+    journalStage = jObj?.stage ?? null;
+  } catch { /* ignore */ }
+
+  const marker = {
+    hit: true,
+    point,
+    action: rule.action,
+    targetBasename: base,
+    pid: process.pid,
+    at: Date.now(),
+    journalOnDiskStage: journalStage,
+    stationOnDiskHasMatch: rule.evidenceText ? stationText.includes(rule.evidenceText) : null,
+    libraryOnDiskHasMatch: rule.evidenceText ? libraryText.includes(rule.evidenceText) : null,
+  };
+  if (rule.markerFile) {
+    try { rawWriteFileSync(String(rule.markerFile), JSON.stringify(marker, null, 2), 'utf8'); } catch { /* ignore */ }
+  }
+  if (rule.once !== false) {
+    try { rawWriteFileSync(fsFaultFile, JSON.stringify({ ...rule, armed: false }), 'utf8'); } catch { /* ignore */ }
+  }
+  if (rule.action === 'sigkill') {
+    process.kill(process.pid, 'SIGKILL');
+    return;
+  }
+  if (rule.action === 'ENOSPC') {
+    const err = new Error(`ENOSPC: no space left on device, rename '${base}'`);
+    err.code = 'ENOSPC';
+    err.errno = -28;
+    err.syscall = 'rename';
+    err.path = String(targetPath);
+    throw err;
+  }
+}
+
 if (dataDir) {
   const fdKinds = new Map(); // fd -> 'file' | 'dir'
 
@@ -72,6 +154,7 @@ if (dataDir) {
   const origFsyncSync = fs.fsyncSync;
   const origRenameSync = fs.renameSync;
   const origUnlinkSync = fs.unlinkSync;
+  const origRmSync = fs.rmSync;
 
   fs.openSync = function instrumentedOpenSync(p, flags, mode) {
     const fd = origOpenSync.apply(this, arguments);
@@ -109,6 +192,14 @@ if (dataDir) {
   };
 
   fs.renameSync = function instrumentedRenameSync(oldPath, newPath) {
+    const base = path.basename(String(newPath));
+    if (base === 'station.json') {
+      maybeTriggerFsFault('before_station_replace', newPath, oldPath);
+    } else if (base === '.episode-sync-journal.json') {
+      maybeTriggerFsFault('before_library_pending_journal', newPath, oldPath);
+    } else if (base === 'library.json') {
+      maybeTriggerFsFault('before_library_replace', newPath, oldPath);
+    }
     const res = origRenameSync.apply(this, arguments);
     if (isInsideDataDir(newPath) || isInsideDataDir(oldPath)) {
       diskIo.atomicRenamesSync += 1;
@@ -118,12 +209,22 @@ if (dataDir) {
   };
 
   fs.unlinkSync = function instrumentedUnlinkSync(p) {
+    if (path.basename(String(p)) === '.episode-sync-journal.json') {
+      maybeTriggerFsFault('before_journal_clear', p, null);
+    }
     const res = origUnlinkSync.apply(this, arguments);
     if (isInsideDataDir(p)) {
       diskIo.unlinkSyncCalls += 1;
       bumpBasename(p, 'unlinks');
     }
     return res;
+  };
+
+  fs.rmSync = function instrumentedRmSync(p, opts) {
+    if (path.basename(String(p)) === '.episode-sync-journal.json') {
+      maybeTriggerFsFault('before_journal_clear', p, null);
+    }
+    return origRmSync.apply(this, arguments);
   };
 
   // Async fs/promises instrumentation
@@ -158,6 +259,12 @@ if (dataDir) {
   };
 
   fsPromises.rename = async function instrumentedRenameAsync(oldPath, newPath) {
+    const base = path.basename(String(newPath));
+    if (base === 'station.json') {
+      maybeTriggerFsFault('before_station_replace', newPath, oldPath);
+    } else if (base === 'library.json') {
+      maybeTriggerFsFault('before_library_replace', newPath, oldPath);
+    }
     const res = await origRenameAsync.apply(this, arguments);
     if (isInsideDataDir(newPath) || isInsideDataDir(oldPath)) {
       diskIo.atomicRenamesAsync += 1;
@@ -167,6 +274,9 @@ if (dataDir) {
   };
 
   fsPromises.unlink = async function instrumentedUnlinkAsync(p) {
+    if (path.basename(String(p)) === '.episode-sync-journal.json') {
+      maybeTriggerFsFault('before_journal_clear', p, null);
+    }
     const res = await origUnlinkAsync.apply(this, arguments);
     if (isInsideDataDir(p)) {
       diskIo.unlinkAsyncCalls += 1;
@@ -175,7 +285,7 @@ if (dataDir) {
     return res;
   };
 
-  // Propagate patched functions to ESM named bindings (`import { fsyncSync, renameSync } from 'node:fs'`)
+  // Propagate patched functions to ESM named bindings (`import { fsyncSync, renameSync, rmSync } from 'node:fs'`)
   syncBuiltinESMExports();
 }
 

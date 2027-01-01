@@ -1267,6 +1267,215 @@ app.whenReady().then(async () => {
       };
     }
 
+    // -----------------------------------------------------------------------
+    // H03.R1 — Real Electron UI: stale-list activation (B1 held while server has B2) & deleted episode protection
+    // -----------------------------------------------------------------------
+    if (SCENARIOS.includes('H03.R1')) {
+      const curStateEp = (await directEngineFetch('/api/station/state')).json?.state?.episode;
+      if (!curStateEp?.id) throw new Error('H03.R1 UI: active episode missing');
+
+      const epB1 = {
+        ...JSON.parse(JSON.stringify(curStateEp)),
+        id: 'ep-ui-r13-b',
+        number: 91,
+        title: 'Episodio B1 Antiguo',
+        subtitle: 'Sub B1',
+        tags: ['ui-b1'],
+        rundown: (curStateEp.rundown || []).map((b, idx) =>
+          idx === 0
+            ? { ...b, id: 'blk-ui-b-1', title: 'Bloque B1 Inicial', durationSeconds: 300, notes: 'Nota B1' }
+            : { ...b, id: `blk-ui-b-${idx + 1}` },
+        ),
+      };
+      const epB2 = {
+        ...JSON.parse(JSON.stringify(epB1)),
+        title: 'Episodio B2 Vigente',
+        subtitle: 'Sub B2',
+        tags: ['ui-b2'],
+        rundown: epB1.rundown.map((b, idx) =>
+          idx === 0 ? { ...b, title: 'Bloque B2 Actualizado', durationSeconds: 777, notes: 'Nota B2' } : b,
+        ),
+      };
+      const epC = {
+        ...JSON.parse(JSON.stringify(curStateEp)),
+        id: 'ep-ui-r13-c',
+        number: 92,
+        title: 'Episodio C Eliminable',
+        subtitle: 'Sub C',
+        tags: ['ui-c'],
+      };
+
+      const seedB1 = await directEngineFetch('/api/station/library', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'episode.save', episode: epB1 }),
+      });
+      const seedC = await directEngineFetch('/api/station/library', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'episode.save', episode: epC }),
+      });
+      if (seedB1.status !== 200 || seedC.status !== 200) {
+        throw new Error(`H03.R1 UI seed failed: B1=${seedB1.status} C=${seedC.status}`);
+      }
+
+      await reloadAppClean(mainWin);
+      await navigateSpace(mainWin, 'Biblioteca', 'biblioteca');
+      const listReady = await waitForCondition(
+        mainWin,
+        `Array.from(document.querySelectorAll('button')).some(b => (b.textContent || '').includes('Episodio B1 Antiguo'))`,
+        10_000,
+      );
+      if (!listReady) throw new Error('H03.R1 UI: Episodio B1 Antiguo not rendered in Biblioteca');
+
+      // Advance B1 -> B2 directly in server catalog while Biblioteca holds stale B1!
+      const saveB2 = await directEngineFetch('/api/station/library', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'episode.save', episode: epB2 }),
+      });
+      if (saveB2.status !== 200) throw new Error(`H03.R1 UI B2 update failed: ${saveB2.status}`);
+
+      // Select stale B1 in Biblioteca and click "Activar episodio" WITHOUT refreshing
+      const staleActivate = await mainWin.webContents.executeJavaScript(`
+        (async () => {
+          const reqs = [];
+          const origFetch = window.fetch;
+          window.fetch = async (inp, init) => {
+            const url = typeof inp === 'string' ? inp : (inp && inp.url) || '';
+            const method = String((init && init.method) || 'GET').toUpperCase();
+            const res = await origFetch(inp, init);
+            if (url.includes('/api/station/state') || url.includes('/api/station/library')) {
+              reqs.push({ url, method, status: res.status });
+            }
+            return res;
+          };
+          try {
+            const bBtn = Array.from(document.querySelectorAll('button')).find(b => (b.textContent || '').includes('Episodio B1 Antiguo'));
+            if (!bBtn) throw new Error('B1 list item not found');
+            bBtn.click();
+            await new Promise(r => setTimeout(r, 120));
+            const actBtn = Array.from(document.querySelectorAll('button')).find(b => /Activar episodio/i.test((b.textContent || '').trim()) && !b.disabled);
+            if (!actBtn) throw new Error('Activar episodio button missing or disabled');
+            actBtn.click();
+            const deadline = Date.now() + 6000;
+            while (Date.now() < deadline) {
+              await new Promise(r => setTimeout(r, 60));
+              if (reqs.some(r => r.method === 'PATCH' || r.method === 'POST')) break;
+            }
+            await new Promise(r => setTimeout(r, 300));
+            const bodyText = (document.body.textContent || '').replace(/\\s+/g, ' ');
+            const alerts = Array.from(document.querySelectorAll('[role="alert"]'))
+              .map(el => (el.textContent || '').replace(/\\s+/g, ' ').trim())
+              .filter(Boolean);
+            return {
+              reqs,
+              alerts,
+              uiShowsB2Title: bodyText.includes('Episodio B2 Vigente'),
+              sawConflictOrError: /Conflicto|No se pudo activar|actualiz/i.test(bodyText),
+            };
+          } finally {
+            window.fetch = origFetch;
+          }
+        })()
+      `);
+
+      await reloadAppClean(mainWin);
+      const stAfterB = (await directEngineFetch('/api/station/state')).json?.state?.episode;
+      const libAfterB = (await directEngineFetch('/api/station/library')).json?.library?.episodes?.find((e) => e.id === epB2.id);
+      const b2PreservedInLib = Boolean(
+        libAfterB?.title === 'Episodio B2 Vigente'
+        && libAfterB?.rundown?.[0]?.title === 'Bloque B2 Actualizado'
+        && libAfterB?.rundown?.[0]?.durationSeconds === 777,
+      );
+      const b2ActivatedCleanly = Boolean(
+        stAfterB?.id === epB2.id
+        && stAfterB?.title === 'Episodio B2 Vigente'
+        && stAfterB?.rundown?.[0]?.title === 'Bloque B2 Actualizado'
+        && stAfterB?.rundown?.[0]?.durationSeconds === 777,
+      );
+      const b2ProtectedByConflict = Boolean(
+        stAfterB?.id === curStateEp.id && b2PreservedInLib && staleActivate.sawConflictOrError,
+      );
+      const staleListSafe = b2PreservedInLib && (b2ActivatedCleanly || b2ProtectedByConflict);
+
+      // Now open Biblioteca while C is listed, delete C directly on server, and click Activar episodio on stale C
+      await navigateSpace(mainWin, 'Biblioteca', 'biblioteca');
+      const cReady = await waitForCondition(
+        mainWin,
+        `Array.from(document.querySelectorAll('button')).some(b => (b.textContent || '').includes('Episodio C Eliminable'))`,
+        10_000,
+      );
+      if (!cReady) throw new Error('H03.R1 UI: Episodio C Eliminable not rendered in Biblioteca');
+      const delC = await directEngineFetch('/api/station/library', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'episode.delete', id: epC.id }),
+      });
+      if (delC.status !== 200) throw new Error(`H03.R1 UI delete C failed: ${delC.status}`);
+
+      const deletedActivate = await mainWin.webContents.executeJavaScript(`
+        (async () => {
+          const reqs = [];
+          const origFetch = window.fetch;
+          window.fetch = async (inp, init) => {
+            const url = typeof inp === 'string' ? inp : (inp && inp.url) || '';
+            const method = String((init && init.method) || 'GET').toUpperCase();
+            const res = await origFetch(inp, init);
+            if (url.includes('/api/station/state') || url.includes('/api/station/library')) {
+              reqs.push({ url, method, status: res.status });
+            }
+            return res;
+          };
+          try {
+            const cBtn = Array.from(document.querySelectorAll('button')).find(b => (b.textContent || '').includes('Episodio C Eliminable'));
+            if (!cBtn) throw new Error('C list item not found');
+            cBtn.click();
+            await new Promise(r => setTimeout(r, 120));
+            const actBtn = Array.from(document.querySelectorAll('button')).find(b => /Activar episodio/i.test((b.textContent || '').trim()) && !b.disabled);
+            if (!actBtn) throw new Error('Activar episodio button missing for C');
+            actBtn.click();
+            const deadline = Date.now() + 6000;
+            while (Date.now() < deadline) {
+              await new Promise(r => setTimeout(r, 60));
+              if (reqs.some(r => r.method === 'PATCH' || r.method === 'POST')) break;
+            }
+            await new Promise(r => setTimeout(r, 300));
+            const bodyText = (document.body.textContent || '').replace(/\\s+/g, ' ');
+            const alerts = Array.from(document.querySelectorAll('[role="alert"]'))
+              .map(el => (el.textContent || '').replace(/\\s+/g, ' ').trim())
+              .filter(Boolean);
+            return {
+              reqs,
+              alerts,
+              sawError: /No se pudo activar|no existe|eliminado|Operación no completada/i.test(bodyText),
+              sawFalseActivateSuccess: /Episodio activo:\\s*Episodio C Eliminable/i.test(bodyText),
+            };
+          } finally {
+            window.fetch = origFetch;
+          }
+        })()
+      `);
+
+      const stAfterDelC = (await directEngineFetch('/api/station/state')).json?.state?.episode;
+      const libAfterDelC = (await directEngineFetch('/api/station/library')).json?.library?.episodes || [];
+      const cNotResurrected = !libAfterDelC.some((e) => e.id === epC.id) && stAfterDelC?.id !== epC.id;
+      const deletedTargetSafe = cNotResurrected && deletedActivate.sawError && !deletedActivate.sawFalseActivateSuccess;
+
+      report.cases.H03_R1 = {
+        executed: true,
+        staleActivate,
+        b2PreservedInLib,
+        b2ActivatedCleanly,
+        b2ProtectedByConflict,
+        staleListSafe,
+        deletedActivate,
+        cNotResurrected,
+        deletedTargetSafe,
+        passed: staleListSafe && deletedTargetSafe,
+      };
+    }
+
     // Collect renderer errors recorded during execution
     const collectedPageErrors = await mainWin.webContents.executeJavaScript(`window.__OM16A3_ERRORS__ || []`);
     pageErrors.push(...collectedPageErrors);

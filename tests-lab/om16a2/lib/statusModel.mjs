@@ -140,9 +140,10 @@ export const OM16B2_PHASE_CONTRACT = Object.freeze({
 });
 
 /**
- * Independent certification contract for OM-16B.3 (H03.1 + H03.2 — Episode & rundown integrity).
+ * Independent certification contract for OM-16B.3 / OM-16B.3-R1 (H03.1 + H03.2 — Episode & rundown integrity).
  * Strictly separated from OM16B1 (29 assertions) and OM16B2 (8 assertions).
- * Requires >= 3 complete valid attempts per case, 5/5 OBS/SSE controls, and all 9 mandatory assertions.
+ * Requires >= 3 complete valid attempts per case, 5/5 OBS/SSE controls, and all 12 mandatory assertions
+ * (9 original OM-16B.3 + 3 OM-16B.3-R1 regressions: R1.1, R1.2, R1.3).
  */
 export const OM16B3_PHASE_CONTRACT = Object.freeze({
   phaseName: 'OM-16B.3 (H03.1 + H03.2)',
@@ -157,11 +158,14 @@ export const OM16B3_PHASE_CONTRACT = Object.freeze({
       'H03.1-A4-LOST-RESPONSE-RECONCILED',
       'H03.1-A5-CRASH-BETWEEN-WRITES-RECOVERABLE',
       'H03.1-A6-SYMMETRIC-VALIDATION-WHITESPACE-TITLE',
+      'H03.1-A7-R11-STATION-COMMIT-BEFORE-JOURNAL-STAGE2-RECOVERED',
+      'H03.1-A8-R12-ACTIVATION-DURING-PENDING-SYNC-PRESERVES-A2',
     ]),
     'V-H03.2': Object.freeze([
       'H03.2-A1-TAG-EDIT-CONSERVES-R2-AND-RELOAD',
       'H03.2-A2-CONFLICT-SWITCH-AND-STALE-WRITE-SAFE',
       'H03.2-A3-INACTIVE-EPISODE-AND-LEGIT-REORDER',
+      'H03.2-A4-R13-STALE-LIST-ACTIVATION-PRESERVES-B2-AND-NO-RESURRECT',
     ]),
   }),
 });

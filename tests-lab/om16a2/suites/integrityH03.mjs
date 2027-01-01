@@ -102,11 +102,37 @@ export async function runIntegrityH03({ attempts = 3, seed = DEFAULT_SEED, build
     ? libraryCatalogMod.diffEpisodeFields
     : null;
 
+  const fullEpisodeEqual = (a, b) => {
+    if (!a || !b) return false;
+    const norm = (ep) => JSON.stringify({
+      id: ep.id,
+      number: ep.number,
+      season: ep.season,
+      title: ep.title,
+      subtitle: ep.subtitle,
+      date: ep.date,
+      description: ep.description,
+      hosts: ep.hosts ?? [],
+      tags: ep.tags ?? [],
+      rundown: ep.rundown ?? [],
+      questions: ep.questions ?? [],
+      phrases: ep.phrases ?? [],
+      scriptures: ep.scriptures ?? [],
+      quotes: ep.quotes ?? [],
+      tickerNews: ep.tickerNews ?? [],
+      assetIds: ep.assetIds ?? [],
+      preparation: ep.preparation ?? null,
+    });
+    return norm(a) === norm(b);
+  };
+
   /**
    * Executes the target version's real production active-episode save flow:
-   * - On OM-16B.3+, StorageService.saveEpisode returns a Promise performing the coordinated station+library save.
-   * - On legacy 4.2.0 (74d47ce7), StorageService.saveEpisode returns void (fire-and-forget PATCH) and App.tsx
-   *   subsequently calls LibraryService.saveEpisode separately.
+   * - On OM-16B.3+, StorageService.saveEpisode returns a Promise performing the coordinated station+library save,
+   *   so `elapsedMs` reflects confirmed dual-store persistence.
+   * - On legacy 4.2.0 (pre-B.3), StorageService.saveEpisode returns void (fire-and-forget PATCH) and App.tsx
+   *   calls LibraryService.saveEpisode separately; because confirmation of station.json is not awaited,
+   *   `latencyComparable` is explicitly false and `elapsedMs` is null (never padded with artificial sleeps).
    */
   const saveActiveEpisodeProduction = async (episode, options = undefined) => {
     const t0 = process.hrtime.bigint();
@@ -115,18 +141,30 @@ export async function runIntegrityH03({ attempts = 3, seed = DEFAULT_SEED, build
     if (returnedPromise) {
       const result = await ret;
       const elapsedMs = Number((Number(process.hrtime.bigint() - t0) / 1e6).toFixed(3));
-      return { coordinated: true, returnedPromise: true, result, elapsedMs };
+      return { coordinated: true, returnedPromise: true, latencyComparable: true, result, elapsedMs };
     }
     const lib = await LibraryService.saveEpisode(episode);
-    await sleep(120);
-    const elapsedMs = Number((Number(process.hrtime.bigint() - t0) / 1e6).toFixed(3));
-    return { coordinated: false, returnedPromise: false, result: { library: lib }, elapsedMs };
+    await sleep(120); // Wait for fire-and-forget PATCH to settle before inspecting state; NOT counted as latency
+    return { coordinated: false, returnedPromise: false, latencyComparable: false, result: { library: lib }, elapsedMs: null };
+  };
+
+  /**
+   * Executes the target version's real production episode activation flow:
+   * - On OM-16B.3-R1+, StorageService.activateEpisode(id) sends explicit activateEpisodeId resolved inside server writeQueue.
+   * - On base f9f22764, AssetLibrarySpace.activateEpisode(record) calls StorageService.saveEpisode(record).
+   */
+  const activateEpisodeProduction = async (record) => {
+    if (typeof StorageService.activateEpisode === 'function') {
+      return await StorageService.activateEpisode(record.id);
+    }
+    const res = await saveActiveEpisodeProduction(record);
+    return res.result;
   };
 
   const results = [];
 
   // =========================================================================
-  // V-H03.1 — Coordinated dual persistence, fault observability, lost response, crash recovery & symmetric validation
+  // V-H03.1 — Coordinated dual persistence, fault observability, lost response, crash recovery, R1.1, R1.2 & symmetric validation
   // =========================================================================
   if (wantCase('V-H03.1')) {
     let validAttempts = 0;
@@ -136,6 +174,10 @@ export async function runIntegrityH03({ attempts = 3, seed = DEFAULT_SEED, build
     let lostResponseReconciledCount = 0;
     let crashBetweenWritesRecoverableCount = 0;
     let symmetricValidationCount = 0;
+    let r11CutWindowCount = 0;
+    let r11InstrumentedCount = 0;
+    let r12PendingSwitchCount = 0;
+    let r12InstrumentedCount = 0;
     const runEvidence = [];
 
     for (let i = 0; i < attempts; i += 1) {
@@ -538,6 +580,485 @@ export async function runIntegrityH03({ attempts = 3, seed = DEFAULT_SEED, build
           && titleAfterBlank === titleBeforeBlank
           && libTitleAfterBlank === libTitleBeforeBlank;
 
+        // -------------------------------------------------------------------
+        // 7. OM-16B.3-R1 (R1.1): Deterministic child-process crash barriers across all 4 transition points
+        //    - Main defect: SIGKILL right AFTER station.json commits A2 and BEFORE .episode-sync-journal.json
+        //      replaces STATION_PENDING with LIBRARY_PENDING!
+        //    - Controls: before_station_replace, before_library_replace (post-stage2), before_journal_clear (post-library).
+        //    - Every barrier MUST confirm execution via marker file (otherwise assertion is INCONCLUSIVE).
+        //    - Second clean restart verifies idempotency.
+        // -------------------------------------------------------------------
+        const runDeterministicCrashBarrier = async (barrierKind) => {
+          const bDirs = createIsolatedRuntimeDir(`om16b3-r11-${barrierKind}-`);
+          const faultFile = path.join(bDirs.root, 'fs-fault.json');
+          const markerFile = path.join(bDirs.root, 'fs-marker.json');
+          let bEng = null;
+          try {
+            bEng = await spawnIsolatedEngine({
+              dataDir: bDirs.dataDir,
+              keepDir: true,
+              buildRoot,
+              env: { OM16B3_FS_FAULT_FILE: faultFile },
+            });
+            const rngB = createSeededRng(seed + 1100 + i * 17 + barrierKind.length);
+            const epA1 = buildSyntheticEpisode(rngB, 310 + i);
+            epA1.title = `R11-A1-${barrierKind}-${i}`;
+            epA1.subtitle = `Sub-A1-${i}`;
+            epA1.tags = [`a1-${i}`];
+            const epA2 = {
+              ...structuredClone(epA1),
+              title: `R11-A2-${barrierKind}-${i}`,
+              description: `Editorial-A2-${barrierKind}-${i}`,
+              tags: [`a1-${i}`, `a2-${i}`],
+            };
+
+            // Seed A1 confirmed in BOTH files
+            const seedA1 = await bEng.request('/api/station/state', {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ episode: epA1, syncLibrary: true }),
+            });
+            if (seedA1.status !== 200) throw new Error(`R1.1 seed A1 failed: ${seedA1.status}`);
+
+            // Arm exact deterministic barrier in lab child preload
+            const rule = barrierKind === 'before_station_replace'
+              ? { armed: true, point: 'before_station_replace', targetBasename: 'station.json', matchText: epA2.title, evidenceText: epA2.title, action: 'sigkill', markerFile, once: true }
+              : barrierKind === 'before_library_pending_journal'
+                ? { armed: true, point: 'before_library_pending_journal', targetBasename: '.episode-sync-journal.json', requireJournalStageInSource: 'LIBRARY_PENDING', evidenceText: epA2.title, action: 'sigkill', markerFile, once: true }
+                : barrierKind === 'before_library_replace'
+                  ? { armed: true, point: 'before_library_replace', targetBasename: 'library.json', matchText: epA2.title, evidenceText: epA2.title, action: 'sigkill', markerFile, once: true }
+                  : { armed: true, point: 'before_journal_clear', targetBasename: '.episode-sync-journal.json', requireLibraryOnDiskMatch: epA2.title, evidenceText: epA2.title, action: 'sigkill', markerFile, once: true };
+            fs.writeFileSync(faultFile, JSON.stringify(rule), 'utf8');
+
+            // Trigger coordinated save of A2 (expect child SIGKILL -> socket closed/fetch error)
+            const exitPromise = new Promise((resExit) => {
+              if (bEng.proc.exitCode !== null || bEng.proc.signalCode !== null) {
+                resExit({ code: bEng.proc.exitCode, signal: bEng.proc.signalCode });
+                return;
+              }
+              bEng.proc.once('exit', (code, signal) => resExit({ code, signal }));
+            });
+            await bEng.request('/api/station/state', {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ episode: epA2, syncLibrary: true, episodeBase: epA1, episodeChangedFields: ['title', 'description', 'tags'] }),
+            }).catch(() => null);
+
+            const exitInfo = await Promise.race([
+              exitPromise,
+              sleep(5000).then(() => ({ timeout: true })),
+            ]);
+            if (exitInfo.timeout) {
+              await bEng.stop('SIGKILL');
+            }
+            bEng = null;
+
+            const marker = fs.existsSync(markerFile) ? JSON.parse(fs.readFileSync(markerFile, 'utf8')) : null;
+            const barrierHit = Boolean(marker?.hit === true && marker?.point === barrierKind);
+            const preRestartStationOnDisk = JSON.parse(fs.readFileSync(path.join(bDirs.dataDir, 'station.json'), 'utf8'));
+            const preRestartLibraryOnDisk = JSON.parse(fs.readFileSync(path.join(bDirs.dataDir, 'library.json'), 'utf8'));
+            const preRestartJournalPath = path.join(bDirs.dataDir, '.episode-sync-journal.json');
+            const preRestartJournal = fs.existsSync(preRestartJournalPath)
+              ? JSON.parse(fs.readFileSync(preRestartJournalPath, 'utf8'))
+              : null;
+
+            // Restart 1 on same STDQ_DATA_DIR (without fault armed)
+            bEng = await spawnIsolatedEngine({ dataDir: bDirs.dataDir, keepDir: true, buildRoot });
+            const stR1 = (await bEng.request('/api/station/state')).json;
+            const libR1 = (await bEng.request('/api/station/library')).json?.library?.episodes?.find((e) => e.id === epA1.id);
+            const journalAfterR1 = fs.existsSync(preRestartJournalPath);
+            const divergedAfterR1 = Boolean(stR1?.episodeSync?.diverged);
+
+            // If still explicitly pending/diverged (ambiguous recovery policy), verify reconcile action resolves it cleanly
+            let reconciledExplicitly = false;
+            let stAfterRec = stR1?.state?.episode;
+            let libAfterRec = libR1;
+            if (barrierKind !== 'before_station_replace' && divergedAfterR1) {
+              const recRes = await bEng.request('/api/station/library', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'episode.reconcile' }),
+              });
+              reconciledExplicitly = recRes.status === 200;
+              stAfterRec = (await bEng.request('/api/station/state')).json?.state?.episode;
+              libAfterRec = (await bEng.request('/api/station/library')).json?.library?.episodes?.find((e) => e.id === epA1.id);
+            }
+
+            // Restart 2: verify idempotency on same STDQ_DATA_DIR
+            await bEng.stop();
+            bEng = await spawnIsolatedEngine({ dataDir: bDirs.dataDir, keepDir: true, buildRoot });
+            const stR2 = (await bEng.request('/api/station/state')).json;
+            const libR2 = (await bEng.request('/api/station/library')).json?.library?.episodes?.find((e) => e.id === epA1.id);
+            const journalAfterR2 = fs.existsSync(preRestartJournalPath);
+
+            const expectedEp = barrierKind === 'before_station_replace' ? epA1 : epA2;
+            const preConditionValid = barrierKind === 'before_library_pending_journal'
+              ? Boolean(
+                  barrierHit
+                  && fullEpisodeEqual(preRestartStationOnDisk?.episode, epA2)
+                  && fullEpisodeEqual(preRestartLibraryOnDisk?.episodes?.find((e) => e.id === epA1.id), epA1)
+                  && preRestartJournal?.stage === 'STATION_PENDING',
+                )
+              : barrierKind === 'before_station_replace'
+                ? Boolean(barrierHit && fullEpisodeEqual(preRestartStationOnDisk?.episode, epA1))
+                : barrierKind === 'before_library_replace'
+                  ? Boolean(barrierHit && fullEpisodeEqual(preRestartStationOnDisk?.episode, epA2) && preRestartJournal?.stage === 'LIBRARY_PENDING')
+                  : Boolean(barrierHit && fullEpisodeEqual(preRestartLibraryOnDisk?.episodes?.find((e) => e.id === epA1.id), epA2));
+
+            const recoveredOrExplicitlyPending = barrierKind === 'before_station_replace'
+              ? Boolean(
+                  fullEpisodeEqual(stR1?.state?.episode, epA1)
+                  && fullEpisodeEqual(libR1, epA1)
+                  && !divergedAfterR1
+                  && !journalAfterR1,
+                )
+              : Boolean(
+                  (fullEpisodeEqual(stR1?.state?.episode, epA2) && fullEpisodeEqual(libR1, epA2) && !divergedAfterR1 && !journalAfterR1)
+                  || (divergedAfterR1 && reconciledExplicitly && fullEpisodeEqual(stAfterRec, epA2) && fullEpisodeEqual(libAfterRec, epA2)),
+                );
+
+            const idempotentOnSecondRestart = Boolean(
+              fullEpisodeEqual(stR2?.state?.episode, expectedEp)
+              && fullEpisodeEqual(libR2, expectedEp)
+              && !stR2?.episodeSync?.diverged
+              && !journalAfterR2,
+            );
+
+            await bEng.stop();
+            bEng = null;
+            return {
+              barrierKind,
+              barrierHit,
+              preConditionValid,
+              preRestartJournalStage: preRestartJournal?.stage ?? null,
+              divergedAfterR1,
+              journalAfterR1,
+              stationTitleAfterR1: stR1?.state?.episode?.title ?? null,
+              libraryTitleAfterR1: libR1?.title ?? null,
+              recoveredOrExplicitlyPending,
+              idempotentOnSecondRestart,
+              ok: preConditionValid && recoveredOrExplicitlyPending && idempotentOnSecondRestart,
+            };
+          } finally {
+            if (bEng) await bEng.stop('SIGKILL');
+            bDirs.cleanup();
+          }
+        };
+
+        const r11BeforeStation = await runDeterministicCrashBarrier('before_station_replace');
+        const r11BeforeStage2 = await runDeterministicCrashBarrier('before_library_pending_journal');
+        const r11BeforeLibrary = await runDeterministicCrashBarrier('before_library_replace');
+        const r11BeforeJournalClear = await runDeterministicCrashBarrier('before_journal_clear');
+        const r11AllBarriersHit = r11BeforeStation.preConditionValid
+          && r11BeforeStage2.preConditionValid
+          && r11BeforeLibrary.preConditionValid
+          && r11BeforeJournalClear.preConditionValid;
+        const r11Ok = r11AllBarriersHit
+          && r11BeforeStation.ok
+          && r11BeforeStage2.ok
+          && r11BeforeLibrary.ok
+          && r11BeforeJournalClear.ok;
+
+        // -------------------------------------------------------------------
+        // 8. OM-16B.3-R1 (R1.2): Pending sync protection on subsequent activation/creation/retry
+        //    - Inject real ENOSPC ONLY on library.json replace while saving A2 -> 503 PARTIAL_PERSISTENCE.
+        //    - Disarm ENOSPC without reconciling, activate B1 via production path -> A2 MUST survive in library.json after restart!
+        //    - While ENOSPC is still active: activate B1 / create C MUST fail explicitly preserving A2 & journal,
+        //      while non-editorial operations (OBS visibility / countdown) remain unblocked!
+        //    - Retry A2 with same clientMutationId after ENOSPC clears -> 200 without duplicating station revision.
+        //    - Control: reconcile before activating B1 preserves A2 across restart.
+        // -------------------------------------------------------------------
+        const runR12Scenario = async () => {
+          const rDirs = createIsolatedRuntimeDir('om16b3-r12-');
+          const faultFile = path.join(rDirs.root, 'r12-enospc.json');
+          const markerFile = path.join(rDirs.root, 'r12-marker.json');
+          let rEng = null;
+          let rEnv = null;
+          try {
+            rEng = await spawnIsolatedEngine({
+              dataDir: rDirs.dataDir,
+              keepDir: true,
+              buildRoot,
+              env: { OM16B3_FS_FAULT_FILE: faultFile },
+            });
+            rEnv = installBrowserPolyfills(rEng.baseUrl);
+            SharedStation.resetRevision();
+
+            const rngR = createSeededRng(seed + 1300 + i);
+            const epA1 = buildSyntheticEpisode(rngR, 410 + i);
+            epA1.title = `R12-A1-${i}`;
+            const epB1 = buildSyntheticEpisode(rngR, 420 + i);
+            epB1.title = `R12-B1-${i}`;
+            const epC = buildSyntheticEpisode(rngR, 430 + i);
+            epC.title = `R12-C-New-${i}`;
+
+            await StorageService.saveEpisode(epA1);
+            await LibraryService.saveEpisode(epB1);
+            await SharedStation.read();
+
+            // Sub-case 1: Save A2 with real ENOSPC on library.json replace -> 503 PARTIAL_PERSISTENCE
+            const epA2 = {
+              ...structuredClone(epA1),
+              title: `R12-A2-Updated-${i}`,
+              subtitle: `Sub-A2-${i}`,
+              tags: [...(epA1.tags ?? []), `r12-a2-${i}`],
+              rundown: moveBlock(epA1.rundown, epA1.rundown[1].id, -1),
+            };
+            const mutIdA2 = `r12-mut-a2-${i}-${Date.now()}`;
+            fs.writeFileSync(faultFile, JSON.stringify({
+              armed: true,
+              point: 'before_library_replace',
+              targetBasename: 'library.json',
+              matchText: epA2.title,
+              evidenceText: epA2.title,
+              action: 'ENOSPC',
+              markerFile,
+              once: false, // keep armed to test blocked switch/create while disk is still full!
+            }), 'utf8');
+
+            let enospcStatusCode = null;
+            let enospcErrCode = null;
+            try {
+              await StorageService.saveEpisode(epA2, {
+                baseEpisode: epA1,
+                changedFields: diffEpisodeFields ? diffEpisodeFields(epA1, epA2) : ['title', 'subtitle', 'tags', 'rundown'],
+                clientMutationId: mutIdA2,
+              });
+            } catch (err) {
+              enospcErrCode = err?.code ?? null;
+              enospcStatusCode = err?.code === 'PARTIAL_PERSISTENCE' ? 503 : 0;
+            }
+            const enospcMarker = fs.existsSync(markerFile) ? JSON.parse(fs.readFileSync(markerFile, 'utf8')) : null;
+            const enospcHit = Boolean(enospcMarker?.hit === true && enospcMarker?.action === 'ENOSPC');
+            const stAfterEnospc = (await rEng.request('/api/station/state')).json;
+            const libAfterEnospc = (await rEng.request('/api/station/library')).json?.library?.episodes?.find((e) => e.id === epA1.id);
+            const partialObserved = enospcHit
+              && enospcStatusCode === 503
+              && enospcErrCode === 'PARTIAL_PERSISTENCE'
+              && fullEpisodeEqual(stAfterEnospc?.state?.episode, epA2)
+              && fullEpisodeEqual(libAfterEnospc, epA1);
+
+            // While ENOSPC is STILL armed on library.json:
+            // (a) Non-editorial OBS visibility & countdown writes MUST NOT be blocked!
+            const obsVisRes = await rEng.request('/api/station/obs-visibility', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                visibilityState: 'OBS_VISIBILITY_UNKNOWN',
+                obsConnected: false,
+                connectionGeneration: 1,
+                clientSessionId: `r12-sess-${i}`,
+                clientSessionStartedAt: Date.now(),
+                sequence: 1,
+                reason: 'r12_non_editorial_check',
+                reconciled: false,
+              }),
+            });
+            const nonEditorialUnblocked = obsVisRes.status === 200;
+
+            // (b) Attempting to activate B1 or create C while disk is STILL failing MUST reject explicitly & preserve A2 + journal!
+            let blockedSwitchRejected = false;
+            try {
+              await activateEpisodeProduction(epB1);
+            } catch {
+              blockedSwitchRejected = true;
+            }
+            let blockedCreateRejected = false;
+            try {
+              await StorageService.saveEpisode(epC);
+            } catch {
+              blockedCreateRejected = true;
+            }
+            const stWhileStillBlocked = (await rEng.request('/api/station/state')).json;
+            const a2PreservedWhileBlocked = blockedSwitchRejected
+              && blockedCreateRejected
+              && fullEpisodeEqual(stWhileStillBlocked?.state?.episode, epA2)
+              && Boolean(stWhileStillBlocked?.episodeSync?.diverged)
+              && fs.existsSync(path.join(rDirs.dataDir, '.episode-sync-journal.json'));
+
+            // Now disarm ENOSPC WITHOUT calling episode.reconcile, and activate B1 via production path!
+            fs.writeFileSync(faultFile, JSON.stringify({ armed: false }), 'utf8');
+            let switchAfterClearOk = false;
+            let switchRejectedExplicitly = false;
+            try {
+              await activateEpisodeProduction(epB1);
+              switchAfterClearOk = true;
+            } catch {
+              switchRejectedExplicitly = true;
+            }
+
+            // If server chose explicit rejection until reconciled, reconcile and activate B1 now
+            if (switchRejectedExplicitly) {
+              await LibraryService.reconcileEpisode();
+              await activateEpisodeProduction(epB1);
+              switchAfterClearOk = true;
+            }
+
+            // Restart engine cleanly and check BOTH files!
+            rEnv.restore();
+            rEnv = null;
+            await rEng.stop();
+            rEng = await spawnIsolatedEngine({ dataDir: rDirs.dataDir, keepDir: true, buildRoot });
+            rEnv = installBrowserPolyfills(rEng.baseUrl);
+            SharedStation.resetRevision();
+
+            const stAfterSwitchRestart = (await rEng.request('/api/station/state')).json;
+            const libAfterSwitchRestart = (await rEng.request('/api/station/library')).json?.library?.episodes ?? [];
+            const a2InLibAfterRestart = libAfterSwitchRestart.find((e) => e.id === epA1.id);
+            const b1InLibAfterRestart = libAfterSwitchRestart.find((e) => e.id === epB1.id);
+            const switchPreservedA2 = switchAfterClearOk
+              && fullEpisodeEqual(stAfterSwitchRestart?.state?.episode, epB1)
+              && fullEpisodeEqual(a2InLibAfterRestart, epA2)
+              && fullEpisodeEqual(b1InLibAfterRestart, epB1)
+              && !stAfterSwitchRestart?.episodeSync?.diverged
+              && !fs.existsSync(path.join(rDirs.dataDir, '.episode-sync-journal.json'));
+
+            // Sub-case 2: Retry A2 with same clientMutationId after partial failure -> 200 without duplicating revision!
+            // Plus creating new episode C during pending sync (fault disarmed) preserves pending B2 in library!
+            rEnv.restore();
+            rEnv = null;
+            await rEng.stop();
+            rEng = await spawnIsolatedEngine({
+              dataDir: rDirs.dataDir,
+              keepDir: true,
+              buildRoot,
+              env: { OM16B3_FS_FAULT_FILE: faultFile },
+            });
+            rEnv = installBrowserPolyfills(rEng.baseUrl);
+            SharedStation.resetRevision();
+            await SharedStation.read();
+
+            const epB2 = { ...structuredClone(epB1), title: `R12-B2-Retry-${i}` };
+            const retryMutId = `r12-mut-b2-${i}-${Date.now()}`;
+            fs.writeFileSync(faultFile, JSON.stringify({
+              armed: true,
+              point: 'before_library_replace',
+              targetBasename: 'library.json',
+              matchText: epB2.title,
+              evidenceText: epB2.title,
+              action: 'ENOSPC',
+              markerFile,
+              once: true,
+            }), 'utf8');
+            let b2Partial = false;
+            try {
+              await StorageService.saveEpisode(epB2, {
+                baseEpisode: epB1,
+                changedFields: ['title'],
+                clientMutationId: retryMutId,
+              });
+            } catch (err) {
+              b2Partial = err?.code === 'PARTIAL_PERSISTENCE';
+            }
+            const revAfterB2Partial = (await rEng.request('/api/station/state')).json?.revision;
+            // Disarmed automatically (`once: true`); retry exact same clientMutationId!
+            let retryRes = null;
+            try {
+              retryRes = await StorageService.saveEpisode(epB2, {
+                baseEpisode: epB1,
+                changedFields: ['title'],
+                clientMutationId: retryMutId,
+              });
+            } catch {
+              retryRes = null;
+            }
+            const revAfterB2Retry = (await rEng.request('/api/station/state')).json?.revision;
+            const libAfterB2Retry = (await rEng.request('/api/station/library')).json?.library?.episodes?.find((e) => e.id === epB1.id);
+            const retryNoDuplicateRevOk = b2Partial
+              && Boolean(retryRes?.ok && retryRes?.librarySynced)
+              && revAfterB2Retry === revAfterB2Partial
+              && fullEpisodeEqual(libAfterB2Retry, epB2);
+
+            // Sub-case 3: Create new episode C while B3 sync is pending (fault disarmed) -> B3 preserved in library!
+            const epB3 = { ...structuredClone(epB2), title: `R12-B3-CreateGuard-${i}` };
+            fs.writeFileSync(faultFile, JSON.stringify({
+              armed: true,
+              point: 'before_library_replace',
+              targetBasename: 'library.json',
+              matchText: epB3.title,
+              evidenceText: epB3.title,
+              action: 'ENOSPC',
+              markerFile,
+              once: true,
+            }), 'utf8');
+            let b3Partial = false;
+            try {
+              await StorageService.saveEpisode(epB3, { baseEpisode: epB2, changedFields: ['title'] });
+            } catch (err) {
+              b3Partial = err?.code === 'PARTIAL_PERSISTENCE';
+            }
+            let createDuringPendingOk = false;
+            try {
+              await StorageService.saveEpisode(epC);
+              const libAfterC = (await rEng.request('/api/station/library')).json?.library?.episodes ?? [];
+              const stAfterC = (await rEng.request('/api/station/state')).json?.state?.episode;
+              createDuringPendingOk = b3Partial
+                && fullEpisodeEqual(stAfterC, epC)
+                && fullEpisodeEqual(libAfterC.find((e) => e.id === epB3.id), epB3)
+                && fullEpisodeEqual(libAfterC.find((e) => e.id === epC.id), epC);
+            } catch {
+              await LibraryService.reconcileEpisode();
+              await StorageService.saveEpisode(epC);
+              const libAfterC = (await rEng.request('/api/station/library')).json?.library?.episodes ?? [];
+              const stAfterC = (await rEng.request('/api/station/state')).json?.state?.episode;
+              createDuringPendingOk = b3Partial
+                && fullEpisodeEqual(stAfterC, epC)
+                && fullEpisodeEqual(libAfterC.find((e) => e.id === epB3.id), epB3);
+            }
+
+            // Sub-case 4 (Control): Reconcile explicitly before activating A2 preserves C2 across restart
+            const epC2 = { ...structuredClone(epC), title: `R12-C2-Control-${i}` };
+            fs.writeFileSync(faultFile, JSON.stringify({
+              armed: true,
+              point: 'before_library_replace',
+              targetBasename: 'library.json',
+              matchText: epC2.title,
+              evidenceText: epC2.title,
+              action: 'ENOSPC',
+              markerFile,
+              once: true,
+            }), 'utf8');
+            let c2Partial = false;
+            try {
+              await StorageService.saveEpisode(epC2, { baseEpisode: epC, changedFields: ['title'] });
+            } catch (err) {
+              c2Partial = err?.code === 'PARTIAL_PERSISTENCE';
+            }
+            await LibraryService.reconcileEpisode();
+            await activateEpisodeProduction(epA2);
+            const libControl = (await rEng.request('/api/station/library')).json?.library?.episodes ?? [];
+            const stControl = (await rEng.request('/api/station/state')).json?.state?.episode;
+            const controlReconcileOk = c2Partial
+              && fullEpisodeEqual(stControl, epA2)
+              && fullEpisodeEqual(libControl.find((e) => e.id === epC2.id), epC2);
+
+            return {
+              enospcHit,
+              partialObserved,
+              nonEditorialUnblocked,
+              a2PreservedWhileBlocked,
+              switchPreservedA2,
+              retryNoDuplicateRevOk,
+              createDuringPendingOk,
+              controlReconcileOk,
+              ok: enospcHit
+                && partialObserved
+                && nonEditorialUnblocked
+                && a2PreservedWhileBlocked
+                && switchPreservedA2
+                && retryNoDuplicateRevOk
+                && createDuringPendingOk
+                && controlReconcileOk,
+            };
+          } finally {
+            rEnv?.restore();
+            if (rEng) await rEng.stop('SIGKILL');
+            rDirs.cleanup();
+          }
+        };
+
+        const r12Res = await runR12Scenario();
+
         validAttempts += 1;
         if (normalSynced) normalSyncedAndReloadedCount += 1;
         if (stationFailCases.every((c) => c.ok)) stationFailObservableCount += 1;
@@ -545,12 +1066,17 @@ export async function runIntegrityH03({ attempts = 3, seed = DEFAULT_SEED, build
         if (lostRespOk) lostResponseReconciledCount += 1;
         if (crashBetweenWritesOk) crashBetweenWritesRecoverableCount += 1;
         if (validationSymmetric) symmetricValidationCount += 1;
+        if (r11AllBarriersHit) r11InstrumentedCount += 1;
+        if (r11Ok) r11CutWindowCount += 1;
+        if (r12Res.enospcHit) r12InstrumentedCount += 1;
+        if (r12Res.ok) r12PendingSwitchCount += 1;
 
         runEvidence.push({
           attempt: i + 1,
           normalControl: {
             syncedAndReloaded: normalSynced,
             coordinated: normalSaveMeta.coordinated,
+            latencyComparable: normalSaveMeta.latencyComparable,
             saveLatencyMs: normalSaveMeta.elapsedMs,
             httpWriteRequests: normalReqs.length,
             stationPatchCount: normalReqs.filter((r) => r.route === '/api/station/state' && r.method === 'PATCH').length,
@@ -586,6 +1112,15 @@ export async function runIntegrityH03({ attempts = 3, seed = DEFAULT_SEED, build
             titlesUnchanged: titleAfterBlank === titleBeforeBlank && libTitleAfterBlank === libTitleBeforeBlank,
             ok: validationSymmetric,
           },
+          r11CutWindow: {
+            allBarriersHit: r11AllBarriersHit,
+            beforeStation: r11BeforeStation,
+            beforeStage2: r11BeforeStage2,
+            beforeLibrary: r11BeforeLibrary,
+            beforeJournalClear: r11BeforeJournalClear,
+            ok: r11Ok,
+          },
+          r12PendingSwitch: r12Res,
         });
       } finally {
         console.error = origConsoleError;
@@ -598,6 +1133,17 @@ export async function runIntegrityH03({ attempts = 3, seed = DEFAULT_SEED, build
 
     const uiH031 = electronResults?.cases?.H03_1 ?? null;
     const sufficientAttempts = validAttempts === attempts && validAttempts >= 1;
+
+    const r11Status = !sufficientAttempts || r11InstrumentedCount < attempts
+      ? 'INCONCLUSIVE'
+      : r11CutWindowCount === attempts
+        ? 'PASS'
+        : 'FAIL';
+    const r12Status = !sufficientAttempts || r12InstrumentedCount < attempts
+      ? 'INCONCLUSIVE'
+      : r12PendingSwitchCount === attempts
+        ? 'PASS'
+        : 'FAIL';
 
     const assertions = [
       makeAssertion({
@@ -648,31 +1194,52 @@ export async function runIntegrityH03({ attempts = 3, seed = DEFAULT_SEED, build
         status: (sufficientAttempts && symmetricValidationCount === attempts) ? 'PASS' : 'FAIL',
         level: 'integration-http',
       }),
+      makeAssertion({
+        id: 'H03.1-A7-R11-STATION-COMMIT-BEFORE-JOURNAL-STAGE2-RECOVERED',
+        description: 'OM-16B.3-R1 (R1.1): Corte SIGKILL determinista tras persistir A2 en station.json y antes de reemplazar el diario a LIBRARY_PENDING (+ 3 controles de corte y 2.º reinicio idempotente) recupera A2 sin pérdida silenciosa',
+        expected: `${attempts}/${attempts} (4/4 barreras alcanzadas)`,
+        actual: `${r11CutWindowCount}/${validAttempts} (barreras=${r11InstrumentedCount}/${validAttempts})`,
+        status: r11Status,
+        level: 'process-sigkill-recovery',
+      }),
+      makeAssertion({
+        id: 'H03.1-A8-R12-ACTIVATION-DURING-PENDING-SYNC-PRESERVES-A2',
+        description: 'OM-16B.3-R1 (R1.2): Tras ENOSPC en library.json (503 PARTIAL_PERSISTENCE), activar B1, crear C o reintentar A2 jamás pierde A2 ni bloquea operaciones OBS ajenas',
+        expected: `${attempts}/${attempts} (ENOSPC inyectado)`,
+        actual: `${r12PendingSwitchCount}/${validAttempts} (ENOSPC=${r12InstrumentedCount}/${validAttempts})`,
+        status: r12Status,
+        level: 'integration-services-fault-restart',
+      }),
     ];
 
     const allOk = assertions.every((a) => a.status === 'PASS');
+    const anyInconclusive = assertions.some((a) => a.status === 'INCONCLUSIVE');
 
     results.push(buildCaseRecord({
       caseId: 'V-H03.1',
-      title: 'Guardado coherente, observable y recuperable de episodios (fallos parciales, respuesta perdida, interrupción y validación simétrica)',
+      title: 'Guardado coherente, observable y recuperable de episodios (fallos parciales, respuesta perdida, cortes R1.1, protección pendiente R1.2 y validación simétrica)',
       testLevel: uiH031?.executed
-        ? 'servicios reales + motor compilado + proxy de fallos + UI Electron 45.8.1 sandboxed'
-        : 'servicios reales (StorageService + SharedStation + LibraryService) + motor compilado + proxy de fallos',
+        ? 'servicios reales + motor compilado + barreras fs/SIGKILL/ENOSPC + proxy + UI Electron 45.8.1 sandboxed'
+        : 'servicios reales (StorageService + SharedStation + LibraryService) + motor compilado + barreras fs/SIGKILL/ENOSPC + proxy',
       scopeBoundary: uiH031?.executed
-        ? 'Cobertura de motor/servicios (6 aserciones × 3 intentos) complementada con prueba UI real en Electron sandboxed (fallo 503, alerta visible, borrador conservado y reintento).'
-        : 'Cobertura de motor y servicios (6 aserciones × 3 intentos); la interacción en pantalla de Biblioteca requiere Electron.',
+        ? 'Cobertura de motor/servicios (8 aserciones × 3 intentos) complementada con prueba UI real en Electron sandboxed (fallo 503, alerta visible, borrador conservado y reintento).'
+        : 'Cobertura de motor y servicios (8 aserciones × 3 intentos); la interacción en pantalla de Biblioteca requiere Electron.',
       precondition: 'Episodio activo sincronizado en station.json y library.json sobre STDQ_DATA_DIR aislado.',
-      stimulus: 'Control normal + reinicio; fallo estación (409/503/drop); fallo catálogo (EISDIR/503/drop) + reconciliación; respuesta perdida post-commit; interrupción entre archivos + protección de versión más reciente; título vacío/espacios.',
-      expected: 'Persistencia coherente, fallos observables sin éxito falso, reconciliación segura ante respuesta perdida e interrupción, y validación simétrica 400/400.',
+      stimulus: 'Control normal + reinicio; fallo estación (409/503/drop); fallo catálogo (EISDIR/503/drop) + reconciliación; respuesta perdida post-commit; cortes deterministas SIGKILL en 4 puntos (R1.1); ENOSPC + activación/creación/reintento (R1.2); título vacío/espacios.',
+      expected: 'Persistencia coherente, fallos observables sin éxito falso, recuperación en ventana STATION_PENDING→LIBRARY_PENDING, conservación de A2 ante activaciones posteriores y validación simétrica 400/400.',
       observed: allOk
-        ? `Propiedad verificada en ${validAttempts}/${attempts} intentos (6/6 aserciones)${uiH031?.executed ? `; Electron UI H03.1=${uiH031.passed ? 'PASS' : 'FAIL'}` : ''}.`
-        : `Fallos reproducidos en ${validAttempts}/${attempts} intentos: [${assertions.filter((a) => a.status !== 'PASS').map((a) => a.id).join(', ')}]${uiH031?.executed ? `; Electron UI H03.1=${uiH031.passed ? 'PASS' : 'FAIL'}` : ''}.`,
+        ? `Propiedad verificada en ${validAttempts}/${attempts} intentos (8/8 aserciones)${uiH031?.executed ? `; Electron UI H03.1=${uiH031.passed ? 'PASS' : 'FAIL'}` : ''}.`
+        : `Fallos/inconclusos en ${validAttempts}/${attempts} intentos: [${assertions.filter((a) => a.status !== 'PASS').map((a) => `${a.id}:${a.status}`).join(', ')}]${uiH031?.executed ? `; Electron UI H03.1=${uiH031.passed ? 'PASS' : 'FAIL'}` : ''}.`,
       harnessStatus: sufficientAttempts ? HARNESS_STATUS.PASS : HARNESS_STATUS.FAIL,
       executionStatus: EXECUTION_STATUS.EXECUTED,
-      productResult: allOk ? PRODUCT_RESULT.PROPERTY_VERIFIED : PRODUCT_RESULT.DEFECT_REPRODUCED,
+      productResult: allOk
+        ? PRODUCT_RESULT.PROPERTY_VERIFIED
+        : anyInconclusive && !assertions.some((a) => a.status === 'FAIL')
+          ? PRODUCT_RESULT.INCONCLUSIVE
+          : PRODUCT_RESULT.DEFECT_REPRODUCED,
       productStatusReason: allOk
-        ? 'Guardado de episodios coherente, observable, recuperable y con validación simétrica verificado en los 6 contratos.'
-        : `Violaciones detectadas en H03.1: ${assertions.filter((a) => a.status !== 'PASS').map((a) => a.id).join(', ')}.`,
+        ? 'Guardado de episodios coherente, observable, recuperable (incluyendo R1.1 y R1.2) y con validación simétrica verificado en los 8 contratos.'
+        : `Violaciones/inconclusos en H03.1: ${assertions.filter((a) => a.status !== 'PASS').map((a) => `${a.id}=${a.status}`).join(', ')}.`,
       reproFrequency: allOk ? `0/${validAttempts} defectos` : `${validAttempts}/${validAttempts} intentos con violaciones`,
       assertions,
       attemptStats: { requestedAttempts: attempts, validAttempts, completedRuns: runEvidence.length },
@@ -689,6 +1256,7 @@ export async function runIntegrityH03({ attempts = 3, seed = DEFAULT_SEED, build
     let tagEditConservesR2Count = 0;
     let conflictSwitchStaleSafeCount = 0;
     let inactiveAndLegitReorderCount = 0;
+    let r13StaleActivationCount = 0;
     const runEvidence = [];
 
     for (let i = 0; i < attempts; i += 1) {
@@ -795,7 +1363,7 @@ export async function runIntegrityH03({ attempts = 3, seed = DEFAULT_SEED, build
 
         // Episode switch + late out-of-order save belonging to the PREVIOUS episode ID
         const revBeforeSwitch = SharedStation.getRevision();
-        await saveActiveEpisodeProduction(epArchived, { switchActiveEpisode: true });
+        await activateEpisodeProduction(epArchived);
         await SharedStation.read();
 
         // Stale save for previous episode ID (`epR2.id`) arrives after active switched to `epArchived.id`!
@@ -880,10 +1448,150 @@ export async function runIntegrityH03({ attempts = 3, seed = DEFAULT_SEED, build
         );
         const inactiveAndLegitOk = inactiveProtectedActiveOk && legitReorderOk;
 
+        // -------------------------------------------------------------------
+        // 4. OM-16B.3-R1 (R1.3): Stale-list activation (B1 held while server holds B2)
+        //    + deleted-target no-resurrect + create/duplicate/normal-activate controls (HTTP + on-disk + restart)
+        // -------------------------------------------------------------------
+        const rngR13 = createSeededRng(seed + 1500 + i);
+        const epA = structuredClone(stAfterReorder); // currently active episode
+        const epB1 = buildSyntheticEpisode(rngR13, 510 + i);
+        epB1.title = `R13-B1-Old-${i}`;
+        epB1.subtitle = `R13-Sub-B1-${i}`;
+        epB1.tags = [`r13-b1-${i}`];
+        await LibraryService.saveEpisode(epB1);
+
+        // Read B1 from Biblioteca and retain stale copy B1
+        const staleB1 = (await LibraryService.read()).episodes.find((e) => e.id === epB1.id);
+
+        // Save B2 (same ID, new title + modified first block) into catalog; station revision stays unchanged!
+        const revBeforeB2 = SharedStation.getRevision();
+        const epB2 = {
+          ...structuredClone(staleB1),
+          title: `R13-B2-Current-${i}`,
+          subtitle: `R13-Sub-B2-${i}`,
+          tags: [`r13-b1-${i}`, `r13-b2-${i}`],
+          rundown: staleB1.rundown.map((b, idx) =>
+            idx === 0
+              ? { ...b, title: `Bloque-B2-Modificado-${i}`, durationSeconds: b.durationSeconds + 123, notes: `Nota-B2-${i}` }
+              : b,
+          ),
+        };
+        await LibraryService.saveEpisode(epB2, {
+          baseEpisode: staleB1,
+          changedFields: diffEpisodeFields ? diffEpisodeFields(staleB1, epB2) : ['title', 'subtitle', 'tags', 'rundown'],
+        });
+        const confirmedB2 = (await LibraryService.read()).episodes.find((e) => e.id === epB1.id);
+        const b2SeededCorrectly = fullEpisodeEqual(confirmedB2, epB2) && SharedStation.getRevision() === revBeforeB2;
+
+        // (a) Attempt stale raw saveEpisode(staleB1) -> MUST NOT overwrite B2 with B1!
+        let staleRawBlockedOrSafe = false;
+        try {
+          await StorageService.saveEpisode(staleB1);
+          const libAfterRaw = (await LibraryService.read()).episodes.find((e) => e.id === epB1.id);
+          const stAfterRaw = (await SharedStation.read())?.episode;
+          staleRawBlockedOrSafe = fullEpisodeEqual(libAfterRaw, epB2) && fullEpisodeEqual(stAfterRaw, epB2);
+        } catch (err) {
+          const libAfterRaw = (await LibraryService.read()).episodes.find((e) => e.id === epB1.id);
+          const stAfterRaw = (await SharedStation.read())?.episode;
+          staleRawBlockedOrSafe = Boolean(err)
+            && fullEpisodeEqual(libAfterRaw, epB2)
+            && fullEpisodeEqual(stAfterRaw, epA);
+        }
+
+        // (b) Production activation holding stale B1 -> activates authoritative B2 (or explicit conflict preserving A & B2)
+        await SharedStation.read();
+        let prodActSucceeded = false;
+        let prodActRejected = false;
+        try {
+          await activateEpisodeProduction(staleB1);
+          prodActSucceeded = true;
+        } catch {
+          prodActRejected = true;
+        }
+        const stBeforeRestartR13 = (await SharedStation.read())?.episode;
+        const libBeforeRestartR13 = (await LibraryService.read()).episodes.find((e) => e.id === epB1.id);
+        const diskStationBeforeRestart = JSON.parse(fs.readFileSync(path.join(dirs.dataDir, 'station.json'), 'utf8'));
+        const diskLibBeforeRestart = JSON.parse(fs.readFileSync(path.join(dirs.dataDir, 'library.json'), 'utf8'));
+
+        // Restart engine and re-verify HTTP & on-disk!
+        await proxy.close();
+        proxy = null;
+        await engine.stop();
+        engine = await spawnIsolatedEngine({ dataDir: dirs.dataDir, keepDir: true, buildRoot });
+        proxy = await createLoopbackProxy(engine.baseUrl);
+        env.restore();
+        env = installBrowserPolyfills(proxy.baseUrl);
+        SharedStation.resetRevision();
+
+        const stAfterRestartR13 = (await SharedStation.read())?.episode;
+        const libAfterRestartR13 = (await LibraryService.read()).episodes.find((e) => e.id === epB1.id);
+        const diskStationAfterRestart = JSON.parse(fs.readFileSync(path.join(dirs.dataDir, 'station.json'), 'utf8'));
+        const diskLibAfterRestart = JSON.parse(fs.readFileSync(path.join(dirs.dataDir, 'library.json'), 'utf8'));
+
+        const b2IntactEverywhere = fullEpisodeEqual(libBeforeRestartR13, epB2)
+          && fullEpisodeEqual(diskLibBeforeRestart?.episodes?.find((e) => e.id === epB1.id), epB2)
+          && fullEpisodeEqual(libAfterRestartR13, epB2)
+          && fullEpisodeEqual(diskLibAfterRestart?.episodes?.find((e) => e.id === epB1.id), epB2);
+
+        const staleActivateSafe = b2SeededCorrectly && b2IntactEverywhere && (
+          (prodActSucceeded
+            && fullEpisodeEqual(stBeforeRestartR13, epB2)
+            && fullEpisodeEqual(diskStationBeforeRestart?.episode, epB2)
+            && fullEpisodeEqual(stAfterRestartR13, epB2)
+            && fullEpisodeEqual(diskStationAfterRestart?.episode, epB2))
+          || (prodActRejected
+            && fullEpisodeEqual(stBeforeRestartR13, epA)
+            && fullEpisodeEqual(stAfterRestartR13, epA))
+        );
+
+        // (c) Deleted target MUST NOT be resurrected by stale activation!
+        const epDel = buildSyntheticEpisode(rngR13, 520 + i);
+        epDel.title = `R13-DeletedTarget-${i}`;
+        await LibraryService.saveEpisode(epDel);
+        const staleDelCopy = (await LibraryService.read()).episodes.find((e) => e.id === epDel.id);
+        await LibraryService.deleteEpisode(epDel.id);
+
+        const activeBeforeDelAct = (await SharedStation.read())?.episode;
+        let deletedActRejected = false;
+        try {
+          await activateEpisodeProduction(staleDelCopy);
+        } catch {
+          deletedActRejected = true;
+        }
+        const stAfterDelAct = (await SharedStation.read())?.episode;
+        const libAfterDelAct = await LibraryService.read();
+        const deletedNoResurrectOk = deletedActRejected
+          && fullEpisodeEqual(stAfterDelAct, activeBeforeDelAct)
+          && !libAfterDelAct.episodes.some((e) => e.id === epDel.id);
+
+        // (d) Controls: normal activation of A, creation of new episode C, duplication D, and archived edit
+        await activateEpisodeProduction(epA);
+        const normalActivateOk = fullEpisodeEqual((await SharedStation.read())?.episode, epA);
+
+        const epNewC = buildSyntheticEpisode(rngR13, 530 + i);
+        epNewC.title = `R13-Created-C-${i}`;
+        await StorageService.saveEpisode(epNewC);
+        const createControlOk = fullEpisodeEqual((await SharedStation.read())?.episode, epNewC)
+          && fullEpisodeEqual((await LibraryService.read()).episodes.find((e) => e.id === epNewC.id), epNewC);
+
+        const epDupD = { ...structuredClone(epB2), id: `ep-r13-dup-${i}-${Date.now()}`, number: 540 + i, title: `${epB2.title} — copia` };
+        await StorageService.saveEpisode(epDupD);
+        const duplicateControlOk = fullEpisodeEqual((await SharedStation.read())?.episode, epDupD)
+          && fullEpisodeEqual((await LibraryService.read()).episodes.find((e) => e.id === epDupD.id), epDupD)
+          && fullEpisodeEqual((await LibraryService.read()).episodes.find((e) => e.id === epB2.id), epB2);
+
+        const r13Ok = staleRawBlockedOrSafe
+          && staleActivateSafe
+          && deletedNoResurrectOk
+          && normalActivateOk
+          && createControlOk
+          && duplicateControlOk;
+
         validAttempts += 1;
         if (tagConservesR2Ok) tagEditConservesR2Count += 1;
         if (conflictSwitchStaleOk) conflictSwitchStaleSafeCount += 1;
         if (inactiveAndLegitOk) inactiveAndLegitReorderCount += 1;
+        if (r13Ok) r13StaleActivationCount += 1;
 
         runEvidence.push({
           attempt: i + 1,
@@ -891,6 +1599,7 @@ export async function runIntegrityH03({ attempts = 3, seed = DEFAULT_SEED, build
             stationPreservedR2,
             libraryPreservedR2,
             newTagPersistedBoth,
+            latencyComparable: tagSaveMeta.latencyComparable,
             saveLatencyMs: tagSaveMeta.elapsedMs,
             httpWriteRequests: tagReqs.length,
             stationPatchCount: tagReqs.filter((r) => r.route === '/api/station/state' && r.method === 'PATCH').length,
@@ -911,6 +1620,19 @@ export async function runIntegrityH03({ attempts = 3, seed = DEFAULT_SEED, build
             legitReorderOk,
             ok: inactiveAndLegitOk,
           },
+          r13StaleActivation: {
+            b2SeededCorrectly,
+            staleRawBlockedOrSafe,
+            prodActSucceeded,
+            prodActRejected,
+            b2IntactEverywhere,
+            staleActivateSafe,
+            deletedNoResurrectOk,
+            normalActivateOk,
+            createControlOk,
+            duplicateControlOk,
+            ok: r13Ok,
+          },
         });
       } finally {
         env?.restore();
@@ -921,6 +1643,7 @@ export async function runIntegrityH03({ attempts = 3, seed = DEFAULT_SEED, build
     }
 
     const uiH032 = electronResults?.cases?.H03_2 ?? null;
+    const uiH03R1 = electronResults?.cases?.H03_R1 ?? null;
     const sufficientAttempts = validAttempts === attempts && validAttempts >= 1;
 
     const assertions = [
@@ -948,36 +1671,46 @@ export async function runIntegrityH03({ attempts = 3, seed = DEFAULT_SEED, build
         status: (sufficientAttempts && inactiveAndLegitReorderCount === attempts) ? 'PASS' : 'FAIL',
         level: 'integration-services-restart',
       }),
+      makeAssertion({
+        id: 'H03.2-A4-R13-STALE-LIST-ACTIVATION-PRESERVES-B2-AND-NO-RESURRECT',
+        description: 'OM-16B.3-R1 (R1.3): Activar una copia B1 retenida mientras Biblioteca ya tiene B2 jamás sobrescribe B2 en estación ni catálogo (antes y tras reinicio), no resucita episodios eliminados y conserva los controles de activación, creación y duplicación',
+        expected: `${attempts}/${attempts}`,
+        actual: `${r13StaleActivationCount}/${validAttempts}`,
+        status: (sufficientAttempts && r13StaleActivationCount === attempts) ? 'PASS' : 'FAIL',
+        level: 'integration-services-restart',
+      }),
     ];
 
     const allOk = assertions.every((a) => a.status === 'PASS');
 
     results.push(buildCaseRecord({
       caseId: 'V-H03.2',
-      title: 'Metadatos sin pérdida de escaleta (merge por campo, conflicto explícito, cambio de episodio, inactivo y reordenamiento legítimo)',
+      title: 'Metadatos y activación sin pérdida de escaleta (merge por campo, conflicto, R1.3 lista antigua, inactivo y reordenamiento legítimo)',
       testLevel: uiH032?.executed
         ? 'servicios reales + motor compilado + reinicio + UI Electron 45.8.1 sandboxed'
         : 'servicios reales (StorageService + LibraryService + libraryCatalog) + motor compilado + reinicio',
       scopeBoundary: uiH032?.executed
-        ? 'Cobertura de motor/servicios (3 aserciones × 3 intentos) complementada con clic real en Biblioteca dentro de Electron sandboxed (etiqueta sobre R1 con estación en R2, conteo de solicitudes y recarga).'
-        : 'Cobertura de motor y servicios (3 aserciones × 3 intentos); la interacción en pantalla de Biblioteca requiere Electron.',
-      precondition: 'station.json con escaleta R2, library.json con R1 atrasada del mismo episodio y un episodio archivado adicional.',
-      stimulus: 'Editar únicamente una etiqueta desde borrador R1 y reiniciar; conflicto concurrente en mismo campo; cambio de episodio + guardado atrasado; edición de episodio inactivo y reordenamiento legítimo.',
-      expected: 'Conserva R2 íntegra + etiqueta nueva en ambos almacenes, detecta conflictos en mismo campo, impide contaminación entre IDs, protege episodio activo y persiste reordenamientos legítimos.',
+        ? 'Cobertura de motor/servicios (4 aserciones × 3 intentos) complementada con clics reales en Biblioteca dentro de Electron sandboxed (H03.2 etiqueta sobre R1 + H03.R1 activación desde lista antigua y episodio eliminado).'
+        : 'Cobertura de motor y servicios (4 aserciones × 3 intentos); la interacción en pantalla de Biblioteca requiere Electron.',
+      precondition: 'station.json con escaleta R2, library.json con R1 atrasada del mismo episodio y episodios archivados adicionales.',
+      stimulus: 'Editar etiqueta desde R1 y reiniciar; conflicto en mismo campo; cambio de episodio + guardado atrasado; inactivo y reordenamiento legítimo; activación desde copia B1 antigua con B2 vigente y con destino eliminado (R1.3).',
+      expected: 'Conserva R2 y B2 íntegras en ambos almacenes, detecta conflictos, impide resurrección de eliminados, protege episodio activo y persiste reordenamientos legítimos.',
       observed: allOk
-        ? `Propiedad verificada en ${validAttempts}/${attempts} intentos (3/3 aserciones)${uiH032?.executed ? `; Electron UI H03.2=${uiH032.passed ? 'PASS' : 'FAIL'} (reqs=${uiH032.writeRequestsOnSingleClick})` : ''}.`
-        : `Fallos reproducidos en ${validAttempts}/${attempts} intentos: [${assertions.filter((a) => a.status !== 'PASS').map((a) => a.id).join(', ')}]${uiH032?.executed ? `; Electron UI H03.2=${uiH032.passed ? 'PASS' : 'FAIL'}` : ''}.`,
+        ? `Propiedad verificada en ${validAttempts}/${attempts} intentos (4/4 aserciones)${uiH032?.executed ? `; Electron UI H03.2=${uiH032.passed ? 'PASS' : 'FAIL'} (reqs=${uiH032.writeRequestsOnSingleClick})` : ''}${uiH03R1?.executed ? `; H03.R1=${uiH03R1.passed ? 'PASS' : 'FAIL'}` : ''}.`
+        : `Fallos reproducidos en ${validAttempts}/${attempts} intentos: [${assertions.filter((a) => a.status !== 'PASS').map((a) => a.id).join(', ')}]${uiH032?.executed ? `; Electron UI H03.2=${uiH032.passed ? 'PASS' : 'FAIL'}` : ''}${uiH03R1?.executed ? `; H03.R1=${uiH03R1.passed ? 'PASS' : 'FAIL'}` : ''}.`,
       harnessStatus: sufficientAttempts ? HARNESS_STATUS.PASS : HARNESS_STATUS.FAIL,
       executionStatus: EXECUTION_STATUS.EXECUTED,
       productResult: allOk ? PRODUCT_RESULT.PROPERTY_VERIFIED : PRODUCT_RESULT.DEFECT_REPRODUCED,
       productStatusReason: allOk
-        ? 'Conservación de escaleta R2, resolución de conflictos, aislamiento de IDs e inactivos verificados en los 3 contratos.'
+        ? 'Conservación de escaleta R2, protección ante activación desde lista antigua (R1.3), resolución de conflictos e inactivos verificados en los 4 contratos.'
         : `Violaciones detectadas en H03.2: ${assertions.filter((a) => a.status !== 'PASS').map((a) => a.id).join(', ')}.`,
       reproFrequency: allOk ? `0/${validAttempts} defectos` : `${validAttempts}/${validAttempts} intentos con violaciones`,
       assertions,
       attemptStats: { requestedAttempts: attempts, validAttempts, completedRuns: runEvidence.length },
-      uiCoverage: uiH032 ? { executed: true, passed: uiH032.passed, details: uiH032 } : { executed: false, reason: 'Electron no ejecutado en esta corrida' },
-      evidence: { runs: runEvidence, electronUi: uiH032 },
+      uiCoverage: uiH032 || uiH03R1
+        ? { executed: true, passed: Boolean((uiH032?.passed ?? true) && (uiH03R1?.passed ?? true)), details: { H03_2: uiH032, H03_R1: uiH03R1 } }
+        : { executed: false, reason: 'Electron no ejecutado en esta corrida' },
+      evidence: { runs: runEvidence, electronUi: { H03_2: uiH032, H03_R1: uiH03R1 } },
     }));
   }
 
