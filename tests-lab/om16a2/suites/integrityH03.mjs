@@ -13,13 +13,14 @@
  *   1. Reference case: library holds R1, station holds R2 (reordered blocks); editing ONLY a tag preserves complete R2 (IDs, order, content, times, unedited fields) + new tag in BOTH stores after engine restart.
  *   2. Concurrent same-field conflict (409 EPISODE_CONFLICT preserving operator intent & confirmed state) + episode switch / out-of-order stale write protection (zero cross-ID copy or overwrite of newer revision).
  *   3. Archived/inactive episode edit leaves active station episode untouched + legitimate rundown reorder from Preparación persists across restart.
- * - V-H03.3 preserved untouched (out of scope for OM-16B.3).
+ * - V-H03.3: independent, sandboxed Electron sessions (OM-16B.4).
  */
+import { evaluateEpisodeSessions } from './episodeWrites.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createIsolatedRuntimeDir, createLoopbackProxy, spawnIsolatedEngine } from '../lib/engineHarness.mjs';
-import { buildSyntheticEpisode, buildSyntheticStation, createSyntheticPngWithTag } from '../lib/syntheticFixtures.mjs';
+import { buildSyntheticEpisode, buildSyntheticStation } from '../lib/syntheticFixtures.mjs';
 import { createSeededRng, DEFAULT_SEED } from '../lib/stats.mjs';
 import {
   buildCaseRecord,
@@ -88,7 +89,7 @@ function diskIoDelta(before, after) {
   };
 }
 
-export async function runIntegrityH03({ attempts = 3, seed = DEFAULT_SEED, buildRoot = null, cases = null, electronResults = null } = {}) {
+export async function runIntegrityH03({ episodeSessions = [], attempts = 3, seed = DEFAULT_SEED, buildRoot = null, cases = null, electronResults = null } = {}) {
   const wantCase = (id) => !cases || cases.includes(id.toUpperCase());
   const servicesRoot = buildRoot ? path.resolve(buildRoot) : path.resolve(import.meta.dirname, '../../..');
   const importTarget = (rel) => import(pathToFileURL(path.join(servicesRoot, rel)).href);
@@ -1715,190 +1716,6 @@ export async function runIntegrityH03({ attempts = 3, seed = DEFAULT_SEED, build
   }
 
   // =========================================================================
-  // V-H03.3 — Rapid 5 block reorders, episode switch & duplicate write detection (out of scope for B.3)
-  // =========================================================================
-  if (wantCase('V-H03.3')) {
-    let validAttempts = 0;
-    let allPreservedCount = 0;
-    let noDuplicateLibraryWritesCount = 0;
-    const runEvidence = [];
-
-    for (let i = 0; i < attempts; i += 1) {
-      const dirs = createIsolatedRuntimeDir('om16a3-h03-3-');
-      let engine = null;
-      let proxy = null;
-      let env = null;
-      try {
-        engine = await spawnIsolatedEngine({ dataDir: dirs.dataDir, keepDir: true, buildRoot });
-        proxy = await createLoopbackProxy(engine.baseUrl);
-        env = installBrowserPolyfills(proxy.baseUrl);
-        SharedStation.resetRevision();
-
-        const rng = createSeededRng(seed + 900 + i);
-        const stationSeed = await buildSyntheticStation(seed + 900 + i, { customCount: 1 });
-        const ep1 = stationSeed.episode;
-        const ep2 = buildSyntheticEpisode(rng, 200 + i);
-
-        await SharedStation.publish({
-          episode: ep1,
-          components: stationSeed.components,
-          draftComponents: stationSeed.draftComponents,
-          countdown: stationSeed.countdown,
-        });
-        await LibraryService.saveEpisode(ep1);
-        await LibraryService.saveEpisode(ep2);
-        await SharedStation.read();
-        proxy.resetRequests();
-
-        let currentEp1 = ep1;
-        let epQueue = Promise.resolve();
-        const handleUpdateEpisodeLikeApp = (ep) => {
-          StorageService.saveEpisode(ep);
-          epQueue = epQueue.catch(() => undefined).then(() => LibraryService.saveEpisode(ep));
-        };
-
-        for (let s = 0; s < 5; s += 1) {
-          const targetId = currentEp1.rundown[Math.min(s + 1, currentEp1.rundown.length - 1)].id;
-          currentEp1 = updateRundown(currentEp1, moveBlock(currentEp1.rundown, targetId, -1));
-          handleUpdateEpisodeLikeApp(currentEp1);
-        }
-        const expectedEp1Order = currentEp1.rundown.map((b) => b.id);
-
-        handleUpdateEpisodeLikeApp(ep2);
-        await epQueue;
-        await sleep(120);
-
-        const libMid = await LibraryService.read();
-        const ep1Archived = libMid.episodes.find((e) => e.id === ep1.id);
-        handleUpdateEpisodeLikeApp(ep1Archived);
-        await epQueue;
-        await sleep(120);
-
-        const reorderAndSwitchReqs = proxy.getRequests();
-        proxy.resetRequests();
-
-        // Create active episode (AssetLibrarySpace.tsx:171-174 pattern)
-        const ep3 = buildSyntheticEpisode(rng, 300 + i);
-        await LibraryService.saveEpisode(ep3);
-        handleUpdateEpisodeLikeApp(ep3);
-        await epQueue;
-        await sleep(80);
-        const createWrites = proxy.getRequests();
-        proxy.resetRequests();
-
-        // Edit inactive episode (ep2)
-        await LibraryService.saveEpisode({ ...ep2, subtitle: `EditInactive-${i}` });
-        const editInactiveWrites = proxy.getRequests();
-        proxy.resetRequests();
-
-        // Link real synthetic asset on active episode (ep3)
-        const upH03 = await engine.request('/api/station/media', {
-          method: 'POST',
-          headers: { 'Content-Type': 'image/png', 'X-File-Name': `h03-link-${i}.png` },
-          body: createSyntheticPngWithTag(`h03-link-${i}`),
-        });
-        const linkedAssetId = upH03.json?.asset?.id || 'stdq-logo-oficial';
-        const ep3Linked = { ...ep3, assetIds: [linkedAssetId] };
-        await LibraryService.saveEpisode(ep3Linked);
-        handleUpdateEpisodeLikeApp(ep3Linked);
-        await epQueue;
-        await sleep(80);
-        const linkActiveWrites = proxy.getRequests();
-
-        const finalStationEp = (await SharedStation.read())?.episode;
-        const finalLib = await LibraryService.read();
-        const finalEp1 = finalLib.episodes.find((e) => e.id === ep1.id);
-        const finalEp2 = finalLib.episodes.find((e) => e.id === ep2.id);
-
-        const preserved = Boolean(
-          JSON.stringify(finalEp1?.rundown?.map((b) => b.id)) === JSON.stringify(expectedEp1Order)
-          && finalEp2?.subtitle === `EditInactive-${i}`
-          && finalStationEp?.id === ep3.id
-          && finalStationEp?.assetIds?.includes(linkedAssetId),
-        );
-        const createLibPosts = createWrites.filter((r) => r.route === '/api/station/library' && r.method === 'POST').length;
-        const linkLibPosts = linkActiveWrites.filter((r) => r.route === '/api/station/library' && r.method === 'POST').length;
-        const editInactiveLibPosts = editInactiveWrites.filter((r) => r.route === '/api/station/library' && r.method === 'POST').length;
-        const noDuplicates = createLibPosts <= 1 && linkLibPosts <= 1;
-
-        validAttempts += 1;
-        if (preserved) allPreservedCount += 1;
-        if (noDuplicates) noDuplicateLibraryWritesCount += 1;
-
-        runEvidence.push({
-          attempt: i + 1,
-          ep1PreservedAfter5ReordersAndSwitch: JSON.stringify(finalEp1?.rundown?.map((b) => b.id)) === JSON.stringify(expectedEp1Order),
-          ep2InactiveEditPreserved: finalEp2?.subtitle === `EditInactive-${i}`,
-          activeStationIsEp3Linked: finalStationEp?.id === ep3.id && finalStationEp?.assetIds?.includes(linkedAssetId),
-          writeCounts: {
-            fiveReordersAndSwitch: {
-              stationPatch: reorderAndSwitchReqs.filter((r) => r.route === '/api/station/state' && r.method === 'PATCH').length,
-              libraryPost: reorderAndSwitchReqs.filter((r) => r.route === '/api/station/library' && r.method === 'POST').length,
-            },
-            createActiveEpisode: {
-              stationPatch: createWrites.filter((r) => r.route === '/api/station/state' && r.method === 'PATCH').length,
-              libraryPost: createLibPosts,
-            },
-            editInactiveEpisode: {
-              stationPatch: editInactiveWrites.filter((r) => r.route === '/api/station/state' && r.method === 'PATCH').length,
-              libraryPost: editInactiveLibPosts,
-            },
-            linkAssetActiveEpisode: {
-              stationPatch: linkActiveWrites.filter((r) => r.route === '/api/station/state' && r.method === 'PATCH').length,
-              libraryPost: linkLibPosts,
-            },
-          },
-        });
-      } finally {
-        env?.restore();
-        if (proxy) await proxy.close();
-        if (engine) await engine.stop();
-        dirs.cleanup();
-      }
-    }
-
-    const assertions = [
-      makeAssertion({
-        id: 'H03.3-A1-REORDER-AND-SWITCH-PRESERVED',
-        description: '5 reordenamientos + cambio rápido de episodio preservan la última versión confirmada en ambos episodios sin errores',
-        expected: `${validAttempts}/${validAttempts}`,
-        actual: `${allPreservedCount}/${validAttempts}`,
-        status: allPreservedCount === validAttempts ? 'PASS' : 'FAIL',
-        level: 'integration-services',
-      }),
-      makeAssertion({
-        id: 'H03.3-A2-NO-DUPLICATE-LIBRARY-POSTS',
-        description: 'Crear episodio activo o vincular recurso no debe emitir escrituras duplicadas a POST /api/station/library (<= 1 POST por acción)',
-        expected: `${validAttempts}/${validAttempts} sin duplicados`,
-        actual: `${noDuplicateLibraryWritesCount}/${validAttempts} (flujo programado equivalente a App.tsx/AssetLibrarySpace.tsx; en 4.2.0 emite 2 POST)`,
-        status: noDuplicateLibraryWritesCount === validAttempts ? 'PASS' : 'FAIL',
-        level: 'integration-services',
-        note: 'Flujo programado en laboratorio replicando App.tsx:905-911 + AssetLibrarySpace.tsx:171-174; conteo originado en clics UI reales requiere Electron.',
-      }),
-    ];
-
-    const allOk = assertions.every((a) => a.status === 'PASS');
-
-    results.push(buildCaseRecord({
-      caseId: 'V-H03.3',
-      title: 'Reordenamiento rápido de 5 bloques, cambio de episodio y detección de escrituras duplicadas',
-      testLevel: 'integración servicios reales (preparation.ts + StorageService + LibraryService + proxy + Graphics Engine real); clics UI requieren Electron',
-      scopeBoundary: 'Ejercita las funciones reales de reordenamiento y el patrón de llamadas de App.tsx/AssetLibrarySpace.tsx contra el motor real.',
-      precondition: 'Dos episodios sintéticos archivados en library.json y ep1 activo en station.json.',
-      stimulus: '5 reordenamientos consecutivos, cambio rápido a ep2 y retorno a ep1; conteo de escrituras al crear activo, editar inactivo y vincular recurso.',
-      expected: 'Última versión confirmada preservada en ambos episodios y ausencia de escrituras redundantes en library.json.',
-      observed: `Conservación tras 5 reordenamientos y cambio rápido=${allPreservedCount}/${validAttempts}. Sin escrituras duplicadas en library.json=${noDuplicateLibraryWritesCount}/${validAttempts} (en 4.2.0: crear activo y vincular emiten 2 POST /api/station/library + 1 PATCH; editar inactivo emite 1 POST + 0 PATCH).`,
-      harnessStatus: HARNESS_STATUS.PASS,
-      executionStatus: EXECUTION_STATUS.EXECUTED,
-      productResult: allOk ? PRODUCT_RESULT.PROPERTY_VERIFIED : PRODUCT_RESULT.DEFECT_REPRODUCED,
-      productStatusReason: allOk
-        ? 'Orden preservado y sin escrituras redundantes.'
-        : 'Confirmada doble escritura redundante en library.json en flujos de episodio activo; preservación normal confirmada sin fallos.',
-      reproFrequency: `${validAttempts - noDuplicateLibraryWritesCount}/${validAttempts}`,
-      assertions,
-      evidence: { runs: runEvidence },
-    }));
-  }
-
+  if (wantCase('V-H03.3')) results.push(evaluateEpisodeSessions(episodeSessions, attempts));
   return results;
 }

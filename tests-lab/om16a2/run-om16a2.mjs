@@ -183,6 +183,26 @@ async function main() {
     };
   }
 
+  // Each H03.3 attempt owns a fresh engine, catalog, mock, sandbox and renderer.
+  const episodeSessions = [];
+  const needEpisodes = needH03 && (!args.cases || args.cases.includes('V-H03.3'));
+  if (needEpisodes && args.electron !== 'off' && (caps.canLaunchElectronUi || args.electron === 'on')) {
+    for (let i = 0; i < args.attempts; i += 1) {
+      const session = await runElectronUiSuite({
+        buildRoot: args.buildRoot, seed: args.seed + i, scenarios: ['H03.3'],
+      });
+      episodeSessions.push(session);
+      console.log(`H03.3 Electron ${i+1}/${args.attempts} · ${session.ok ? 'ejecutado' : JSON.stringify(session.fatalError ?? session.blockedReason)}`);
+      if (!session.ok) break;
+    }
+    if (!uiScenarios.length) {
+      const { cases, ...context } = episodeSessions[0];
+      electronResults = { ...context, cases: {} };
+    }
+  } else if (needEpisodes && !uiScenarios.length) {
+    electronResults.blockedReason = 'H03.3 pendiente · Electron desactivado o no disponible.';
+  }
+
   const report = {
     meta: {
       phase: 'OM-16B.1',
@@ -238,6 +258,7 @@ async function main() {
       cases: args.cases,
     })) : [];
     const h03 = needH03 ? filterCases(await runIntegrityH03({
+      episodeSessions,
       attempts: args.attempts,
       seed: args.seed,
       buildRoot: args.buildRoot,
@@ -347,6 +368,10 @@ async function main() {
   const b1 = report.summary.phaseVerdicts.OM16B1;
   const b2 = report.summary.phaseVerdicts.OM16B2;
   const b3 = report.summary.phaseVerdicts.OM16B3;
+  if (needEpisodes) {
+    const b4 = report.summary.phaseVerdicts.OM16B4;
+    console.log(`Veredicto fase OM-16B.4 (H03.3): ${b4.status} — ${b4.reason}`);
+  }
   console.log(`Veredicto fase OM-16B.1 (H02.1+H02.2): ${b1.status} (approved=${b1.approved}, assertions=${b1.mandatoryAssertionsPassed}/${b1.mandatoryAssertionsTotal}) — ${b1.reason}`);
   if (b2) {
     console.log(`Veredicto fase OM-16B.2 (H02.3):       ${b2.status} (approved=${b2.approved}, assertions=${b2.mandatoryAssertionsPassed}/${b2.mandatoryAssertionsTotal}) — ${b2.reason}`);

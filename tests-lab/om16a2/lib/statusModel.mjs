@@ -170,6 +170,24 @@ export const OM16B3_PHASE_CONTRACT = Object.freeze({
   }),
 });
 
+export const OM16B4_PHASE_CONTRACT = Object.freeze({
+  phaseName: 'OM-16B.4 (H03.3)',
+  minAttemptsPerCase: 3,
+  expectedCaseIds: Object.freeze(['V-H03.3']),
+  requiredObsControlIds: OM16B1_PHASE_CONTRACT.requiredObsControlIds,
+  requiredCaseAssertions: Object.freeze({
+    'V-H03.3': Object.freeze([
+      'H03.3-A1-REORDER-AND-SWITCH-PRESERVED',
+      'H03.3-A2-NO-DUPLICATE-LIBRARY-POSTS',
+      'H03.3-A3-SLOW-ORDER',
+      'H03.3-A4-RETRY-ACTIVATION',
+      'H03.3-A5-DELETED-TARGET',
+      'H03.3-A6-RESTART',
+      'H03.3-A7-DETECTOR',
+    ]),
+  }),
+});
+
 export function productResultToSpanishLabel(productResult) {
   switch (productResult) {
     case PRODUCT_RESULT.PROPERTY_VERIFIED:
@@ -677,6 +695,7 @@ export function summarizeRunResults({ allCases, obsControlsReport, strictMode })
       OM16B1: om16b1Verdict,
       OM16B2: om16b2Verdict,
       OM16B3: om16b3Verdict,
+      OM16B4: evaluatePhaseVerdict({ contract: OM16B4_PHASE_CONTRACT, allCases, obsControlsReport }),
     },
     exitCode: EXIT_CODES.OK,
     exitCodeMeaning: 'OK',
@@ -758,6 +777,9 @@ export function summarizeRunResults({ allCases, obsControlsReport, strictMode })
   }
   if (strictMode && (isTargetedOm16b2Run || isTargetedH02B1B2Block)) {
     applyPhaseVerdictToStrict('OM16B2', om16b2Verdict);
+  }
+  if (strictMode && allCases.some(c => c.caseId === 'V-H03.3')) {
+    applyPhaseVerdictToStrict('OM16B4', summary.phaseVerdicts.OM16B4);
   }
   if (strictMode && isTargetedOm16b3Run) {
     applyPhaseVerdictToStrict('OM16B3', om16b3Verdict);

@@ -56,7 +56,7 @@ export function detectEnvironmentCapabilities({ buildRoot = null } = {}) {
     arch: process.arch,
     displayEnv: process.env.DISPLAY || null,
     hasXvfbRun,
-    canLaunchElectronUi: fs.existsSync(electronBin) && fs.existsSync(distIndex) && (Boolean(process.env.DISPLAY) || hasXvfbRun || process.platform !== 'linux'),
+    canLaunchElectronUi: fs.existsSync(electronBin) && fs.existsSync(distIndex) && (Boolean(process.env.DISPLAY) || process.env.OM16_HEADLESS === '1' || hasXvfbRun || process.platform !== 'linux'),
     gcAvailable: typeof globalThis.gc === 'function',
     usingExternalBuildRoot: Boolean(buildRoot && path.resolve(buildRoot) !== REPO_ROOT),
     hasRootNodeModules: fs.existsSync(rootNodeModules),

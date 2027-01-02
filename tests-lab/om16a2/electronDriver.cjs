@@ -186,6 +186,7 @@ app.whenReady().then(async () => {
       backgroundColor,
       webPreferences: {
         sandbox: true,
+        ...(SCENARIOS.includes('H03.3') && process.env.OM16_HEADLESS === '1' ? { backgroundThrottling: false } : {}),
         contextIsolation: true,
         nodeIntegration: false,
         webSecurity: true,
@@ -1474,6 +1475,21 @@ app.whenReady().then(async () => {
         deletedTargetSafe,
         passed: staleListSafe && deletedTargetSafe,
       };
+    }
+
+    if (SCENARIOS.includes('H03.3')) {
+      await navigateSpace(mainWin, 'Biblioteca', 'biblioteca');
+      const exercise = require('./lib/episodeActions.cjs');
+      const run = await mainWin.webContents.executeJavaScript(`(${exercise.toString()})()`);
+      if (run.error) throw new Error(run.error);
+      report.cases.H03_3 = run;
+      await reloadAppClean(mainWin);
+      await navigateSpace(mainWin, 'Biblioteca', 'biblioteca');
+      run.reload = await waitForCondition(mainWin,
+        `Array.from(document.querySelectorAll('.lib-episodes button')).some(b =>
+          b.textContent.includes('ACTIVO') && Array.from(b.querySelectorAll('div')).some(d =>
+            d.textContent.trim() === ${JSON.stringify(run.final.episode.title)}))`,
+        8000);
     }
 
     // Collect renderer errors recorded during execution

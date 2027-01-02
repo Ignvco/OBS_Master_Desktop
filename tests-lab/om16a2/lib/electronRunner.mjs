@@ -10,11 +10,13 @@
  * - Captures physical disk I/O snapshots around UI execution
  * - Guarantees full teardown and non-zero failure propagation (never silent success).
  */
+import { isDeepStrictEqual } from 'node:util';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
+  connectSseWatcher,
   createIsolatedRuntimeDir,
   createLoopbackProxy,
   detectEnvironmentCapabilities,
@@ -22,7 +24,7 @@ import {
   spawnIsolatedEngine,
 } from './engineHarness.mjs';
 import { startMockObsServer } from './mockObsServer.mjs';
-import { buildSyntheticStation } from './syntheticFixtures.mjs';
+import { buildSyntheticStation, createSyntheticPngWithTag } from './syntheticFixtures.mjs';
 import { DEFAULT_SEED } from './stats.mjs';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -54,7 +56,8 @@ export async function runElectronUiSuite({
       cases: {},
     };
   }
-  const needXvfb = process.platform === 'linux' && !isDisplayActive(process.env.DISPLAY);
+  const headless = process.platform === 'linux' && process.env.OM16_HEADLESS === '1';
+  const needXvfb = !headless && process.platform === 'linux' && !isDisplayActive(process.env.DISPLAY);
   if (needXvfb && !caps.hasXvfbRun) {
     return {
       executed: false,
@@ -70,6 +73,8 @@ export async function runElectronUiSuite({
   let proxy = null;
   let mockObs = null;
   let child = null;
+  let watcher = null;
+  const episodes = scenarios.includes('H03.3');
 
   try {
     engine = await spawnIsolatedEngine({
@@ -98,6 +103,19 @@ export async function runElectronUiSuite({
     });
     if (seedRes.status !== 200) throw new Error(`Failed seeding station for Electron UI: HTTP ${seedRes.status}`);
 
+    if (episodes) {
+      const seedEpisode = await engine.request('/api/station/library', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'episode.save', episode: stationSeed.episode }),
+      });
+      const upload = await engine.request('/api/station/media', {
+        method: 'POST', headers: { 'Content-Type': 'image/png', 'X-File-Name': 'om16b4.png' },
+        body: createSyntheticPngWithTag('om16b4'),
+      });
+      if (seedEpisode.status !== 200 || upload.status !== 201) throw new Error('H03.3 fixture failed');
+      watcher = connectSseWatcher(engine.baseUrl);
+      await watcher.ready;
+    }
     const ioBefore = await engine.readDiskIoSnapshot();
     const obsMarkBefore = mockObs.getRpcMark();
 
@@ -123,7 +141,7 @@ export async function runElectronUiSuite({
     const cmd = needXvfb ? 'xvfb-run' : caps.electronBinaryPath;
     const cmdArgs = needXvfb
       ? ['-a', caps.electronBinaryPath, DRIVER_PATH]
-      : [DRIVER_PATH];
+      : headless ? ['--ozone-platform=headless', DRIVER_PATH] : [DRIVER_PATH];
 
     let stdout = '';
     let stderr = '';
@@ -172,6 +190,30 @@ export async function runElectronUiSuite({
       };
     }
 
+    if (episodes) {
+      const run = parsed.cases.H03_3;
+      run.sse = watcher.getSnapshot();
+      watcher.close();
+      // Cross-check all renderer edits, including late requests up to process exit.
+      await mockObs.close();
+      mockObs = null;
+      await proxy.close();
+      run.proxyWrites = proxy.getRequests().filter(r => r.method !== 'GET' &&
+        ['/api/station/state', '/api/station/library'].includes(r.route))
+        .map(({ method, route, status }) => ({ method, route, status }));
+      proxy = null;
+      await engine.stop();
+      engine = null;
+      const disk = name => JSON.parse(fs.readFileSync(path.join(dirs.dataDir, name), 'utf8'));
+      const persisted = (episode, library) => isDeepStrictEqual(run.final.episode, episode)
+        && isDeepStrictEqual(run.final.library.episodes, library.episodes);
+      run.disk = persisted(disk('station.json').episode, disk('library.json'))
+        && !fs.existsSync(path.join(dirs.dataDir, '.episode-sync-journal.json'));
+      engine = await spawnIsolatedEngine({ dataDir: dirs.dataDir, keepDir: true, buildRoot });
+      run.restart = persisted((await engine.request('/api/station/state')).json.state.episode,
+        (await engine.request('/api/station/library')).json.library);
+      delete run.final;
+    }
     // Attach engine-level session disk I/O context without overwriting per-scenario H01.3 counts
     if (parsed.cases?.V_H01_3) {
       parsed.cases.V_H01_3.engineSessionDiskIoDelta = diskIoDelta;
@@ -188,6 +230,7 @@ export async function runElectronUiSuite({
       ok: true,
       exitCode: exitInfo.code,
       usedXvfb: needXvfb,
+      headless,
       electronVersion: parsed.electronVersion,
       chromeVersion: parsed.chromeVersion,
       preloadedObsConfig: parsed.preloadedObsConfig,
@@ -208,6 +251,7 @@ export async function runElectronUiSuite({
     if (child && child.exitCode === null && child.signalCode === null) {
       try { child.kill('SIGKILL'); } catch { /* ignore */ }
     }
+    if (watcher) watcher.close();
     if (mockObs) await mockObs.close();
     if (proxy) await proxy.close();
     if (engine) await engine.stop();
