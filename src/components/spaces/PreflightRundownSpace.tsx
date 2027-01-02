@@ -79,14 +79,29 @@ export const PreflightRundownSpace:React.FC<Props> = ({
   const manualRelevant=getRelevantManualChecks(productionProfile, requiresIntro);
   const ready=automaticChecks.every(c=>c.passed)&&manualRelevant.every(c=>Boolean(manualChecks[c.id]));
 
-  const saveBlocks=async(blocks:RundownBlock[], time=start):Promise<boolean>=>{
+  const saveRundown = async (next: EpisodeData, base: EpisodeData): Promise<boolean> => {
     try {
-      await onUpdateEpisode(updateRundown(episode,blocks,time), { baseEpisode: episode, changedFields: ['rundown', 'preparation'] });
+      await onUpdateEpisode(next, { baseEpisode: base, changedFields: ['rundown', 'preparation'] });
       return true;
     } catch (err: any) {
       setFeedback(`No se pudo guardar la escaleta: ${err?.message || 'error de persistencia'}.`);
       return false;
     }
+  };
+  const saveBlocks = (blocks: RundownBlock[], time = start) =>
+    saveRundown(updateRundown(episode, blocks, time), episode);
+
+  // Queue each click immediately, before a later activation. The rendered episode
+  // is still the old one while App waits for acknowledgement of the preceding move.
+  const lastMove = useRef<{ source: EpisodeData; next: EpisodeData } | null>(null);
+  const moveById = async (id: string, direction: -1 | 1) => {
+    const base = lastMove.current?.source === episode ? lastMove.current.next : episode;
+    const blocks = moveBlock(base.rundown, id, direction);
+    if (blocks === base.rundown) return;
+    const next = updateRundown(base, blocks);
+    lastMove.current = { source: episode, next };
+    const saved = await saveRundown(next, base);
+    if (!saved && lastMove.current?.next === next) lastMove.current = null;
   };
   const addBlock=()=>{
     const value:RundownBlock={id:newId(),order:ordered.length+1,timePlanned:'00:00:00',title:'Nuevo segmento',presenter:'',durationSeconds:300,obsSceneTarget:'',graphicComponents:[],notes:'',status:'pending'};
@@ -255,8 +270,8 @@ export const PreflightRundownSpace:React.FC<Props> = ({
               </div>
               <div className="om06b-extras-bar">
                 <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Acciones editoriales del bloque">
-                  <button type="button" disabled={pending||index===0} title="Subir bloque" aria-label="Subir bloque" className="om06b-btn-secondary" onClick={()=>saveBlocks(moveBlock(episode.rundown,block.id,-1))}><ArrowUp className="w-3.5 h-3.5"/></button>
-                  <button type="button" disabled={pending||index===ordered.length-1} title="Bajar bloque" aria-label="Bajar bloque" className="om06b-btn-secondary" onClick={()=>saveBlocks(moveBlock(episode.rundown,block.id,1))}><ArrowDown className="w-3.5 h-3.5"/></button>
+                  <button type="button" disabled={pending||index===0} title="Subir bloque" aria-label="Subir bloque" className="om06b-btn-secondary" onClick={()=>void moveById(block.id,-1)}><ArrowUp className="w-3.5 h-3.5"/></button>
+                  <button type="button" disabled={pending||index===ordered.length-1} title="Bajar bloque" aria-label="Bajar bloque" className="om06b-btn-secondary" onClick={()=>void moveById(block.id,1)}><ArrowDown className="w-3.5 h-3.5"/></button>
                   <button type="button" disabled={pending} className="om06b-btn-secondary" title="Duplicar" aria-label="Duplicar bloque" onClick={()=>saveBlocks([...episode.rundown.slice(0,index+1),{...block,id:newId(),status:'pending'},...episode.rundown.slice(index+1)])}><Copy className="w-3.5 h-3.5"/></button>
                   <button type="button" disabled={pending} className="om06b-btn-secondary" title="Eliminar" aria-label="Eliminar bloque" onClick={()=>{if(window.confirm(`¿Eliminar «${block.title}» de la escaleta?`)){setExpandedActions(x=>x===block.id?null:x);saveBlocks(episode.rundown.filter(b=>b.id!==block.id));}}}><Trash2 className="w-3.5 h-3.5 text-rose-300"/></button>
                 </div>

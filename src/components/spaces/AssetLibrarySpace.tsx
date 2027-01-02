@@ -138,6 +138,7 @@ export const AssetLibrarySpace: React.FC<Props> = ({
     kind: 'error' | 'partial' | 'conflict';
     message: string;
     serverEpisode?: EpisodeData;
+    retry?: { action: 'save' } | { action: 'activate'; id: string };
   } | null>(null);
   const [newTitle, setNewTitle] = useState('');
   const [newSubtitle, setNewSubtitle] = useState('');
@@ -282,12 +283,12 @@ export const AssetLibrarySpace: React.FC<Props> = ({
       const message = err?.message || 'No se pudo activar el episodio.';
       if (err instanceof EpisodeNotFoundError) {
         const refreshed = await LibraryService.read().catch(() => null);
-        if (refreshed && isMounted.current) {
-          setLibrary(refreshed);
-          lastSelectedIdRef.current = episode.id;
-          setSelectedId(episode.id);
-          resetDraftFrom(episode);
-        }
+        if (!isMounted.current) return;
+        // Never offer to save a deleted activation target, even if refreshing failed.
+        setLibrary(prev => refreshed ?? { ...prev, episodes: prev.episodes.filter(e => e.id !== record.id) });
+        lastSelectedIdRef.current = episode.id;
+        setSelectedId(episode.id);
+        resetDraftFrom(episode);
         setEpisodeError({ kind: 'error', message });
         onShowToast('error', 'No se pudo activar el episodio', message);
       } else if (err instanceof PartialPersistenceError) {
@@ -297,7 +298,7 @@ export const AssetLibrarySpace: React.FC<Props> = ({
         setEpisodeError({ kind: 'conflict', message, serverEpisode: err.currentEpisode });
         onShowToast('error', 'Conflicto al activar el episodio', message);
       } else {
-        setEpisodeError({ kind: 'error', message });
+        setEpisodeError({ kind: 'error', message, retry: { action: 'activate', id: record.id } });
         onShowToast('error', 'No se pudo activar el episodio', message);
       }
     } finally {
@@ -340,10 +341,10 @@ export const AssetLibrarySpace: React.FC<Props> = ({
         setEpisodeError({ kind: 'partial', message, serverEpisode: err.episode });
         onShowToast('error', 'No se pudo guardar completamente', message);
       } else if (err instanceof EpisodeConflictError) {
-        setEpisodeError({ kind: 'conflict', message, serverEpisode: err.currentEpisode });
+        setEpisodeError({ kind: 'conflict', message, serverEpisode: err.currentEpisode, retry: { action: 'save' } });
         onShowToast('error', 'Conflicto al guardar el episodio', message);
       } else {
-        setEpisodeError({ kind: 'error', message });
+        setEpisodeError({ kind: 'error', message, retry: { action: 'save' } });
         onShowToast('error', 'Operación no completada', message);
       }
     } finally {
@@ -609,7 +610,12 @@ export const AssetLibrarySpace: React.FC<Props> = ({
                     </div>
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    <button type="button" className={subtleButton} disabled={busy} onClick={() => void saveDraft()}>Reintentar</button>
+                    {episodeError.retry?.action === 'save' && (
+                      <button type="button" className={subtleButton} disabled={busy} onClick={() => void saveDraft()}>Reintentar</button>
+                    )}
+                    {episodeError.retry?.action === 'activate' && episodeError.retry.id === draft.id && (
+                      <button type="button" className={subtleButton} disabled={busy} onClick={() => void activateEpisode(draft)}>Reintentar</button>
+                    )}
                     {episodeError.kind === 'partial' && (
                       <button type="button" className={subtleButton} disabled={busy} onClick={() => void reconcileCatalogFromStation()}>Reconciliar catálogo</button>
                     )}
