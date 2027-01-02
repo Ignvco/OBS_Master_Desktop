@@ -2767,7 +2767,7 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         `process.stdin.resume();`,
         `process.stdin.on('data', async (buf) => {`,
         `  if (buf.toString('utf8').includes('STOP')) {`,
-        `    try { await closeFn(); } catch {}`,
+        `    await closeFn();`,
         `    process.stdout.write('STOPPED\\n');`,
         `    process.exit(0);`,
         `  }`,
@@ -2794,7 +2794,11 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
       let stdoutBuf = '';
       let stderrBuf = '';
       let readyPort = null;
-      let outcome = null;
+      let pipeError;
+      child.stdin.on('error', (err) => { pipeError = err; });
+      let processError;
+      child.on('error', (err) => { processError = err; });
+      const closed = new Promise((resolve) => child.once('close', (code, signal) => resolve({ code, signal })));
 
       const waitForOutcome = new Promise((resolveOutcome) => {
         const timer = setTimeout(() => {
@@ -2827,27 +2831,34 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
         };
         child.stdout.on('data', (chunk) => { stdoutBuf += chunk.toString('utf8'); checkLines(); });
         child.stderr.on('data', (chunk) => { stderrBuf += chunk.toString('utf8'); });
-        child.once('exit', (code, sig) => {
+        child.once('close', (code, sig) => {
           checkLines();
           clearTimeout(timer);
           resolveOutcome({ status: 'exited_early', code, sig, port: readyPort, stderr: stderrBuf.slice(0, 400), stdout: stdoutBuf.slice(0, 400) });
         });
       });
 
-      outcome = await waitForOutcome;
-      const stop = async () => {
-        if (child.exitCode !== null || child.signalCode !== null) return;
-        await new Promise((done) => {
-          const t = setTimeout(() => {
-            try { child.kill('SIGKILL'); } catch { /* ignore */ }
-            done();
-          }, 5000);
-          child.once('exit', () => { clearTimeout(t); done(); });
-          try { child.stdin.write('STOP\n'); } catch {
-            try { child.kill('SIGTERM'); } catch { /* ignore */ }
+      const outcome = await waitForOutcome;
+      // Rejected writers exit by themselves. Only a running server understands STOP.
+      let stopping;
+      const shutdown = async () => {
+        const rejected = outcome.status === 'rejected_writer_locked';
+        const timer = setTimeout(() => child.kill('SIGKILL'), 5000);
+        try {
+          if (!rejected && child.exitCode === null && child.signalCode === null) {
+            try { child.stdin.end('STOP\n'); } catch (err) { pipeError = err; }
           }
-        });
+          const { code, signal } = await closed;
+          if (processError || code !== 0 || signal ||
+              (!rejected && !/^STOPPED$/m.test(stdoutBuf)) ||
+              (pipeError && !(rejected && pipeError.code === 'EPIPE'))) {
+            throw new Error(`Unexpected ${kind} shutdown (${outcome.status}, ${code}, ${signal}): ${processError || pipeError || stderrBuf.slice(-300)}`);
+          }
+        } finally {
+          clearTimeout(timer);
+        }
       };
+      const stop = () => stopping ??= shutdown();
 
       return { kind, child, outcome, port: outcome.port, baseUrl: outcome.port ? `http://127.0.0.1:${outcome.port}` : null, stop };
     };
@@ -3046,10 +3057,10 @@ export async function runIntegrityH02({ attempts = 3, seed = DEFAULT_SEED, build
           ok,
         };
       } finally {
-        if (inst2) await inst2.stop();
-        if (inst1) await inst1.stop();
-        if (instRestart) await instRestart.stop();
+        const stops = await Promise.allSettled([inst2, inst1, instRestart].filter(Boolean).map((i) => i.stop()));
         pairDirs.cleanup();
+        const failed = stops.find((result) => result.status === 'rejected');
+        if (failed) throw failed.reason;
       }
     };
 
